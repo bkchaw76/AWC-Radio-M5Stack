@@ -1,6 +1,6 @@
 #include <M5Unified.h>
 #include <WiFi.h>
-#include <WebServer.h>
+
 #include <Preferences.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
@@ -150,14 +150,14 @@ void audioTask(void*){
  }
 }
 Preferences prefs;
-WebServer web(80);
+
 String ssid, password;
-bool setupMode = false;
+
 bool darkTheme = true;
 String currentStatus;
 unsigned long started = 0;
 
-void portal();
+
 uint16_t fg(){return darkTheme?TFT_WHITE:0x1083;}
 uint16_t panel(){return darkTheme?0x2128:0xE71C;}
 void label(int x,int y,const String& text,int size=2,uint16_t color=0xffff){
@@ -215,6 +215,22 @@ void drawRadioControls(){
     label(12,222,"Previous",1,fg());label(132,222,playing?"Stop":"Play",1,fg());label(270,222,"Next",1,fg());
 }
 int wifiReturnPage=3;
+struct Net {String name; int rssi; bool open;};
+std::vector<Net> nets;
+String newSSID,newPass,netMessage;
+int netTop=0,keyMode=0;
+bool scanning=false,testing=false,hidden=false,reveal=false;
+uint32_t testStart=0;
+void draw();
+String keys(int row){
+ const char* lower[]={"1234567890","qwertyuiop","asdfghjkl","zxcvbnm"};
+ const char* symbols[]={"1234567890","!@#$%^&*()","-_=+[]{}",";:'\"<>?,./"};
+ String k=keyMode==2?symbols[row]:lower[row];if(keyMode==1)k.toUpperCase();return k;
+}
+void scanWifi(){if(scanning)return;nets.clear();netTop=0;WiFi.scanDelete();WiFi.scanNetworks(true,true);scanning=true;page=7;draw();}
+void testWifi(){if(!newSSID.length())return;stopRadio();radioStatus="Stopped";WiFi.disconnect(false,false);WiFi.begin(newSSID.c_str(),newPass.c_str());testing=true;testStart=millis();page=9;draw();}
+void cancelTest(){testing=false;WiFi.disconnect(false,false);if(ssid.length())WiFi.begin(ssid.c_str(),password.c_str());page=6;draw();}
+
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
   label(12,10,"GTA VI Radio",2,fg());statusIcons();
@@ -244,19 +260,20 @@ void draw(){
     label(12,72,(online?WiFi.SSID():ssid).substring(0,25),2,fg());
     label(12,99,"IP: "+WiFi.localIP().toString(),1,fg());
     label(12,116,online?"Signal: "+String(WiFi.RSSI())+" dBm":"No connection",1,fg());
-    tile(12,140,296,58,"Change Wi-Fi network","Configure another access point");label(12,216,"Back",2,fg());
+    tile(12,140,296,58,"Change Wi-Fi network","Configure another access point");label(12,216,"Back",2,fg());label(12,202,netMessage,1,fg());
+  }else if(page==7){
+    if(scanning)label(12,60,"Scanning...",2,fg());
+    else for(int i=0;i<4&&netTop+i<(int)nets.size();i++){auto &n=nets[netTop+i];tile(12,43+i*38,296,34,n.name.substring(0,23),String(n.rssi)+" dBm"+(n.open?" Open":" Secured"));}
+    label(12,198,"Back",1,fg());label(80,198,"Up",1,fg());label(132,198,"Down",1,fg());label(202,198,"Rescan",1,fg());label(12,222,"Hidden network",1,fg());
+  }else if(page==8){
+    String v=hidden?newSSID:newPass;if(!hidden&&!reveal){v="";for(unsigned i=0;i<newPass.length();i++)v+="*";}
+    label(12,40,hidden?"Enter SSID":newSSID.substring(0,30),1,fg());M5.Display.fillRoundRect(10,53,300,25,4,panel());label(15,60,v.substring(v.length()>36?v.length()-36:0),1,fg());
+    for(int row=0;row<4;row++){String k=keys(row);int left=(320-30*(int)k.length())/2;for(unsigned i=0;i<k.length();i++){int x=left+i*30;M5.Display.fillRoundRect(x,82+row*27,28,25,3,panel());label(x+8,89+row*27,k.substring(i,i+1),1,fg());}}
+    label(10,194,"Shift",1,fg());label(65,194,"Symbols",1,fg());label(145,194,"Space",1,fg());label(210,194,"Del",1,fg());label(260,194,"Show",1,fg());label(12,222,"Back",1,fg());label(230,222,hidden?"Next":"Connect",1,fg());
+  }else if(page==9){label(12,60,"Connecting...",2,fg());label(12,90,newSSID.substring(0,25),2,fg());label(12,216,"Cancel",2,fg());
   }
 }
-void screen(const String& status) {
-  currentStatus=status;
-  if(status=="Wi-Fi connected"){draw();return;}
-  M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
-  label(12,10,"GTA VI Radio",2,fg());statusIcons();
-  tile(12,48,296,80,status,"Wi-Fi setup");
-  label(12,144,setupMode?WiFi.softAPIP().toString():WiFi.localIP().toString(),2,fg());
-  if(setupMode){label(12,174,"Connect to setup hotspot",1,fg());label(12,190,"Password: awcsetup123",1,fg());label(12,216,"Cancel / Back (B)",2,fg());}else label(12,208,"Wi-Fi setup",2,fg());
-}
-void changeStation(int delta){if(stations.empty())return;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;draw();}
+void changeStation(int delta){if(stations.empty()||WiFi.status()!=WL_CONNECTED)return;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;draw();}
 void touch(int x,int y){
   if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;}}
   else if(page==1){if(y>=43&&y<203){int k=top+(y-43)/40;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=205){if(x<100)page=0;else if(x<220)top=max(0,top-4);else top=min(max(0,(int)stations.size()-1),top+4);}}
@@ -264,39 +281,19 @@ void touch(int x,int y){
   else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){wifiReturnPage=3;page=6;}else if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=x>=160?4:0;}
   else if(page==4){if(y>=128&&y<192)page=5;else if(y>=205)page=3;}
   else if(page==5){if(y>=128&&y<192){if(x>=160)clearCache=true;page=4;}}
-  else if(page==6){if(y>=140&&y<198){stopRadio();portal();return;}else if(y>=205)page=wifiReturnPage;}
+  else if(page==6){if(y>=140&&y<198){scanWifi();return;}else if(y>=205)page=wifiReturnPage;}
+  else if(page==7){
+    if(y>=43&&y<195&&!scanning){int i=netTop+(y-43)/38;if(i<(int)nets.size()){newSSID=nets[i].name;newPass="";hidden=false;reveal=false;keyMode=0;if(nets[i].open){testWifi();return;}page=8;}}
+    else if(y>=195&&y<215){if(x<65)page=6;else if(x<125)netTop=max(0,netTop-4);else if(x<195)netTop=min(max(0,(int)nets.size()-1),netTop+4);else {scanWifi();return;}}
+    else if(y>=215){newSSID="";newPass="";hidden=true;keyMode=0;page=8;}
+  }else if(page==8){
+    String &v=hidden?newSSID:newPass;unsigned limit=hidden?32:63;
+    if(y>=82&&y<190){String k=keys((y-82)/27);int left=(320-30*(int)k.length())/2;int i=(x-left)/30;if(x>=left&&i<(int)k.length()&&v.length()<limit)v+=k[i];}
+    else if(y>=190&&y<215){if(x<60)keyMode=keyMode==1?0:1;else if(x<140)keyMode=keyMode==2?0:2;else if(x<200){if(v.length()<limit)v+=" ";}else if(x<255){if(v.length())v.remove(v.length()-1);}else reveal=!reveal;}
+    else if(y>=215){if(x<100)page=7;else if(x>=200){if(hidden){if(newSSID.length()){hidden=false;keyMode=0;}}else{testWifi();return;}}}
+  }else if(page==9&&y>=205){cancelTest();return;}
   draw();
 }
-void portal() {
-  setupMode = true;
-  WiFi.mode(WIFI_AP_STA);
-  if (!WiFi.softAP("GTAVI-Radio-Setup", "awcsetup123")) {
-    screen("AP failed");
-    return;
-  }
-  web.on("/", HTTP_GET, [](){
-    int n = WiFi.scanNetworks(false, false);
-    String html = "<meta name='viewport' content='width=device-width,initial-scale=1'><style>body{background:#10141b;color:white;font:16px system-ui;padding:20px}input,select,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0 16px;border-radius:9px;border:1px solid #536070;font:inherit}button{background:#1678df;color:white}a{color:#69b7ff}</style><h1>GTA VI Radio Wi-Fi</h1><label>Nearby networks</label><select onchange='document.getElementById(\"ssid\").value=this.value'><option value=''>Select a network</option>";
-    for(int i=0;i<n;i++){
-      String name=WiFi.SSID(i);
-      name.replace("&","&amp;"); name.replace("<","&lt;"); name.replace(">","&gt;"); name.replace("\"","&quot;"); name.replace("'","&#39;");
-      html += "<option value='"+name+"'>"+name+" ("+String(WiFi.RSSI(i))+" dBm)</option>";
-    }
-    WiFi.scanDelete();
-    html += "</select><a href='/'>Rescan networks</a><form method='post' action='/save'><p>Network name (or hidden SSID)<input id='ssid' name='ssid' required maxlength='32'>Password<input name='password' type='password' maxlength='63'><button>Save and restart</button></form>";
-    web.send(200,"text/html",html);
-  });
-  web.on("/save", HTTP_POST, [](){
-    String s = web.arg("ssid"), p = web.arg("password");
-    if (!s.length() || s.length()>32 || p.length()>63) { web.send(400,"text/plain","Invalid credentials"); return; }
-    prefs.putString("ssid",s); prefs.putString("password",p);
-    web.send(200,"text/plain","Saved. Restarting.");
-    delay(500); ESP.restart();
-  });
-  web.begin();
-  screen("GTAVI-Radio-Setup");
-}
-
 void setup() {
   auto cfg = M5.config();
   cfg.internal_spk = true;
@@ -323,12 +320,9 @@ void setup() {
   darkTheme = prefs.getBool("darkTheme", true);
   ssid=prefs.getString("ssid","");
   password=prefs.getString("password","");
-  if (ssid.isEmpty()) { portal(); return; }
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.begin(ssid.c_str(),password.c_str());
-  started=millis();
-  screen("Connecting...");
+  WiFi.mode(WIFI_STA);WiFi.setSleep(false);WiFi.setAutoReconnect(true);
+  if(ssid.length())WiFi.begin(ssid.c_str(),password.c_str());
+  started=millis();draw();
 }
 
 void loop() {
@@ -338,36 +332,29 @@ void loop() {
   if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();}
   
   static bool connected=false;
-  if(setupMode){
-    auto t=M5.Touch.getDetail();
-    if(M5.BtnB.wasClicked()||(t.wasPressed()&&t.y>=208&&t.y<240)){
-      web.stop();WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);WiFi.setSleep(false);
-      setupMode=false;connected=false;page=ssid.length()?6:0;started=millis();
-      if(ssid.length()){WiFi.begin(ssid.c_str(),password.c_str());screen("Connecting...");}
-      else {screen("No saved Wi-Fi");}
-      return;
-    }
-    web.handleClient();delay(10);return;
-  }
+  if(scanning){int n=WiFi.scanComplete();if(n!=WIFI_SCAN_RUNNING){scanning=false;for(int i=0;i<n;i++){String name=WiFi.SSID(i);if(name.length())nets.push_back({name,WiFi.RSSI(i),WiFi.encryptionType(i)==WIFI_AUTH_OPEN});}WiFi.scanDelete();if(page==7)draw();}}
+  if(testing){if(WiFi.status()==WL_CONNECTED&&WiFi.SSID()==newSSID){testing=false;ssid=newSSID;password=newPass;prefs.putString("ssid",ssid);prefs.putString("password",password);netMessage="Network saved";page=6;connected=false;draw();}
+    else if(millis()-testStart>20000){netMessage="Connection failed";cancelTest();}
+    else{auto t=M5.Touch.getDetail();if(t.wasPressed()&&t.y>=205&&t.y<240)cancelTest();delay(10);return;}}
   if(WiFi.status()==WL_CONNECTED){
-    if(!connected){connected=true;loadStations();screen("Wi-Fi connected");}
+    if(!connected){connected=true;loadStations();draw();}
     started=millis();
     static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2)drawRadioArt();}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path+(path.startsWith("/api/artwork/")?"?size=160":"?size=128")!=wantedArt){requestArt(path);}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2)drawRadioMeta();}}
     if(playing&&!stations.empty()&&millis()-lastMeta>=5000){lastMeta=millis();MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);}
     if(page==2&&millis()-lastViz>=80){lastViz=millis();for(int i=0;i<8;i++){int h=playing?bands[i].load()*40/24:0;M5.Display.fillRect(12+i*37,172,29,40,darkTheme?0x1083:0xF79E);if(h)M5.Display.fillRect(12+i*37,212-h,29,h,0x045F);}}
     static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2)drawRadioControls();}
+  }else{
+    if(connected){connected=false;stopRadio();radioStatus="Disconnected";if(page==0||page==2||page==6)draw();}
+    if(ssid.length()&&!scanning&&millis()-started>20000){started=millis();WiFi.reconnect();}
+  }
     auto t=M5.Touch.getDetail();
     if(t.wasPressed()&&t.y<240)touch(t.x,t.y);
+    if(page>=6){if(M5.BtnB.wasHold()){page=3;draw();}delay(10);return;}
     if(M5.BtnA.wasHold()){volume=constrain(volume-16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
     if(M5.BtnC.wasHold()){volume=constrain(volume+16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
     if(M5.BtnB.wasHold()){page=0;draw();}
     if(M5.BtnA.wasClicked())changeStation(-1);
     if(M5.BtnC.wasClicked())changeStation(1);
-    if(M5.BtnB.wasClicked()){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
-  }else{
-    if(connected){connected=false;stopRadio();screen("Reconnecting...");WiFi.reconnect();}
-    if(millis()-started>20000&&currentStatus!="No saved Wi-Fi")portal();
-    if(currentStatus=="No saved Wi-Fi"){auto t=M5.Touch.getDetail();if(M5.BtnB.wasClicked()||(t.wasPressed()&&t.y>=205&&t.y<240))portal();}
-  }
+    if(M5.BtnB.wasClicked()&&!stations.empty()&&WiFi.status()==WL_CONNECTED){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
   if(!playing)delay(10);else delay(1);
 }
