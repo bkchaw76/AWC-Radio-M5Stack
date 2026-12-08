@@ -29,6 +29,7 @@ AudioGeneratorMP3* decoder=nullptr;
 static constexpr uint32_t btRingSize=8192;
 static Frame* btRing=nullptr;
 static std::atomic<uint32_t> btWrite{0},btRead{0},btUnderruns{0};
+static std::atomic<bool> radioBluetoothOnly{false};
 static std::atomic<bool> btReady{false},btPlaying{false},btPrefilled{false};
 static std::atomic<int> btVolume{64};
 static int32_t btFramesCallback(Frame* frames,int32_t count){
@@ -46,7 +47,7 @@ class RoutedOutput:public AudioOutputM5Speaker{
  using AudioOutputM5Speaker::AudioOutputM5Speaker;
  int16_t btMonitor[1024];size_t btMonitorIndex=0;
  bool ConsumeSample(int16_t sample[2]) override{
-  if(!btReady.load()||getRate()!=44100){btPlaying=false;return AudioOutputM5Speaker::ConsumeSample(sample);}
+  if(!btReady.load()||getRate()!=44100){btPlaying=false;if(radioBluetoothOnly.load()){vTaskDelay(1);return false;}return AudioOutputM5Speaker::ConsumeSample(sample);}
   uint32_t w=btWrite.load();if(w-btRead.load(std::memory_order_acquire)>=btRingSize)return false;
   btPlaying=true;int v=btVolume.load();
   btRing[w&(btRingSize-1)].channel1=(int32_t)sample[0]*v/255;
@@ -290,7 +291,7 @@ void statusIcons(bool force=false){
  uint16_t muted=darkTheme?0x52AA:0xBDF7;
  int btState=bluetoothStatus.load();
  if(btState!=oldBt||(force&&btState)){
-  if(!bt.getBuffer()){bt.setColorDepth(16);bt.createSprite(20,29);}
+  if(!bt.getBuffer()){bt.setPsram(true);bt.setColorDepth(16);if(!bt.createSprite(20,29))return;}
   if(bt.getBuffer()){
    bt.fillSprite(bg);
    if(btState){uint16_t c=btState==2?0x045F:muted;
@@ -305,13 +306,13 @@ void statusIcons(bool force=false){
  int raw=M5.Power.getBatteryLevel(),level=raw<0?-1:constrain(raw,0,100);
  bool charging=M5.Power.isCharging();
  if(force||bars!=oldBars){
-  if(!wifi.getBuffer()){wifi.setColorDepth(16);wifi.createSprite(26,29);}
+  if(!wifi.getBuffer()){wifi.setPsram(true);wifi.setColorDepth(16);if(!wifi.createSprite(26,29))return;}
   if(wifi.getBuffer()){wifi.fillSprite(bg);for(int i=0;i<4;i++){int h=4+i*4;wifi.fillRoundRect(3+i*5,20-h,4,h,1,i<bars?0x045F:muted);}
    if(!connected)wifi.drawLine(2,3,23,22,0xF800);
    wifi.pushSprite(230,5);oldBars=bars;}
  }
  if(force||level!=oldLevel||charging!=oldCharging){
-  if(!battery.getBuffer()){battery.setColorDepth(16);battery.createSprite(33,29);}
+  if(!battery.getBuffer()){battery.setPsram(true);battery.setColorDepth(16);if(!battery.createSprite(33,29))return;}
   if(battery.getBuffer()){battery.fillSprite(bg);
    uint16_t color=charging?0x05E0:level>=0&&level<=20?0xF800:fg();
    battery.drawRoundRect(2,5,27,14,3,fg());battery.fillRect(29,9,2,6,fg());
@@ -320,7 +321,7 @@ void statusIcons(bool force=false){
    battery.pushSprite(256,5);oldCharging=charging;}
  }
  if(force||level!=oldLevel){
-  if(!percent.getBuffer()){percent.setColorDepth(16);percent.createSprite(31,29);}
+  if(!percent.getBuffer()){percent.setPsram(true);percent.setColorDepth(16);if(!percent.createSprite(31,29))return;}
   if(percent.getBuffer()){percent.fillSprite(bg);uiFont(percent,1);percent.setTextColor(fg());String t=level<0?"--%":String(level)+"%";percent.setCursor(max(0,31-percent.textWidth(t)),7);percent.print(t);percent.pushSprite(289,5);oldLevel=level;}
  }
  oldTheme=darkTheme;
@@ -339,7 +340,7 @@ uint32_t marqueeStart=0;
 int marqueeLast=-1;
 bool marqueeDone=false;
 void drawSongTitle(bool force=true){
- if(!titleCanvas.getBuffer()){titleCanvas.setColorDepth(16);if(!titleCanvas.createSprite(180,20))return;}
+ if(!titleCanvas.getBuffer()){titleCanvas.setPsram(true);titleCanvas.setColorDepth(16);if(!titleCanvas.createSprite(180,20))return;}
  uiFont(titleCanvas,1.5f);titleCanvas.setTextColor(fg());titleCanvas.setTextWrap(false,false);
  if(marqueeTitle!=songTitle){marqueeTitle=songTitle;marqueeStart=millis();marqueeLast=-1;marqueeDone=false;}
  int travel=max(0,(int)titleCanvas.textWidth(songTitle)-176);
@@ -401,7 +402,7 @@ bool stationCanvasReady=false;
 void drawStationRow(int i){
  int k=top+i;if(k>=(int)stations.size())return;
  int y=42+i*86;bool active=playing&&k==selected;uint16_t bg=active?0x1AAB:panel(),ink=active?0xffff:fg();
- if(!stationCanvasReady){stationCanvas.setColorDepth(16);stationCanvasReady=stationCanvas.createSprite(300,80)!=nullptr;}
+ if(!stationCanvasReady){stationCanvas.setPsram(true);stationCanvas.setColorDepth(16);stationCanvasReady=stationCanvas.createSprite(300,80)!=nullptr;}
  if(!stationCanvasReady){M5.Display.fillRoundRect(10,y,300,80,5,bg);label(94,y+30,stations[k].substring(0,20),2,ink);return;}
  stationCanvas.fillSprite(darkTheme?0x1083:0xF79E);stationCanvas.fillRoundRect(0,0,300,80,5,bg);
  if(active)stationCanvas.drawRoundRect(0,0,300,80,5,0x045F);
@@ -456,7 +457,7 @@ void serviceListLogos(){
 }
 M5Canvas homeNowCanvas(&M5.Display);
 void drawHomeNow(){
- if(!homeNowCanvas.getBuffer()){homeNowCanvas.setColorDepth(16);if(!homeNowCanvas.createSprite(144,80))return;}
+ if(!homeNowCanvas.getBuffer()){homeNowCanvas.setPsram(true);homeNowCanvas.setColorDepth(16);if(!homeNowCanvas.createSprite(144,80))return;}
  homeNowCanvas.fillSprite(darkTheme?0x1083:0xF79E);
  homeNowCanvas.fillRoundRect(0,0,144,80,10,panel());
  auto line=[](int y,String v,float size,uint16_t color){
@@ -470,7 +471,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.14";
+static const char* firmwareVersion="v1.0.0-beta.15";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -593,6 +594,7 @@ void touch(int x,int y){
 void setup() {
   Serial.begin(115200);
   Preferences boot;boot.begin("bt-boot",false);bool enableBt=boot.getBool("once",false);if(enableBt)boot.remove("once");boot.end();
+  radioBluetoothOnly=enableBt;
   if(enableBt){
    btRing=(Frame*)ps_malloc(btRingSize*sizeof(Frame));
    if(btRing){radioBtStarted=true;btInit();}
@@ -607,7 +609,7 @@ void setup() {
 
   btDiag("after WiFi init");
   auto cfg = M5.config();
-  cfg.internal_spk = true;
+  cfg.internal_spk = !enableBt;
   M5.begin(cfg);
   networkMemory=ps_malloc(networkSize);
   codecMemory=ps_malloc(codecSize);
@@ -615,17 +617,17 @@ void setup() {
   speakerConfig.sample_rate=48000;
   speakerConfig.task_pinned_core=1;
   M5.Speaker.config(speakerConfig);
-  M5.Speaker.begin();
+  if(!enableBt)M5.Speaker.begin();
   output.setup();
-  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue)xTaskCreatePinnedToCore(spectrumTask,"spectrum",4096,nullptr,1,nullptr,0);
+  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue&&!enableBt)xTaskCreatePinnedToCore(spectrumTask,"spectrum",4096,nullptr,1,nullptr,0);
   output.setMonitor(monitorPCM,nullptr);
   artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady){if(!LittleFS.exists("/art"))LittleFS.mkdir("/art");cacheStats();}
-  logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",6144,nullptr,1,nullptr,0);
-  metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",6144,nullptr,1,nullptr,0);
+  logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));if(!enableBt)xTaskCreatePinnedToCore(artTask,"artwork",6144,nullptr,1,nullptr,0);
+  metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));if(!enableBt)xTaskCreatePinnedToCore(metaTask,"metadata",6144,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
-  xTaskCreatePinnedToCore(audioTask,"radio",12288,nullptr,2,nullptr,1);
+  xTaskCreatePinnedToCore(audioTask,"radio",enableBt?8192:12288,nullptr,2,nullptr,1);
   M5.Speaker.setVolume(volume);
-  M5.Speaker.tone(880, 150);
+  if(!enableBt)M5.Speaker.tone(880, 150);
   Serial.begin(115200);
   Serial.printf("Reset reason: %d\n",(int)esp_reset_reason());
   btDiag("after UI and workers");
@@ -641,7 +643,7 @@ bool overlayArtDirty=false,overlayMetaDirty=false,overlayControlsDirty=false;
 uint32_t volumeChanged=0,volumeRepeat=0;
 int volumeDirection=0;
 void paintVolumeOverlay(){
- if(!volumeCanvas.getBuffer()){volumeCanvas.setColorDepth(16);if(!volumeCanvas.createSprite(196,60))return;}
+ if(!volumeCanvas.getBuffer()){volumeCanvas.setPsram(true);volumeCanvas.setColorDepth(16);if(!volumeCanvas.createSprite(196,60))return;}
  if(volumePage!=page||!volumeUnderlay)return;
  if(paintedVolume==volume)return;
  paintedVolume=volume;
@@ -728,7 +730,7 @@ void loop() {
     static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2){if(volumeOverlay)overlayArtDirty=true;else drawRadioArt();}}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path+(path.startsWith("/api/artwork/")?"?size=160":"?size=128")!=wantedArt){requestArt(path);}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2||page==0){if(volumeOverlay)overlayMetaDirty=true;else if(page==2)drawRadioMeta();else drawHomeNow();}}}
     if(playing&&!stations.empty()&&millis()-lastMeta>=5000){lastMeta=millis();MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);}
     if(page==2&&!volumeOverlay&&!marqueeDone){static uint32_t lastMarquee=0;if(millis()-lastMarquee>=45){lastMarquee=millis();drawSongTitle(false);}}
-    if(page==2&&millis()-lastViz>=80){lastViz=millis();static M5Canvas viz(&M5.Display);static int previous[8]={-1,-1,-1,-1,-1,-1,-1,-1};static uint32_t lastPush=0;int heights[8];bool changed=millis()-lastPush>=500;for(int i=0;i<8;i++){heights[i]=playing?bands[i].load()*40/24:0;if(heights[i]!=previous[i])changed=true;}if(changed){if(!viz.getBuffer()){viz.setColorDepth(16);viz.createSprite(288,40);}if(viz.getBuffer()){viz.fillSprite(darkTheme?0x1083:0xF79E);for(int i=0;i<8;i++){previous[i]=heights[i];if(heights[i])viz.fillRect(i*37,40-heights[i],29,heights[i],0x045F);}viz.pushSprite(12,172);lastPush=millis();}}}
+    if(page==2&&millis()-lastViz>=80){lastViz=millis();static M5Canvas viz(&M5.Display);static int previous[8]={-1,-1,-1,-1,-1,-1,-1,-1};static uint32_t lastPush=0;int heights[8];bool changed=millis()-lastPush>=500;for(int i=0;i<8;i++){heights[i]=playing?bands[i].load()*40/24:0;if(heights[i]!=previous[i])changed=true;}if(changed){if(!viz.getBuffer()){viz.setPsram(true);viz.setColorDepth(16);viz.createSprite(288,40);}if(viz.getBuffer()){viz.fillSprite(darkTheme?0x1083:0xF79E);for(int i=0;i<8;i++){previous[i]=heights[i];if(heights[i])viz.fillRect(i*37,40-heights[i],29,heights[i],0x045F);}viz.pushSprite(12,172);lastPush=millis();}}}
     static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2||page==0){if(volumeOverlay)overlayControlsDirty=true;else if(page==2)drawRadioControls();else drawHomeNow();}}
   }else{
     if(connected){connected=false;stopRadio();radioStatus="Disconnected";if(page==0||page==2||page==6)draw();}
