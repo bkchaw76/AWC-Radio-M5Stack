@@ -28,4 +28,5 @@ jobs:
             AWC-Radio-Core2.bin
             .pio/build/m5stack-core2/firmware.bin
             .pio/build/m5stack-core2/partitions.bin
+            .pio/build/m5stack-core2/firmware.elf
           include-hidden-files: true
