@@ -167,16 +167,23 @@ void draw(){
     for(int i=0;i<4 && top+i<(int)stations.size();i++){int k=top+i;tile(12,43+i*40,296,36,stations[k].substring(0,23),"");}
     label(12,213,"Back",2,fg());label(128,213,"Up",2,fg());label(242,213,"Down",2,fg());
   }else if(page==2){
-    M5.Display.fillRoundRect(12,48,296,88,12,panel());
-    label(24,55,stations.empty()?"No stations":stations[selected].substring(0,23),2,fg());
-    label(24,77,songTitle.substring(0,43),1,fg());label(24,90,songArtist.substring(0,43),1,fg());
-    label(24,116,radioStatus,1,fg());
-    tile(12,148,92,54,"Prev","");tile(114,148,92,54,playing?"Stop":"Play","");tile(216,148,92,54,"Next","");
-    label(12,216,"Back",2,fg());
+    M5.Display.fillRoundRect(12,48,116,116,8,panel());
+    M5.Display.drawCircle(70,101,34,0x6473);
+    M5.Display.drawCircle(70,101,13,0x045F);
+    M5.Display.fillCircle(70,101,3,fg());
+    label(28,149,"GTA VI RADIO",1,fg());
+    label(140,48,"LIVE RADIO",1,0x045F);
+    String name=stations.empty()?"No stations":stations[selected];
+    label(140,65,name.substring(0,14),2,fg());
+    label(140,83,name.substring(min(14,(int)name.length()),28),2,fg());
+    label(140,108,songTitle.substring(0,27),1,fg());
+    label(140,122,songArtist.substring(0,27),1,fg());
+    label(140,145,radioStatus,1,fg());
+    label(12,222,"Previous",1,fg());label(132,222,playing?"Stop":"Play",1,fg());label(270,222,"Next",1,fg());
   }else if(page==3){
     tile(12,44,296,44,darkTheme?"Theme: Dark":"Theme: Light","Tap to change");
     tile(12,96,144,48,"Vol -",String(volume));tile(164,96,144,48,"Vol +",String(volume));
-    tile(12,152,296,48,"Speaker test","");label(12,216,"Back",2,fg());
+    tile(12,152,144,48,"Speaker test","");tile(164,152,144,48,"Wi-Fi setup","");label(12,216,"Back",2,fg());
   }
 }
 void screen(const String& status) {
@@ -186,14 +193,14 @@ void screen(const String& status) {
   label(12,10,"GTA VI Radio",2,fg());statusIcons();
   tile(12,48,296,80,status,"Wi-Fi setup");
   label(12,144,setupMode?WiFi.softAPIP().toString():WiFi.localIP().toString(),2,fg());
-  label(12,208,"Hold A: Wi-Fi setup",2,fg());
+  label(12,208,"Wi-Fi setup",2,fg());
 }
 void changeStation(int delta){if(stations.empty())return;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;draw();}
 void touch(int x,int y){
   if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;else {stopRadio();portal();return;}}}
   else if(page==1){if(y>=43&&y<203){int k=top+(y-43)/40;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=205){if(x<100)page=0;else if(x<220)top=max(0,top-4);else top=min(max(0,(int)stations.size()-1),top+4);}}
-  else if(page==2){if(y>=148&&y<202){if(x<110){changeStation(-1);return;}if(x>210){changeStation(1);return;}if(playing){stopRadio();radioStatus="Stopped";}else startRadio();}else if(y>=205)page=0;}
-  else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200&&!playing)M5.Speaker.tone(660,250);else if(y>=205)page=0;}
+  else if(page==2){return;}
+  else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){stopRadio();portal();return;}if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=0;}
   draw();
 }
 void portal() {
@@ -262,7 +269,7 @@ void loop() {
   M5.update();
   static uint32_t lastIcons=0;
   if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();}
-  if(M5.BtnA.wasHold()&&!setupMode){stopRadio();portal();}
+  
   if(setupMode){web.handleClient();delay(10);return;}
   static bool connected=false;
   if(WiFi.status()==WL_CONNECTED){
@@ -270,10 +277,13 @@ void loop() {
     started=millis();
     static uint32_t lastMeta=0,lastViz=0;MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2)draw();}}
     if(playing&&!stations.empty()&&millis()-lastMeta>=5000){lastMeta=millis();MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);}
-    if(page==2&&millis()-lastViz>=80){lastViz=millis();for(int i=0;i<8;i++){int h=playing?bands[i].load():0;M5.Display.fillRect(178+i*15,105,11,25,panel());if(h)M5.Display.fillRect(178+i*15,130-h,11,h,0x045F);}}
+    if(page==2&&millis()-lastViz>=80){lastViz=millis();for(int i=0;i<8;i++){int h=playing?bands[i].load()*40/24:0;M5.Display.fillRect(12+i*37,172,29,40,darkTheme?0x1083:0xF79E);if(h)M5.Display.fillRect(12+i*37,212-h,29,h,0x045F);}}
     static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2)draw();}
     auto t=M5.Touch.getDetail();
     if(t.wasPressed()&&t.y<240)touch(t.x,t.y);
+    if(M5.BtnA.wasHold()){volume=constrain(volume-16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
+    if(M5.BtnC.wasHold()){volume=constrain(volume+16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
+    if(M5.BtnB.wasHold()){page=0;draw();}
     if(M5.BtnA.wasClicked())changeStation(-1);
     if(M5.BtnC.wasClicked())changeStation(1);
     if(M5.BtnB.wasClicked()){if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;draw();}
