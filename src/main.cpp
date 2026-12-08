@@ -197,6 +197,40 @@ void tile(int x,int y,int w,int h,const String& title,const String& sub){
 // Bluetooth state is published by the future A2DP connection controller.
 // 0 = disconnected, 1 = connecting, 2 = connected.
 std::atomic<uint8_t> bluetoothStatus{0};
+// Experimental A2DP connection test, explicitly enabled over serial.
+#include <BluetoothA2DPSource.h>
+BluetoothA2DPSource* btSource=nullptr;
+char btTarget[128]={};
+int32_t btSilence(uint8_t* data,int32_t len){memset(data,0,len);return len;}
+void btConnection(esp_a2d_connection_state_t state,void*){
+ bluetoothStatus.store(state==ESP_A2D_CONNECTION_STATE_CONNECTED?2:state==ESP_A2D_CONNECTION_STATE_CONNECTING?1:0);
+}
+void btTestTask(void*){
+ btSource=new BluetoothA2DPSource();
+ btSource->set_local_name("GTA VI Radio");
+ btSource->set_auto_reconnect(false);
+ btSource->set_data_callback(btSilence);
+ btSource->set_on_connection_state_changed(btConnection,nullptr);
+ btSource->start(btTarget);
+ vTaskDelete(nullptr);
+}
+void serviceBluetoothTest(){
+ static String command;
+ while(Serial.available()){
+  char c=Serial.read();
+  if(c=='\r')continue;
+  if(c=='\n'){
+   if(command.startsWith("bt connect ")&&!btSource&&!playing){
+    String name=command.substring(11);name.trim();
+    if(name.length()&&name.length()<sizeof(btTarget)){
+     name.toCharArray(btTarget,sizeof(btTarget));bluetoothStatus=1;
+     if(xTaskCreatePinnedToCore(btTestTask,"bt-test",8192,nullptr,1,nullptr,0)!=pdPASS)bluetoothStatus=0;
+    }
+   }
+   command="";
+  }else if(command.length()<140)command+=c;
+ }
+}
 void statusIcons(bool force=false){
  static M5Canvas wifi(&M5.Display),battery(&M5.Display),percent(&M5.Display),bt(&M5.Display);
  static int oldBt=0;
@@ -538,6 +572,7 @@ void serviceVolume(){
 void loop() {
   M5.update();
   validateTouchButton();
+  serviceBluetoothTest();
   serviceVolume();
   serviceListLogos();
   static unsigned shownCache=0; if(page==4&&shownCache!=cacheUsed.load()){shownCache=cacheUsed.load();draw();}
