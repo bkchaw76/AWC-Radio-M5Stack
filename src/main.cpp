@@ -458,12 +458,16 @@ void paintVolumeOverlay(){
 void serviceVolume(){
  uint32_t now=millis();
  int direction=0;
- if(M5.BtnA.wasHold())direction=-1;
- else if(M5.BtnC.wasHold())direction=1;
- if(direction){volumeDirection=direction;volumeRepeat=now;}
- else if(volumeDirection){
-  if((volumeDirection<0&&!M5.BtnA.isPressed())||(volumeDirection>0&&!M5.BtnC.isPressed()))volumeDirection=0;
-  else if(now-volumeRepeat>=160){direction=volumeDirection;volumeRepeat=now;}
+ bool a=M5.BtnA.isPressed(),b=M5.BtnB.isPressed(),c=M5.BtnC.isPressed();
+ if(b||a==c){volumeDirection=0;}
+ else {
+  if(a&&M5.BtnA.wasHold())direction=-1;
+  else if(c&&M5.BtnC.wasHold())direction=1;
+  if(direction){volumeDirection=direction;volumeRepeat=now;}
+  else if(volumeDirection){
+   if((volumeDirection<0&&!a)||(volumeDirection>0&&!c))volumeDirection=0;
+   else if(now-volumeRepeat>=160){direction=volumeDirection;volumeRepeat=now;}
+  }
  }
  if(direction){int next=constrain(volume+direction*8,0,255);if(next!=volume){volume=next;M5.Speaker.setVolume(volume);volumeDirty=true;}volumeChanged=now;if(!volumeOverlay){if(!volumeUnderlay)volumeUnderlay=(uint16_t*)ps_malloc(196*60*2);if(volumeUnderlay){M5.Display.readRect(62,90,196,60,volumeUnderlay);volumePage=page;paintedVolume=-1;volumeOverlay=true;}}}
  if(volumeOverlay&&(volumePage!=page||(!volumeDirection&&now-volumeChanged>=1300))){volumeOverlay=false;if(volumePage==page&&volumeUnderlay){M5.Display.pushImage(62,90,196,60,volumeUnderlay);if(page==2){drawRadioArt();drawRadioMeta();drawRadioControls();}else if(page==0){drawHomeNow();}else if(page==3){tile(12,96,144,48,"Vol -",String(volume));tile(164,96,144,48,"Vol +",String(volume));}}paintedVolume=-1;}
@@ -494,7 +498,7 @@ void loop() {
     if(ssid.length()&&!scanning&&millis()-started>20000){started=millis();WiFi.reconnect();}
   }
     auto t=M5.Touch.getDetail();
-    if(t.wasPressed()&&t.y<240)touch(t.x,t.y);
+    if(t.wasPressed()&&t.y>=0&&t.y<240&&!M5.BtnA.isPressed()&&!M5.BtnB.isPressed()&&!M5.BtnC.isPressed())touch(t.x,t.y);
     if(page>=6){if(M5.BtnB.wasHold()){page=0;draw();}if(volumeOverlay)paintVolumeOverlay();delay(10);return;}
     if(M5.BtnB.wasHold()&&page!=0){page=0;draw();}
     if(M5.BtnA.wasClicked()){if(page==2)changeStation(-1);else if(page==1&&top>0){top=max(0,top-2);drawStationList();}}
