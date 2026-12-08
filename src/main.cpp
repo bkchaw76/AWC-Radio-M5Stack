@@ -182,30 +182,38 @@ void label(int x,int y,const String& text,int size=2,uint16_t color=0xffff){
 void tile(int x,int y,int w,int h,const String& title,const String& sub){
   M5.Display.fillRoundRect(x,y,w,h,10,panel());label(x+10,y+12,title,2,fg());label(x+10,y+h-19,sub,1,fg());
 }
-void statusIcons(){
-  auto& d=M5.Display;
-  uint16_t bg=darkTheme?0x1083:0xF79E;
-  uint16_t muted=darkTheme?0x52AA:0xBDF7;
-  d.fillRect(230,5,90,29,bg);
-  bool connected=WiFi.status()==WL_CONNECTED;
-  int rssi=connected?WiFi.RSSI():-100;
-  int bars=!connected?0:rssi>=-55?4:rssi>=-67?3:rssi>=-78?2:1;
-  for(int i=0;i<4;i++){int h=4+i*4;d.fillRoundRect(233+i*5,25-h,4,h,1,i<bars?0x045F:muted);}
-  if(!connected){d.drawLine(232,8,253,27,0xF800);}
-  int level=M5.Power.getBatteryLevel();
-  bool charging=M5.Power.isCharging();
-  uint16_t batteryColor=charging?0x05E0:level>=0&&level<=20?0xF800:fg();
-  d.drawRoundRect(258,10,27,14,3,fg());
-  d.fillRect(285,14,2,6,fg());
-  if(level>=0){int w=constrain(level,0,100)*21/100;if(w)d.fillRect(261,13,w,8,batteryColor);}
-  if(charging){
-    // Center the charging bolt over the battery, with a contrasting outline.
-    d.fillTriangle(273,8,265,18,273,18,0x0000);
-    d.fillTriangle(269,26,278,15,269,15,0x0000);
-    d.fillTriangle(272,10,267,17,272,17,0xFFE0);
-    d.fillTriangle(270,24,276,16,270,16,0xFFE0);
-  }
-  label(291,12,level<0?"--%":String(constrain(level,0,100))+"%",1,fg());
+void statusIcons(bool force=false){
+ static M5Canvas wifi(&M5.Display),battery(&M5.Display),percent(&M5.Display);
+ static int oldBars=-1,oldLevel=-999;
+ static bool oldCharging=false,oldTheme=false;
+ force=force||oldTheme!=darkTheme;
+ uint16_t bg=darkTheme?0x1083:0xF79E;
+ uint16_t muted=darkTheme?0x52AA:0xBDF7;
+ bool connected=WiFi.status()==WL_CONNECTED;
+ int rssi=connected?WiFi.RSSI():-100;
+ int bars=!connected?0:rssi>=-55?4:rssi>=-67?3:rssi>=-78?2:1;
+ int raw=M5.Power.getBatteryLevel(),level=raw<0?-1:constrain(raw,0,100);
+ bool charging=M5.Power.isCharging();
+ if(force||bars!=oldBars){
+  if(!wifi.getBuffer()){wifi.setColorDepth(16);wifi.createSprite(26,29);}
+  if(wifi.getBuffer()){wifi.fillSprite(bg);for(int i=0;i<4;i++){int h=4+i*4;wifi.fillRoundRect(3+i*5,20-h,4,h,1,i<bars?0x045F:muted);}
+   if(!connected)wifi.drawLine(2,3,23,22,0xF800);
+   wifi.pushSprite(230,5);oldBars=bars;}
+ }
+ if(force||level!=oldLevel||charging!=oldCharging){
+  if(!battery.getBuffer()){battery.setColorDepth(16);battery.createSprite(33,29);}
+  if(battery.getBuffer()){battery.fillSprite(bg);
+   uint16_t color=charging?0x05E0:level>=0&&level<=20?0xF800:fg();
+   battery.drawRoundRect(2,5,27,14,3,fg());battery.fillRect(29,9,2,6,fg());
+   if(level>=0){int w=level*21/100;if(w)battery.fillRect(5,8,w,8,color);}
+   if(charging){battery.fillTriangle(17,3,9,13,17,13,0x0000);battery.fillTriangle(13,21,22,10,13,10,0x0000);battery.fillTriangle(16,5,11,12,16,12,0xFFE0);battery.fillTriangle(14,19,20,11,14,11,0xFFE0);}
+   battery.pushSprite(256,5);oldCharging=charging;}
+ }
+ if(force||level!=oldLevel){
+  if(!percent.getBuffer()){percent.setColorDepth(16);percent.createSprite(31,29);}
+  if(percent.getBuffer()){percent.fillSprite(bg);uiFont(percent,1);percent.setTextColor(fg());String t=level<0?"--%":String(level)+"%";percent.setCursor(max(0,31-percent.textWidth(t)),7);percent.print(t);percent.pushSprite(289,5);oldLevel=level;}
+ }
+ oldTheme=darkTheme;
 }
 void drawRadioArt(){
     M5.Display.fillRoundRect(12,48,116,116,8,panel());
@@ -342,7 +350,7 @@ void drawHomeNow(){
 }
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
-  label(12,10,"GTA VI Radio",2,fg());statusIcons();
+  label(12,10,"GTA VI Radio",2,fg());statusIcons(true);
   M5.Display.drawFastHLine(12,35,296,0x045F);
   if(page==0){
     tile(12,48,144,80,"Radio",String(stations.size())+" stations");
