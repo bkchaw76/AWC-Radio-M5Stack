@@ -20,6 +20,13 @@ std::vector<String> stations;
 AudioFileSourceHTTPStream* source=nullptr;
 AudioGeneratorMP3* decoder=nullptr;
 AudioOutputM5Speaker output(&M5.Speaker,0);
+std::atomic<unsigned> pcmPeak{0};
+std::atomic<unsigned> pcmFrames{0};
+void monitorPCM(void*,const int16_t* data,size_t frames){
+ unsigned peak=0;
+ if(data)for(size_t i=0;i<frames*2;i++){unsigned v=abs((int)data[i]);if(v>peak)peak=v;}
+ pcmPeak=peak;pcmFrames+=frames;
+}
 int selected=0, page=0, top=0, volume=64;
 String radioStatus="Ready";
 String encoded(const String& name) {
@@ -32,7 +39,7 @@ bool loadStations(){
   HTTPClient http; http.setTimeout(3500); http.begin(String(server)+"/api/stations");
   int code=http.GET(); stations.clear();
   if(code==200){JsonDocument doc; if(!deserializeJson(doc,http.getString())) for(JsonObject item:doc.as<JsonArray>()){const char* n=item["name"];if(n)stations.push_back(String(n));}}
-  http.end(); selected=0;top=0;radioStatus=stations.empty()?"Server unavailable":"Ready";return !stations.empty();
+  http.end(); selected=0;top=0;stations.push_back("Radio Paradise (TEST)");radioStatus="Ready";return true;
 }
 QueueHandle_t audioCommands;
 std::atomic<bool> playing{false};
@@ -42,12 +49,12 @@ void stopRadio(){AudioCommand c={};xQueueOverwrite(audioCommands,&c);playing=fal
 void startRadio(){
  if(stations.empty())return;
  AudioCommand c={};c.play=true;
- String url=String(server)+"/api/stations/"+encoded(stations[selected])+"/stream?codec=mp3&bitrate=128";
+ String url=stations[selected]=="Radio Paradise (TEST)" ? String("http://stream.radioparadise.com/mp3-128") : String(server)+"/api/stations/"+encoded(stations[selected])+"/stream?codec=mp3&bitrate=128";
  url.toCharArray(c.url,sizeof(c.url));xQueueOverwrite(audioCommands,&c);playing=true;radioStatus="Connecting";
 }
 void audioTask(void*){
  AudioCommand c;
- uint32_t frames=0;
+ uint32_t frames=0, lastLog=0;
  for(;;){
   vTaskDelay(1);
   if(xQueueReceive(audioCommands,&c,0)==pdTRUE){
@@ -71,6 +78,7 @@ void audioTask(void*){
    }
   }
   if(decoder){
+   if(millis()-lastLog>=2000){lastLog=millis();Serial.printf("Audio: bytes=%lu buffer=%lu frames=%u rate=%lu peak=%u volume=%d\\n",(unsigned long)source->getPos(),(unsigned long)buffered->getFillLevel(),pcmFrames.load(),(unsigned long)output.getRate(),pcmPeak.load(),M5.Speaker.getVolume());}
    if(!decoder->loop()){stopAudio();audioState=3;}
    else if(output.getFrames()!=frames)audioState=2;
   }
@@ -198,6 +206,7 @@ void setup() {
   M5.Speaker.config(speakerConfig);
   M5.Speaker.begin();
   output.setup();
+  output.setMonitor(monitorPCM,nullptr);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
   xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,1,nullptr,1);
   M5.Speaker.setVolume(64);
@@ -219,7 +228,7 @@ void setup() {
 void loop() {
   M5.update();
   static uint32_t lastIcons=0;
-  if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();}
+  if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();if(!setupMode&&page==2&&WiFi.status()==WL_CONNECTED){M5.Display.fillRect(160,110,140,18,panel());label(164,111,"PCM "+String(pcmPeak.load()),1,fg());}}
   if(M5.BtnA.wasHold()&&!setupMode){stopRadio();portal();}
   if(setupMode){web.handleClient();delay(10);return;}
   static bool connected=false;
