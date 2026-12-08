@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <atomic>
 /*
   Streaming of sound data with Bluetooth to other Bluetooth device.
   We can build a list of available devices and connect to a specific one,
@@ -25,14 +26,19 @@ BluetoothA2DPSource a2dp_source;
 
 // The supported audio codec in ESP32 A2DP is SBC. SBC audio stream is encoded
 // from PCM data normally formatted as 44.1kHz sampling rate, two-channel 16-bit sample data
-static int16_t btToneSamples[337];
+static int16_t btToneSamples[100];
+static std::atomic<uint32_t> btCallbacks{0}, btFrames{0};
+static std::atomic<int> btAudioState{-1};
+void audioStateChanged(esp_a2d_audio_state_t state, void*) { btAudioState.store((int)state); }
 int32_t get_data_frames(Frame *frame, int32_t frame_count) {
     static unsigned pos=0;
     for(int32_t i=0;i<frame_count;i++){
         frame[i].channel1=btToneSamples[pos];
         frame[i].channel2=btToneSamples[pos];
-        if(++pos==337)pos=0;
+        if(++pos==100)pos=0;
     }
+    btCallbacks.fetch_add(1, std::memory_order_relaxed);
+    btFrames.fetch_add(frame_count, std::memory_order_relaxed);
     return frame_count;
 }
 void connectionState(esp_a2d_connection_state_t state, void*) {
@@ -50,19 +56,22 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.8 - precomputed tone");
+  Serial.println("BT test 0.9 - audio diagnostics");
 
-  for(unsigned i=0;i<337;i++) btToneSamples[i]=(int16_t)(3000.0*sin(2.0*PI*i/337.0));
+  for(unsigned i=0;i<100;i++) btToneSamples[i]=(int16_t)(12000.0*sin(2.0*PI*i/100.0));
   a2dp_source.set_on_connection_state_changed(connectionState, nullptr);
+  a2dp_source.set_on_audio_state_changed(audioStateChanged, nullptr);
   a2dp_source.set_ssid_callback(isValid);
   a2dp_source.set_auto_reconnect(false);
   a2dp_source.set_data_callback_in_frames(get_data_frames);
-  a2dp_source.set_volume(15);
+  a2dp_source.set_volume(45);
   a2dp_source.start();  
 
 }
 
 void loop() {
   // to prevent watchdog in release > 1.0.6
+  static uint32_t last=0;
+  if(millis()-last>=1000){last=millis();Serial.printf("Audio state=%d callbacks/s=%lu frames/s=%lu\n",btAudioState.load(),(unsigned long)btCallbacks.exchange(0),(unsigned long)btFrames.exchange(0));}
   delay(10);
 }
