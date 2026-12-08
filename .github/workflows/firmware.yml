@@ -11,7 +11,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install platformio
+      - run: pip install platformio pillow
+      - name: Generate embedded Inter fonts
+        run: python scripts/inter_fonts.py
       - run: pio run
       - name: Merge firmware for browser flashing
         run: |
