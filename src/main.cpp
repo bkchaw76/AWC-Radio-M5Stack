@@ -50,7 +50,7 @@ struct ArtResult {char path[256];uint8_t* data;size_t size;};
 QueueHandle_t artRequests,artResults;
 String wantedArt,loadedArt;
 uint8_t* artData=nullptr;size_t artSize=0;
-void requestArt(const String& path){if(path==wantedArt)return;wantedArt=path;loadedArt="";free(artData);artData=nullptr;artSize=0;ArtRequest req={};path.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}
+void requestArt(const String& original){String path=original+(original.startsWith("/api/artwork/")?"?size=160":"?size=128");if(path==wantedArt)return;wantedArt=path;loadedArt="";free(artData);artData=nullptr;artSize=0;ArtRequest req={};path.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}
 bool artCacheReady=false;
 String cacheName(const char* path){unsigned char digest[32];mbedtls_sha256_ret((const unsigned char*)path,strlen(path),digest,0);char hex[65];for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);return String("/art/")+hex;}
 void trimArtCache(size_t incoming){
@@ -305,7 +305,7 @@ void loop() {
   if(WiFi.status()==WL_CONNECTED){
     if(!connected){connected=true;loadStations();screen("Wi-Fi connected");}
     started=millis();
-    static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2)draw();}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path!=wantedArt){requestArt(path);if(page==2)draw();}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2)draw();}}
+    static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2)draw();}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path+(path.startsWith("/api/artwork/")?"?size=160":"?size=128")!=wantedArt){requestArt(path);if(page==2)draw();}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2)draw();}}
     if(playing&&!stations.empty()&&millis()-lastMeta>=5000){lastMeta=millis();MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);}
     if(page==2&&millis()-lastViz>=80){lastViz=millis();for(int i=0;i<8;i++){int h=playing?bands[i].load()*40/24:0;M5.Display.fillRect(12+i*37,172,29,40,darkTheme?0x1083:0xF79E);if(h)M5.Display.fillRect(12+i*37,212-h,29,h,0x045F);}}
     static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2)draw();}
