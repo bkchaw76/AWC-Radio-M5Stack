@@ -486,7 +486,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.21";
+static const char* firmwareVersion="v1.0.0-beta.22";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -526,7 +526,7 @@ void draw(){
     if(bluetoothStatus==2){btValue="Connected";portENTER_CRITICAL(&btLock);for(int k=0;k<btCount;k++)if(!memcmp(btChosen,btDevices[k].mac,6)){char name[64];memcpy(name,btDevices[k].name,64);portEXIT_CRITICAL(&btLock);btValue=String(name).substring(0,18);goto btValueReady;}portEXIT_CRITICAL(&btLock);}
     btValueReady:
     settingsRow(1,"Bluetooth",btValue);
-    settingsRow(2,"Audio output",btReady.load()?"Bluetooth":"Auto / Speaker");
+    settingsRow(2,"Audio output",radioBluetoothOnly.load()?"Bluetooth":"Speaker");
     settingsRow(3,"Display",darkTheme?"Dark":"Light");
     label(12,222,"Back",1,fg());label(145,222,"Home",1,fg());label(278,222,"Next",1,fg());
   }else if(page==15){
@@ -549,8 +549,8 @@ void draw(){
     label(12,190,"Up",1,fg());label(85,190,"Down",1,fg());label(220,190,"Scan",2,fg());label(12,218,"Back",2,fg());
     label(100,222,"Restart to turn off",1,fg());
   }else if(page==11){
-    tile(12,48,144,64,"Volume -",String(volume*100/255)+"%");tile(164,48,144,64,"Volume +",String(volume*100/255)+"%");
-    tile(12,128,296,64,"Speaker test","Stop radio first");label(12,218,"Back",2,fg());
+    tile(12,48,296,64,"Built-in speaker",radioBluetoothOnly.load()?"Tap to switch (restart)":"Selected");
+    tile(12,128,296,64,"Bluetooth",radioBluetoothOnly.load()?(btReady.load()?"Connected":"Pair in Bluetooth settings"):"Tap to switch (restart)");label(12,218,"Back",2,fg());
   }else if(page==4){
     tile(12,48,296,64,"Artwork cache",String(cacheUsed.load()/1024)+" / "+String(cacheTotal.load()/1024)+" KB");
     tile(12,128,296,64,"Clear artwork cache","Tap to confirm");label(12,216,"Back",2,fg());
@@ -590,7 +590,7 @@ void touch(int x,int y){
    else if(y>=185&&y<215){if(x>=200)startBtScan();else if(x<70)btTop=max(0,btTop-3);else {portENTER_CRITICAL(&btLock);if(btTop+3<btCount)btTop+=3;portEXIT_CRITICAL(&btLock);}}
    else if(y>=215)page=3;
   }
-  else if(page==11){if(y>=48&&y<112){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);btVolume=volume;prefs.putInt("volume",volume);}else if(y>=128&&y<192&&!playing)M5.Speaker.tone(660,250);else if(y>=215)page=3;}
+  else if(page==11){if(y>=48&&y<112&&radioBluetoothOnly.load()){Preferences boot;boot.begin("bt-boot",false);boot.remove("once");boot.end();ESP.restart();}else if(y>=128&&y<192){if(!radioBluetoothOnly.load()){Preferences boot;boot.begin("bt-boot",false);boot.putBool("once",true);boot.end();ESP.restart();}else page=10;}else if(y>=215)page=3;}
   else if(page==4){if(y>=128&&y<192)page=5;else if(y>=205)page=15;}
   else if(page==5){if(y>=128&&y<192){if(x>=160){clearCache=true;for(auto &l:listLogos){free(l.pixels);l.pixels=nullptr;l.requested=0;}}page=4;}}
   else if(page==6){if(y>=140&&y<198){scanWifi();return;}else if(y>=205)page=wifiReturnPage;}
