@@ -260,6 +260,8 @@ int btCount=0,btTop=0;
 portMUX_TYPE btLock=portMUX_INITIALIZER_UNLOCKED;
 std::atomic<bool> radioBtStarted{false},btSelect{false};
 uint8_t btChosen[6]={};
+uint8_t btSaved[6]={};
+bool btHasSaved=false;
 bool btDiscover(const char* name,esp_bd_addr_t mac,int){
  bool match=false;
  portENTER_CRITICAL(&btLock);
@@ -278,7 +280,11 @@ void btInit(){
  if(!btSource){Serial.println("BT allocation failed");radioBtStarted=false;bluetoothStatus=0;return;}
  btDiag("allocated");
  btSource->set_local_name("GTA VI Radio");
- btSource->set_auto_reconnect(false);
+ Preferences saved;saved.begin("bt-device",true);
+ btHasSaved=saved.getBytesLength("mac")==6;
+ if(btHasSaved){saved.getBytes("mac",btSaved,6);memcpy(btChosen,btSaved,6);btSelect=true;String name=saved.getString("name","Saved device");memcpy(btDevices[0].mac,btSaved,6);strlcpy(btDevices[0].name,name.c_str(),64);btCount=1;}
+ saved.end();
+ if(btHasSaved)btSource->set_auto_reconnect(btSaved);else btSource->set_auto_reconnect(false);
  btSource->set_data_callback_in_frames(btFramesCallback);
  btSource->set_on_audio_state_changed(btAudioChanged,nullptr);
  btSource->set_on_connection_state_changed(btConnection,nullptr);
@@ -302,6 +308,15 @@ void serviceBluetoothTest(){
   }
  }
  if(!radioBluetoothOnly.load())return;
+ if(btReady.load()&&btSelect.load()){
+  BtDevice device={};bool found=false;
+  portENTER_CRITICAL(&btLock);
+  for(int i=0;i<btCount;i++)if(!memcmp(btChosen,btDevices[i].mac,6)){device=btDevices[i];found=true;break;}
+  portEXIT_CRITICAL(&btLock);
+  if(found&&(!btHasSaved||memcmp(btSaved,device.mac,6))){
+   Preferences saved;if(saved.begin("bt-device",false)){if(saved.putBytes("mac",device.mac,6)==6){saved.putString("name",device.name);memcpy(btSaved,device.mac,6);btHasSaved=true;Serial.printf("BT saved device: %s\n",device.name);}saved.end();}
+  }
+ }
  if(btReady.load()&&!radioWorkerReady.exchange(true))btDiag("BT audio using application loop");
  static uint32_t lastResume=0;
  if(bluetoothStatus.load()==2&&!btReady.load()&&radioWorkerReady.load()&&playing&&millis()-lastResume>=3000){
@@ -502,7 +517,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.25";
+static const char* firmwareVersion="v1.0.0-beta.26";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -633,7 +648,7 @@ QueueHandle_t radioQueue(UBaseType_t count,UBaseType_t itemSize){
 }
 void setup() {
   Serial.begin(115200);
-  Preferences boot;boot.begin("bt-boot",false);bool enableBt=boot.getBool("once",false);if(enableBt)boot.remove("once");boot.end();
+  Preferences boot;boot.begin("bt-boot",false);bool enableBt=boot.getBool("once",false);boot.end();
   radioBluetoothOnly=enableBt;
   if(enableBt){
    btRing=(Frame*)ps_malloc(btRingSize*sizeof(Frame));
