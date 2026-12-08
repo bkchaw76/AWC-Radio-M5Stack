@@ -1,53 +1,68 @@
-#include <M5Unified.h>
-#include <esp_bt.h>
-#include <esp_bt_main.h>
-#include <esp_gap_bt_api.h>
-#include <esp_heap_caps.h>
-#include <esp_system.h>
-#include <WiFi.h>
-#include <atomic>
-std::atomic<int> found{0};
-std::atomic<bool> scanning{false};
-bool ready=false;
-void mem(const char* stage){
- Serial.printf("%s: free=%u largest=%u\n",stage,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));Serial.flush();
+/*
+  Streaming of sound data with Bluetooth to other Bluetooth device.
+  We can build a list of available devices and connect to a specific one,
+  or connnect to the closest device.
+  
+  Copyright (C) 2020 Phil Schatzmann
+  This program is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 3 of the License, or
+  (at your option) any later version.
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+  You should have received a copy of the GNU General Public License
+  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+*/
+#include "BluetoothA2DPSource.h"
+#include <math.h> 
+
+#define c3_frequency  130.81
+
+BluetoothA2DPSource a2dp_source;
+
+// The supported audio codec in ESP32 A2DP is SBC. SBC audio stream is encoded
+// from PCM data normally formatted as 44.1kHz sampling rate, two-channel 16-bit sample data
+int32_t get_data_frames(Frame *frame, int32_t frame_count) {
+    static float m_time = 0.0;
+    float m_amplitude = 10000.0;  // -32,768 to 32,767
+    float m_deltaTime = 1.0 / 44100.0;
+    float m_phase = 0.0;
+    float pi_2 = PI * 2.0;
+    // fill the channel data
+    for (int sample = 0; sample < frame_count; ++sample) {
+        float angle = pi_2 * c3_frequency * m_time + m_phase;
+        frame[sample].channel1 = m_amplitude * sin(angle);
+        frame[sample].channel2 = frame[sample].channel1;
+        m_time += m_deltaTime;
+    }
+
+    return frame_count;
 }
-bool check(const char* stage,esp_err_t e){Serial.printf("%s: %s\n",stage,esp_err_to_name(e));Serial.flush();return e==ESP_OK;}
-void gap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* p){
- if(event==ESP_BT_GAP_DISC_RES_EVT){found++;auto a=p->disc_res.bda;Serial.printf("Device %02x:%02x:%02x:%02x:%02x:%02x\n",a[0],a[1],a[2],a[3],a[4],a[5]);}
- if(event==ESP_BT_GAP_DISC_STATE_CHANGED_EVT)scanning=p->disc_st_chg.state==ESP_BT_GAP_DISCOVERY_STARTED;
+
+// Return true to connect, false will continue scanning: You can can use this
+// callback to build a list.
+bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
+   Serial.print("available SSID: ");
+   Serial.println(ssid);
+   return false;
 }
-void setup(){
- Serial.begin(115200);
- auto cfg=M5.config();cfg.internal_spk=false;M5.begin(cfg);
- M5.Display.setTextSize(2);M5.Display.println("BT test 0.2");
- M5.Display.println("A: Init  B: Scan");
- M5.Display.println("C: WiFi on");
- Serial.printf("Reset reason %d\n",(int)esp_reset_reason());mem("Boot");
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println("BT test 0.3 - upstream discovery example");
+
+  a2dp_source.set_ssid_callback(isValid);
+  a2dp_source.set_auto_reconnect(false);
+  a2dp_source.set_data_callback_in_frames(get_data_frames);
+  a2dp_source.set_volume(30);
+  a2dp_source.start();  
+
 }
-void loop(){
- M5.update();
- if(M5.BtnA.wasClicked()&&!ready){
-  mem("Before BT");
-  esp_bt_controller_config_t c=BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-  c.mode=ESP_BT_MODE_CLASSIC_BT;
-  auto status=esp_bt_controller_get_status();
-  Serial.printf("Controller status: %d\n",(int)status);
-  bool ok=true;
-  if(status==ESP_BT_CONTROLLER_STATUS_IDLE){
-   esp_err_t e=esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
-   check("Release BLE",e);
-   ok=check("Controller init",esp_bt_controller_init(&c));
-  }
-  if(ok&&esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_INITED)ok=check("Controller enable",esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT));
-  if(ok)ok=esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_ENABLED;
-  if(ok&&esp_bluedroid_get_status()==ESP_BLUEDROID_STATUS_UNINITIALIZED)ok=check("Bluedroid init",esp_bluedroid_init());
-  if(ok&&esp_bluedroid_get_status()==ESP_BLUEDROID_STATUS_INITIALIZED)ok=check("Bluedroid enable",esp_bluedroid_enable());
-  if(ok)ok=check("GAP callback",esp_bt_gap_register_callback(gap));
-  ready=ok;mem("After BT");M5.Display.println(ok?"BT ready":"BT failed; reset");
- }
- if(M5.BtnB.wasClicked()&&ready&&!scanning){found=0;check("Inquiry",esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY,10,0));}
- if(M5.BtnC.wasClicked()){WiFi.mode(WIFI_STA);mem("WiFi enabled");M5.Display.println("WiFi enabled");}
- static int last=-1;if(last!=found.load()){last=found.load();M5.Display.fillRect(0,180,320,40,0);M5.Display.setCursor(0,180);M5.Display.printf("Devices: %d",last);}
- delay(10);
+
+void loop() {
+  // to prevent watchdog in release > 1.0.6
+  delay(10);
 }
