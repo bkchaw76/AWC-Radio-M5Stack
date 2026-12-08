@@ -47,18 +47,18 @@ int32_t get_data_frames(Frame *frame, int32_t frame_count) {
 bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
    Serial.print("available SSID: ");
    Serial.println(ssid);
-   return false;
+   return ssid && strcmp(ssid, "Mi True Wireless Earphones") == 0;
 }
 
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.4 - upstream discovery example");
+  Serial.println("BT test 0.5 - earphones tone test");
 
   a2dp_source.set_ssid_callback(isValid);
   a2dp_source.set_auto_reconnect(false);
   a2dp_source.set_data_callback_in_frames(get_data_frames);
-  a2dp_source.set_volume(30);
+  a2dp_source.set_volume(15);
   a2dp_source.start();  
 
 }
