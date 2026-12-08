@@ -234,32 +234,32 @@ void testWifi(){if(!newSSID.length())return;stopRadio();radioStatus="Stopped";Wi
 void cancelTest(){testing=false;WiFi.disconnect(false,false);if(ssid.length())WiFi.begin(ssid.c_str(),password.c_str());page=6;draw();}
 
 struct ListLogo {String path;uint8_t* data=nullptr;size_t size=0;uint32_t requested=0;};
-ListLogo listLogos[4];
+ListLogo listLogos[2];
 M5Canvas stationCanvas(&M5.Display);
 bool stationCanvasReady=false;
 void drawStationRow(int i){
  int k=top+i;if(k>=(int)stations.size())return;
- int y=42+i*43;bool active=playing&&k==selected;uint16_t bg=active?0x1AAB:panel(),ink=active?0xffff:fg();
- if(!stationCanvasReady){stationCanvas.setColorDepth(16);stationCanvasReady=stationCanvas.createSprite(300,39)!=nullptr;}
- if(!stationCanvasReady){M5.Display.fillRoundRect(10,y,300,39,5,bg);label(59,y+12,stations[k].substring(0,20),2,ink);return;}
- stationCanvas.fillSprite(darkTheme?0x1083:0xF79E);stationCanvas.fillRoundRect(0,0,300,39,5,bg);
- if(active)stationCanvas.drawRoundRect(0,0,300,39,5,0x045F);
- auto &l=listLogos[i];if(l.data)stationCanvas.drawPng(l.data,l.size,5,3,33,33,0,0,0.0f,0.0f);else{stationCanvas.drawCircle(21,19,12,ink);stationCanvas.drawCircle(21,19,4,ink);}
- stationCanvas.setTextSize(2);stationCanvas.setTextColor(ink);stationCanvas.setCursor(49,12);String name=stations[k];while(name.length()&&stationCanvas.textWidth(name)>225)name.remove(name.length()-1);stationCanvas.print(name);
- if(active)stationCanvas.fillTriangle(278,12,278,26,289,19,ink);else{stationCanvas.drawLine(280,14,285,19,ink);stationCanvas.drawLine(285,19,280,24,ink);}
+ int y=42+i*86;bool active=playing&&k==selected;uint16_t bg=active?0x1AAB:panel(),ink=active?0xffff:fg();
+ if(!stationCanvasReady){stationCanvas.setColorDepth(16);stationCanvasReady=stationCanvas.createSprite(300,80)!=nullptr;}
+ if(!stationCanvasReady){M5.Display.fillRoundRect(10,y,300,80,5,bg);label(94,y+30,stations[k].substring(0,20),2,ink);return;}
+ stationCanvas.fillSprite(darkTheme?0x1083:0xF79E);stationCanvas.fillRoundRect(0,0,300,80,5,bg);
+ if(active)stationCanvas.drawRoundRect(0,0,300,80,5,0x045F);
+ auto &l=listLogos[i];if(l.data)stationCanvas.drawPng(l.data,l.size,6,6,68,68,0,0,0.0f,0.0f);else{stationCanvas.drawCircle(40,40,24,ink);stationCanvas.drawCircle(40,40,8,ink);}
+ stationCanvas.setTextSize(2);stationCanvas.setTextColor(ink);stationCanvas.setCursor(84,22);String name=stations[k];String line;while(name.length()){int cut=name.length();while(cut>0&&stationCanvas.textWidth(name.substring(0,cut))>190)cut--;if(!cut)break;if(cut<(int)name.length()){int space=name.substring(0,cut+1).lastIndexOf(' ');if(space>0)cut=space;}stationCanvas.print(name.substring(0,cut));name.remove(0,cut);name.trim();if(line.length())break;line="second";stationCanvas.setCursor(84,43);}
+ if(active)stationCanvas.fillTriangle(278,33,278,47,289,40,ink);else{stationCanvas.drawLine(280,35,285,40,ink);stationCanvas.drawLine(285,40,280,45,ink);}
  stationCanvas.pushSprite(10,y);
 }
 void syncListLogos(){
- for(int i=0;i<4;i++){int k=top+i;String p=k<(int)stations.size()?"/api/logo/"+encoded(stations[k])+"?size=128":String("");auto &l=listLogos[i];if(l.path!=p){free(l.data);l.data=nullptr;l.size=0;l.path=p;l.requested=0;}}
+ for(int i=0;i<2;i++){int k=top+i;String p=k<(int)stations.size()?"/api/logo/"+encoded(stations[k])+"?size=128":String("");auto &l=listLogos[i];if(l.path!=p){free(l.data);l.data=nullptr;l.size=0;l.path=p;l.requested=0;}}
 }
 void drawStationList(){
  syncListLogos();M5.Display.fillRect(0,40,320,200,darkTheme?0x1083:0xF79E);
- for(int i=0;i<4;i++)drawStationRow(i);
+ for(int i=0;i<2;i++)drawStationRow(i);
  M5.Display.setTextSize(1);auto center=[](int x,const String& t){label(x-M5.Display.textWidth(t)/2,222,t,1,fg());};
- center(55,"Up");center(160,stations.empty()?"0 / 0":String(top+1)+"-"+String(min(top+4,(int)stations.size()))+" / "+String(stations.size()));center(265,"Down");
+ center(55,"Up");center(160,stations.empty()?"0 / 0":String(top+1)+"-"+String(min(top+2,(int)stations.size()))+" / "+String(stations.size()));center(265,"Down");
 }
 void serviceListLogos(){
- ArtResult ar;while(xQueueReceive(logoResults,&ar,0)==pdTRUE){bool used=false;if(page==1)for(int i=0;i<4;i++){auto &l=listLogos[i];if(l.path==ar.path){free(l.data);l.data=ar.data;l.size=ar.size;used=true;drawStationRow(i);break;}}if(!used)free(ar.data);}
+ ArtResult ar;while(xQueueReceive(logoResults,&ar,0)==pdTRUE){bool used=false;if(page==1)for(int i=0;i<2;i++){auto &l=listLogos[i];if(l.path==ar.path){free(l.data);l.data=ar.data;l.size=ar.size;used=true;drawStationRow(i);break;}}if(!used)free(ar.data);}
  if(page!=1)return;
  for(auto &l:listLogos){if(l.path.length()&&!l.data&&(!l.requested||millis()-l.requested>10000)){ArtRequest req={};l.path.toCharArray(req.path,sizeof(req.path));if(xQueueSend(logoRequests,&req,0)==pdTRUE)l.requested=millis();break;}}
 }
@@ -307,7 +307,7 @@ void draw(){
 void changeStation(int delta){if(stations.empty()||WiFi.status()!=WL_CONNECTED)return;bool alreadyRadio=page==2;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;if(alreadyRadio){drawRadioMeta();drawRadioControls();}else draw();}
 void touch(int x,int y){
   if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;}}
-  else if(page==1){if(y>=42&&y<214){int k=top+(y-42)/43;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=218){if(x<110)top=max(0,top-4);else if(x>=210&&top+4<(int)stations.size())top+=4;drawStationList();return;}}
+  else if(page==1){if(y>=42&&y<214){int k=top+(y-42)/86;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=218){if(x<110)top=max(0,top-2);else if(x>=210&&top+2<(int)stations.size())top+=2;drawStationList();return;}}
   else if(page==2){return;}
   else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){wifiReturnPage=3;page=6;}else if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=x>=160?4:0;}
   else if(page==4){if(y>=128&&y<192)page=5;else if(y>=205)page=3;}
@@ -385,8 +385,8 @@ void loop() {
     if(M5.BtnA.wasHold()){volume=constrain(volume-16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
     if(M5.BtnC.wasHold()){volume=constrain(volume+16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
     if(M5.BtnB.wasHold()&&page!=0){page=0;draw();}
-    if(M5.BtnA.wasClicked()){if(page==2)changeStation(-1);else if(page==1&&top>0){top=max(0,top-4);drawStationList();}}
-    if(M5.BtnC.wasClicked()){if(page==2)changeStation(1);else if(page==1&&top+4<(int)stations.size()){top+=4;drawStationList();}}
+    if(M5.BtnA.wasClicked()){if(page==2)changeStation(-1);else if(page==1&&top>0){top=max(0,top-2);drawStationList();}}
+    if(M5.BtnC.wasClicked()){if(page==2)changeStation(1);else if(page==1&&top+2<(int)stations.size()){top+=2;drawStationList();}}
     if(page==2&&M5.BtnB.wasClicked()&&!stations.empty()&&WiFi.status()==WL_CONNECTED){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
   if(!playing)delay(10);else delay(1);
 }
