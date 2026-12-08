@@ -1,7 +1,7 @@
 name: Core2 firmware
 on:
   push:
-    branches: [feature/v0.5-radio]
+    branches: [test/bluetooth-core2]
   workflow_dispatch:
 jobs:
   build:
@@ -23,7 +23,7 @@ jobs:
           python -m esptool --chip esp32 merge_bin -o AWC-Radio-Core2.bin --flash_size 16MB 0x1000 "$BUILD/bootloader.bin" 0x8000 "$BUILD/partitions.bin" 0xe000 "$BOOTAPP" 0x10000 "$BUILD/firmware.bin"
       - uses: actions/upload-artifact@v4
         with:
-          name: AWC-Radio-Core2
+          name: Core2-Bluetooth-Test
           path: |
             AWC-Radio-Core2.bin
             .pio/build/m5stack-core2/firmware.bin
