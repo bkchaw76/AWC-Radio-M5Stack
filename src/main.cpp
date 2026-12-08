@@ -205,32 +205,37 @@ int32_t btSilence(uint8_t* data,int32_t len){memset(data,0,len);return len;}
 void btConnection(esp_a2d_connection_state_t state,void*){
  bluetoothStatus.store(state==ESP_A2D_CONNECTION_STATE_CONNECTED?2:state==ESP_A2D_CONNECTION_STATE_CONNECTING?1:0);
 }
+struct BtDevice {char name[64];uint8_t mac[6];};
+BtDevice btDevices[12]={};
+int btCount=0,btTop=0;
+portMUX_TYPE btLock=portMUX_INITIALIZER_UNLOCKED;
+std::atomic<bool> btStarted{false},btSelect{false};
+uint8_t btChosen[6]={};
+bool btDiscover(const char* name,esp_bd_addr_t mac,int){
+ bool match=false;
+ portENTER_CRITICAL(&btLock);
+ int i=0;for(;i<btCount;i++)if(!memcmp(btDevices[i].mac,mac,6))break;
+ if(i<12){if(i==btCount)btCount++;memcpy(btDevices[i].mac,mac,6);strlcpy(btDevices[i].name,name?name:"Unknown",64);}
+ match=btSelect.load()&&!memcmp(btChosen,mac,6);
+ portEXIT_CRITICAL(&btLock);
+ return match;
+}
 void btTestTask(void*){
  btSource=new BluetoothA2DPSource();
  btSource->set_local_name("GTA VI Radio");
  btSource->set_auto_reconnect(false);
  btSource->set_data_callback(btSilence);
  btSource->set_on_connection_state_changed(btConnection,nullptr);
- btSource->start(btTarget);
+ btSource->set_ssid_callback(btDiscover);
+ btSource->start();
  vTaskDelete(nullptr);
 }
-void serviceBluetoothTest(){
- static String command;
- while(Serial.available()){
-  char c=Serial.read();
-  if(c=='\r')continue;
-  if(c=='\n'){
-   if(command.startsWith("bt connect ")&&!btSource&&!playing){
-    String name=command.substring(11);name.trim();
-    if(name.length()&&name.length()<sizeof(btTarget)){
-     name.toCharArray(btTarget,sizeof(btTarget));bluetoothStatus=1;
-     if(xTaskCreatePinnedToCore(btTestTask,"bt-test",8192,nullptr,1,nullptr,0)!=pdPASS)bluetoothStatus=0;
-    }
-   }
-   command="";
-  }else if(command.length()<140)command+=c;
- }
+void startBtScan(){
+ if(playing||btStarted.exchange(true))return;
+ bluetoothStatus=1;
+ if(xTaskCreatePinnedToCore(btTestTask,"bt-test",8192,nullptr,1,nullptr,0)!=pdPASS){btStarted=false;bluetoothStatus=0;}
 }
+void serviceBluetoothTest(){}
 void statusIcons(bool force=false){
  static M5Canvas wifi(&M5.Display),battery(&M5.Display),percent(&M5.Display),bt(&M5.Display);
  static int oldBt=0;
@@ -421,6 +426,13 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
+static const char* firmwareVersion="v1.0.0-beta.2";
+void settingsRow(int y,const String& name,const String& value){
+ M5.Display.fillRoundRect(12,y,296,29,6,panel());
+ M5.Display.fillRoundRect(19,y+7,4,15,2,0x045F);
+ label(31,y+6,name,2,fg());
+ uiFont(M5.Display,1);label(281-M5.Display.textWidth(value),y+9,value,1,fg());label(291,y+6,">",2,fg());
+}
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
   label(12,10,"GTA VI Radio",2,fg());statusIcons(true);
@@ -435,9 +447,23 @@ void draw(){
   }else if(page==2){
     drawRadioArt();drawRadioMeta();drawRadioControls();
   }else if(page==3){
-    tile(12,44,296,44,darkTheme?"Theme: Dark":"Theme: Light","Tap to change");
-    tile(12,96,144,48,"Vol -",String(volume));tile(164,96,144,48,"Vol +",String(volume));
-    tile(12,152,144,48,"Speaker test","");tile(164,152,144,48,"Wi-Fi","Network settings");label(12,216,"Back",2,fg());label(170,216,"Cache >",2,fg());
+    settingsRow(43,"Wi-Fi",WiFi.status()==WL_CONNECTED?"Connected":"Offline");
+    settingsRow(76,"Bluetooth",bluetoothStatus==2?"Connected":btStarted?"Scanning":"Off");
+    settingsRow(109,"Appearance",darkTheme?"Dark":"Light");
+    settingsRow(142,"Audio",String(volume*100/255)+"%");
+    settingsRow(175,"Storage",String(cacheUsed.load()/1024)+" KB");
+    label(12,218,"Back",2,fg());label(180,222,firmwareVersion,1,fg());
+  }else if(page==10){
+    label(12,44,"Bluetooth (test)",2,fg());
+    label(12,65,playing?"Stop radio before scanning":bluetoothStatus==2?"Connected - silent test":btStarted?"Discovering devices":"Tap Scan to begin",1,fg());
+    BtDevice snapshot[12];int n;
+    portENTER_CRITICAL(&btLock);n=btCount;memcpy(snapshot,btDevices,sizeof(snapshot));portEXIT_CRITICAL(&btLock);
+    for(int j=0;j<3&&btTop+j<n;j++){int y=83+j*34;M5.Display.fillRoundRect(12,y,296,30,5,panel());label(20,y+7,String(snapshot[btTop+j].name).substring(0,26),2,fg());}
+    label(12,190,"Up",1,fg());label(85,190,"Down",1,fg());label(220,190,"Scan",2,fg());label(12,218,"Back",2,fg());
+    label(100,222,"Restart to turn off",1,fg());
+  }else if(page==11){
+    tile(12,48,144,64,"Volume -",String(volume*100/255)+"%");tile(164,48,144,64,"Volume +",String(volume*100/255)+"%");
+    tile(12,128,296,64,"Speaker test","Stop radio first");label(12,218,"Back",2,fg());
   }else if(page==4){
     tile(12,48,296,64,"Artwork cache",String(cacheUsed.load()/1024)+" / "+String(cacheTotal.load()/1024)+" KB");
     tile(12,128,296,64,"Clear artwork cache","Tap to confirm");label(12,216,"Back",2,fg());
@@ -467,7 +493,13 @@ void touch(int x,int y){
   if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;}}
   else if(page==1){if(y>=42&&y<214){int k=top+(y-42)/86;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=218){if(x<110)top=max(0,top-2);else if(x>=210&&top+2<(int)stations.size())top+=2;drawStationList();return;}}
   else if(page==2){return;}
-  else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){wifiReturnPage=3;page=6;}else if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=x>=160?4:0;}
+  else if(page==3){if(y>=43&&y<72){wifiReturnPage=3;page=6;}else if(y>=76&&y<105)page=10;else if(y>=109&&y<138){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=142&&y<171)page=11;else if(y>=175&&y<204)page=4;else if(y>=215)page=0;}
+  else if(page==10){
+   if(y>=83&&y<185){int k=btTop+(y-83)/34;portENTER_CRITICAL(&btLock);if(k<btCount){memcpy(btChosen,btDevices[k].mac,6);btSelect=true;}portEXIT_CRITICAL(&btLock);}
+   else if(y>=185&&y<215){if(x>=200)startBtScan();else if(x<70)btTop=max(0,btTop-3);else {portENTER_CRITICAL(&btLock);if(btTop+3<btCount)btTop+=3;portEXIT_CRITICAL(&btLock);}}
+   else if(y>=215)page=3;
+  }
+  else if(page==11){if(y>=48&&y<112){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=128&&y<192&&!playing)M5.Speaker.tone(660,250);else if(y>=215)page=3;}
   else if(page==4){if(y>=128&&y<192)page=5;else if(y>=205)page=3;}
   else if(page==5){if(y>=128&&y<192){if(x>=160){clearCache=true;for(auto &l:listLogos){free(l.pixels);l.pixels=nullptr;l.requested=0;}}page=4;}}
   else if(page==6){if(y>=140&&y<198){scanWifi();return;}else if(y>=205)page=wifiReturnPage;}
@@ -566,13 +598,14 @@ void serviceVolume(){
   }
  }
  if(direction){int next=constrain(volume+direction*8,0,255);if(next!=volume){volume=next;M5.Speaker.setVolume(volume);volumeDirty=true;}volumeChanged=now;if(!volumeOverlay){if(!volumeUnderlay)volumeUnderlay=(uint16_t*)ps_malloc(196*60*2);if(volumeUnderlay){M5.Display.readRect(62,90,196,60,volumeUnderlay);volumePage=page;paintedVolume=-1;volumeOverlay=true;}}}
- if(volumeOverlay&&(volumePage!=page||(!volumeDirection&&now-volumeChanged>=1300))){volumeOverlay=false;if(volumePage==page&&volumeUnderlay){M5.Display.pushImage(62,90,196,60,volumeUnderlay);if(page==2){drawRadioArt();drawRadioMeta();drawRadioControls();}else if(page==0){drawHomeNow();}else if(page==3){tile(12,96,144,48,"Vol -",String(volume));tile(164,96,144,48,"Vol +",String(volume));}}paintedVolume=-1;}
+ if(volumeOverlay&&(volumePage!=page||(!volumeDirection&&now-volumeChanged>=1300))){volumeOverlay=false;if(volumePage==page&&volumeUnderlay){M5.Display.pushImage(62,90,196,60,volumeUnderlay);if(page==2){drawRadioArt();drawRadioMeta();drawRadioControls();}else if(page==0){drawHomeNow();}else if(page==3||page==11){draw();}}paintedVolume=-1;}
  if(volumeDirty&&!volumeOverlay&&!playing){prefs.putInt("volume",volume);volumeDirty=false;}
 }
 void loop() {
   M5.update();
   validateTouchButton();
   serviceBluetoothTest();
+  static uint32_t btRefresh=0;if(page==10&&millis()-btRefresh>=1500&&!M5.Touch.getCount()){btRefresh=millis();draw();}
   serviceVolume();
   serviceListLogos();
   static unsigned shownCache=0; if(page==4&&shownCache!=cacheUsed.load()){shownCache=cacheUsed.load();draw();}
