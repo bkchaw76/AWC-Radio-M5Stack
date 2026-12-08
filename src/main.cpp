@@ -17,7 +17,7 @@
 #include <math.h>
 #include <LittleFS.h>
 #include <mbedtls/sha256.h>
-static constexpr int networkSize=131072, codecSize=29192;
+static constexpr int networkSize=262144, codecSize=29192;
 void* networkMemory=nullptr;
 void* codecMemory=nullptr;
 AudioFileSourceBuffer* buffered=nullptr;
@@ -193,7 +193,7 @@ void audioStep(){
     if(!buffered){stopAudio();audioState=3;return;}
     uint8_t dummy=0;buffered->read(&dummy,0);
     uint32_t start=millis();
-    while(buffered->getFillLevel()<networkSize/2 && millis()-start<5000 && !uxQueueMessagesWaiting(audioCommands)){
+    while(buffered->getFillLevel()<98304 && millis()-start<15000 && !uxQueueMessagesWaiting(audioCommands)){
       buffered->loop();vTaskDelay(1);
     }
     if(uxQueueMessagesWaiting(audioCommands))return;
@@ -293,6 +293,12 @@ void startBtScan(){
 void serviceBluetoothTest(){
  if(!radioBluetoothOnly.load())return;
  if(btReady.load()&&!radioWorkerReady.exchange(true))btDiag("BT audio using application loop");
+ static uint32_t lastResume=0;
+ if(bluetoothStatus.load()==2&&!btReady.load()&&radioWorkerReady.load()&&playing&&millis()-lastResume>=3000){
+  lastResume=millis();
+  esp_err_t result=esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
+  Serial.printf("BT resume request: %s\n",esp_err_to_name(result));
+ }
  audioStep();
 }
 void statusIcons(bool force=false){
@@ -486,7 +492,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.22";
+static const char* firmwareVersion="v1.0.0-beta.23";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
