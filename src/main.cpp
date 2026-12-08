@@ -426,16 +426,30 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.3";
-void settingsRow(int y,const String& name,const String& value){
- M5.Display.fillRoundRect(12,y,296,29,6,panel());
- M5.Display.fillRoundRect(19,y+7,4,15,2,0x045F);
- label(31,y+6,name,2,fg());
- uiFont(M5.Display,1);label(281-M5.Display.textWidth(value),y+9,value,1,fg());label(291,y+6,">",2,fg());
+static const char* firmwareVersion="v1.0.0-beta.4";
+void settingsIcon(int i,int x,int y){
+ auto &d=M5.Display;uint16_t c=0x045F;
+ switch(i){
+ case 0:d.drawLine(x-9,y-5,x,y-8,c);d.drawLine(x,y-8,x+9,y-5,c);d.drawLine(x-5,y,x,y-2,c);d.drawLine(x,y-2,x+5,y,c);d.fillCircle(x,y+8,2,c);break;
+ case 1:d.drawLine(x,y-9,x,y+9,c);d.drawLine(x,y-9,x+5,y-4,c);d.drawLine(x+5,y-4,x-5,y+5,c);d.drawLine(x,y+9,x+5,y+4,c);d.drawLine(x+5,y+4,x-5,y-5,c);break;
+ case 2:d.drawRect(x-9,y-3,5,7,c);d.drawTriangle(x-4,y-3,x+2,y-8,x+2,y+8,c);d.drawLine(x+5,y-4,x+8,y,c);d.drawLine(x+8,y,x+5,y+4,c);break;
+ case 3:d.drawCircle(x,y,4,c);for(int k=0;k<8;k++){float a=k*0.785398f;d.drawLine(x+6*cosf(a),y+6*sinf(a),x+9*cosf(a),y+9*sinf(a),c);}break;
+ case 4:d.drawCircle(x,y,8,c);d.drawFastVLine(x,y-10,10,c);break;
+ case 5:d.drawEllipse(x,y-6,8,3,c);d.drawFastVLine(x-8,y-6,12,c);d.drawFastVLine(x+8,y-6,12,c);d.drawEllipse(x,y+6,8,3,c);break;
+ case 6:d.drawCircle(x,y,8,c);d.fillCircle(x,y-4,1,c);d.drawFastVLine(x,y-1,6,c);break;
+ }
+}
+void settingsRow(int i,const String& name,const String& value){
+ int y=40+i*28;
+ M5.Display.fillRoundRect(10,y,300,25,5,panel());
+ settingsIcon(i,25,y+12);
+ uiFont(M5.Display,1.5);label(42,y+5,name,2,fg());
+ uiFont(M5.Display,1);label(282-M5.Display.textWidth(value),y+7,value,1,fg());
+ M5.Display.drawLine(293,y+8,297,y+12,fg());M5.Display.drawLine(297,y+12,293,y+16,fg());
 }
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
-  label(12,10,"GTA VI Radio",2,fg());statusIcons(true);
+  if(page==3){label(12,10,"<",2,fg());label(32,10,"Settings",2,fg());}else label(12,10,"GTA VI Radio",2,fg());statusIcons(true);
   M5.Display.drawFastHLine(12,35,296,0x045F);
   if(page==0){
     tile(12,48,144,80,"Radio",String(stations.size())+" stations");
@@ -447,12 +461,22 @@ void draw(){
   }else if(page==2){
     drawRadioArt();drawRadioMeta();drawRadioControls();
   }else if(page==3){
-    settingsRow(43,"Wi-Fi",WiFi.status()==WL_CONNECTED?"Connected":"Offline");
-    settingsRow(76,"Bluetooth",bluetoothStatus==2?"Connected":radioBtStarted?"Scanning":"Off");
-    settingsRow(109,"Appearance",darkTheme?"Dark":"Light");
-    settingsRow(142,"Audio",String(volume*100/255)+"%");
-    settingsRow(175,"Storage",String(cacheUsed.load()/1024)+" KB");
-    label(12,218,"Back",2,fg());label(180,222,firmwareVersion,1,fg());
+    settingsRow(0,"Wi-Fi",WiFi.status()==WL_CONNECTED?"Connected":"Offline");
+    String btValue=radioBtStarted?"Scanning":"Off";
+    if(bluetoothStatus==2){btValue="Connected";portENTER_CRITICAL(&btLock);for(int k=0;k<btCount;k++)if(!memcmp(btChosen,btDevices[k].mac,6)){char name[64];memcpy(name,btDevices[k].name,64);portEXIT_CRITICAL(&btLock);btValue=String(name).substring(0,18);goto btValueReady;}portEXIT_CRITICAL(&btLock);}
+    btValueReady:
+    settingsRow(1,"Bluetooth",btValue);
+    settingsRow(2,"Audio output","Speaker");
+    settingsRow(3,"Display",darkTheme?"Dark":"Light");
+    settingsRow(4,"Startup","Home");
+    settingsRow(5,"Storage","Artwork cache");
+    settingsRow(6,"System",firmwareVersion);
+  }else if(page==12){
+    label(12,48,"System",2,fg());label(12,80,"GTA VI Radio",2,fg());label(12,108,firmwareVersion,2,fg());label(12,140,"M5Stack Core2",1,fg());label(12,218,"Back",2,fg());
+  }else if(page==13){
+    label(12,48,"Startup",2,fg());label(12,80,"Home screen",2,fg());label(12,108,"Resume playback not implemented",1,fg());label(12,218,"Back",2,fg());
+  }else if(page==14){
+    tile(12,48,296,64,darkTheme?"Dark theme":"Light theme","Tap to change");label(12,218,"Back",2,fg());
   }else if(page==10){
     label(12,44,"Bluetooth (test)",2,fg());
     label(12,65,playing?"Stop radio before scanning":bluetoothStatus==2?"Connected - silent test":radioBtStarted?"Discovering devices":"Tap Scan to begin",1,fg());
@@ -493,7 +517,9 @@ void touch(int x,int y){
   if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;}}
   else if(page==1){if(y>=42&&y<214){int k=top+(y-42)/86;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=218){if(x<110)top=max(0,top-2);else if(x>=210&&top+2<(int)stations.size())top+=2;drawStationList();return;}}
   else if(page==2){return;}
-  else if(page==3){if(y>=43&&y<72){wifiReturnPage=3;page=6;}else if(y>=76&&y<105)page=10;else if(y>=109&&y<138){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=142&&y<171)page=11;else if(y>=175&&y<204)page=4;else if(y>=215)page=0;}
+  else if(page==3){if(y<35&&x<100)page=0;else if(y>=40&&y<236){switch((y-40)/28){case 0:wifiReturnPage=3;page=6;break;case 1:page=10;break;case 2:page=11;break;case 3:page=14;break;case 4:page=13;break;case 5:page=4;break;case 6:page=12;break;}}}
+  else if(page==12||page==13){if(y>=215)page=3;}
+  else if(page==14){if(y>=48&&y<112){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=215)page=3;}
   else if(page==10){
    if(y>=83&&y<185){int k=btTop+(y-83)/34;portENTER_CRITICAL(&btLock);if(k<btCount){memcpy(btChosen,btDevices[k].mac,6);btSelect=true;}portEXIT_CRITICAL(&btLock);}
    else if(y>=185&&y<215){if(x>=200)startBtScan();else if(x<70)btTop=max(0,btTop-3);else {portENTER_CRITICAL(&btLock);if(btTop+3<btCount)btTop+=3;portEXIT_CRITICAL(&btLock);}}
