@@ -246,7 +246,7 @@ void screen(const String& status) {
   label(12,10,"GTA VI Radio",2,fg());statusIcons();
   tile(12,48,296,80,status,"Wi-Fi setup");
   label(12,144,setupMode?WiFi.softAPIP().toString():WiFi.localIP().toString(),2,fg());
-  label(12,208,"Wi-Fi setup",2,fg());
+  if(setupMode){label(12,174,"Connect to setup hotspot",1,fg());label(12,190,"Password: awcsetup123",1,fg());label(12,216,"Cancel / Back (B)",2,fg());}else label(12,208,"Wi-Fi setup",2,fg());
 }
 void changeStation(int delta){if(stations.empty())return;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;draw();}
 void touch(int x,int y){
@@ -328,8 +328,18 @@ void loop() {
   static uint32_t lastIcons=0;
   if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();}
   
-  if(setupMode){web.handleClient();delay(10);return;}
   static bool connected=false;
+  if(setupMode){
+    auto t=M5.Touch.getDetail();
+    if(M5.BtnB.wasClicked()||(t.wasPressed()&&t.y>=208&&t.y<240)){
+      web.stop();WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);WiFi.setSleep(false);
+      setupMode=false;connected=false;page=0;started=millis();
+      if(ssid.length()){WiFi.begin(ssid.c_str(),password.c_str());screen("Connecting...");}
+      else {screen("No saved Wi-Fi");}
+      return;
+    }
+    web.handleClient();delay(10);return;
+  }
   if(WiFi.status()==WL_CONNECTED){
     if(!connected){connected=true;loadStations();screen("Wi-Fi connected");}
     started=millis();
@@ -347,7 +357,8 @@ void loop() {
     if(M5.BtnB.wasClicked()){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
   }else{
     if(connected){connected=false;stopRadio();screen("Reconnecting...");WiFi.reconnect();}
-    if(millis()-started>20000)portal();
+    if(millis()-started>20000&&currentStatus!="No saved Wi-Fi")portal();
+    if(currentStatus=="No saved Wi-Fi"){auto t=M5.Touch.getDetail();if(M5.BtnB.wasClicked()||(t.wasPressed()&&t.y>=205&&t.y<240))portal();}
   }
   if(!playing)delay(10);else delay(1);
 }
