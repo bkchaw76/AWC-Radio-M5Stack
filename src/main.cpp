@@ -93,9 +93,31 @@ void label(int x,int y,const String& text,int size=2,uint16_t color=0xffff){
 void tile(int x,int y,int w,int h,const String& title,const String& sub){
   M5.Display.fillRoundRect(x,y,w,h,10,panel());label(x+10,y+12,title,2,fg());label(x+10,y+h-19,sub,1,fg());
 }
+void statusIcons(){
+  auto& d=M5.Display;
+  uint16_t bg=darkTheme?0x1083:0xF79E;
+  uint16_t muted=darkTheme?0x52AA:0xBDF7;
+  d.fillRect(177,5,143,29,bg);
+  bool connected=WiFi.status()==WL_CONNECTED;
+  int rssi=connected?WiFi.RSSI():-100;
+  int bars=!connected?0:rssi>=-55?4:rssi>=-67?3:rssi>=-78?2:1;
+  for(int i=0;i<4;i++){int h=4+i*4;d.fillRoundRect(181+i*5,25-h,4,h,1,i<bars?0x045F:muted);}
+  if(!connected){d.drawLine(180,8,201,27,0xF800);}
+  int level=M5.Power.getBatteryLevel();
+  bool charging=M5.Power.isCharging();
+  uint16_t batteryColor=charging?0x05E0:level>=0&&level<=20?0xF800:fg();
+  d.drawRoundRect(230,10,27,14,3,fg());
+  d.fillRect(257,14,2,6,fg());
+  if(level>=0){int w=constrain(level,0,100)*21/100;if(w)d.fillRect(233,13,w,8,batteryColor);}
+  if(charging){
+    d.fillTriangle(219,7,212,17,219,17,0xFD20);
+    d.fillTriangle(216,26,223,15,216,15,0xFD20);
+  }
+  label(264,12,level<0?"--%":String(constrain(level,0,100))+"%",1,fg());
+}
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
-  label(12,10,"GTA VI Radio",2,fg());label(262,12,"v0.6",1,fg());
+  label(12,10,"GTA VI Radio",2,fg());statusIcons();
   M5.Display.drawFastHLine(12,35,296,0x045F);
   if(page==0){
     tile(12,48,144,80,"Radio",String(stations.size())+" stations");
@@ -121,7 +143,7 @@ void screen(const String& status) {
   currentStatus=status;
   if(status=="Wi-Fi connected"){draw();return;}
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
-  label(12,12,"GTA VI Radio v0.6",2,fg());
+  label(12,10,"GTA VI Radio",2,fg());statusIcons();
   tile(12,48,296,80,status,"Wi-Fi setup");
   label(12,144,setupMode?WiFi.softAPIP().toString():WiFi.localIP().toString(),2,fg());
   label(12,208,"Hold A: Wi-Fi setup",2,fg());
@@ -196,6 +218,8 @@ void setup() {
 
 void loop() {
   M5.update();
+  static uint32_t lastIcons=0;
+  if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();}
   if(M5.BtnA.wasHold()&&!setupMode){stopRadio();portal();}
   if(setupMode){web.handleClient();delay(10);return;}
   static bool connected=false;
