@@ -502,10 +502,25 @@ void paintVolumeOverlay(){
  if(percent)volumeCanvas.fillRoundRect(12,36,max(1,172*percent/100),12,6,0x045F);
  volumeCanvas.pushSprite(62,90);
 }
+// Validate the physical origin of each capacitive button gesture.
+int touchButton=-1;
+bool touchGesture=false;
+void validateTouchButton(){
+ int count=M5.Touch.getCount();
+ if(count==0){if(!M5.BtnA.isPressed()&&!M5.BtnB.isPressed()&&!M5.BtnC.isPressed())touchGesture=false;return;}
+ if(!touchGesture){
+  touchGesture=true;touchButton=-1;
+  if(count==1){auto raw=M5.Touch.getTouchPointRaw(0);
+   if(raw.y>=240&&raw.y<280&&raw.x>=0&&raw.x<320)touchButton=min(2,(int)raw.x/107);
+   Serial.printf("Touch origin: x=%d y=%d button=%d\n",(int)raw.x,(int)raw.y,touchButton);
+  }
+ }
+ if(count>1)touchButton=-1;
+}
 void serviceVolume(){
  uint32_t now=millis();
  int direction=0;
- bool a=M5.BtnA.isPressed(),b=M5.BtnB.isPressed(),c=M5.BtnC.isPressed();
+ bool a=touchButton==0&&M5.BtnA.isPressed(),b=M5.BtnB.isPressed(),c=touchButton==2&&M5.BtnC.isPressed();
  if(b||a==c){volumeDirection=0;}
  else {
   if(a&&M5.BtnA.wasHold())direction=-1;
@@ -522,6 +537,7 @@ void serviceVolume(){
 }
 void loop() {
   M5.update();
+  validateTouchButton();
   serviceVolume();
   serviceListLogos();
   static unsigned shownCache=0; if(page==4&&shownCache!=cacheUsed.load()){shownCache=cacheUsed.load();draw();}
@@ -532,7 +548,7 @@ void loop() {
   if(scanning){int n=WiFi.scanComplete();if(n!=WIFI_SCAN_RUNNING){scanning=false;for(int i=0;i<n;i++){String name=WiFi.SSID(i);if(name.length())nets.push_back({name,WiFi.RSSI(i),WiFi.encryptionType(i)==WIFI_AUTH_OPEN});}WiFi.scanDelete();if(page==7)draw();}}
   if(testing){if(WiFi.status()==WL_CONNECTED&&WiFi.SSID()==newSSID){testing=false;ssid=newSSID;password=newPass;prefs.putString("ssid",ssid);prefs.putString("password",password);netMessage="Network saved";page=6;connected=false;draw();}
     else if(millis()-testStart>20000){netMessage="Connection failed";cancelTest();}
-    else{auto t=M5.Touch.getDetail();if(M5.BtnB.wasHold()){cancelTest();page=0;draw();}else if(t.wasPressed()&&t.y>=205&&t.y<240)cancelTest();if(volumeOverlay)paintVolumeOverlay();delay(10);return;}}
+    else{auto t=M5.Touch.getDetail();if((touchButton==1&&M5.BtnB.wasHold())){cancelTest();page=0;draw();}else if(t.wasPressed()&&t.y>=205&&t.y<240)cancelTest();if(volumeOverlay)paintVolumeOverlay();delay(10);return;}}
   if(WiFi.status()==WL_CONNECTED){
     if(!connected){connected=true;loadStations();draw();}
     started=millis();
@@ -547,11 +563,11 @@ void loop() {
   }
     auto t=M5.Touch.getDetail();
     if(t.wasPressed()&&t.y>=0&&t.y<240&&!M5.BtnA.isPressed()&&!M5.BtnB.isPressed()&&!M5.BtnC.isPressed())touch(t.x,t.y);
-    if(page>=6){if(M5.BtnB.wasHold()){page=0;draw();}if(volumeOverlay)paintVolumeOverlay();delay(10);return;}
-    if(M5.BtnB.wasHold()&&page!=0){page=0;draw();}
-    if(M5.BtnA.wasClicked()){if(page==2)changeStation(-1);else if(page==1&&top>0){top=max(0,top-2);drawStationList();}}
-    if(M5.BtnC.wasClicked()){if(page==2)changeStation(1);else if(page==1&&top+2<(int)stations.size()){top+=2;drawStationList();}}
-    if(page==2&&M5.BtnB.wasClicked()&&!stations.empty()&&WiFi.status()==WL_CONNECTED){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
+    if(page>=6){if((touchButton==1&&M5.BtnB.wasHold())){page=0;draw();}if(volumeOverlay)paintVolumeOverlay();delay(10);return;}
+    if((touchButton==1&&M5.BtnB.wasHold())&&page!=0){page=0;draw();}
+    if((touchButton==0&&M5.BtnA.wasClicked())){if(page==2)changeStation(-1);else if(page==1&&top>0){top=max(0,top-2);drawStationList();}}
+    if((touchButton==2&&M5.BtnC.wasClicked())){if(page==2)changeStation(1);else if(page==1&&top+2<(int)stations.size()){top+=2;drawStationList();}}
+    if(page==2&&(touchButton==1&&M5.BtnB.wasClicked())&&!stations.empty()&&WiFi.status()==WL_CONNECTED){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
   if(volumeOverlay)paintVolumeOverlay();
   if(!playing)delay(10);else delay(1);
 }
