@@ -52,6 +52,10 @@ String wantedArt,loadedArt;
 uint8_t* artData=nullptr;size_t artSize=0;
 void requestArt(const String& original){String path=original+(original.startsWith("/api/artwork/")?"?size=160":"?size=128");if(path==wantedArt)return;wantedArt=path;loadedArt="";free(artData);artData=nullptr;artSize=0;ArtRequest req={};path.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}
 bool artCacheReady=false;
+std::atomic<unsigned> cacheUsed{0},cacheTotal{0};
+std::atomic<bool> clearCache{false};
+void cacheStats(){if(!artCacheReady)return;cacheUsed=LittleFS.usedBytes();cacheTotal=LittleFS.totalBytes();Serial.printf("Artwork cache: %u / %u bytes\n",cacheUsed.load(),cacheTotal.load());}
+void clearArtworkFiles(){if(!artCacheReady)return;for(;;){File dir=LittleFS.open("/art");if(!dir)break;File f=dir.openNextFile();String path=f?String(f.path()):String();f.close();dir.close();if(path.isEmpty()||!LittleFS.remove(path))break;vTaskDelay(1);}cacheStats();}
 String cacheName(const char* path){unsigned char digest[32];mbedtls_sha256_ret((const unsigned char*)path,strlen(path),digest,0);char hex[65];for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);return String("/art/")+hex;}
 void trimArtCache(size_t incoming){
  while(LittleFS.totalBytes()-LittleFS.usedBytes()<incoming+65536){
@@ -61,13 +65,15 @@ void trimArtCache(size_t incoming){
  }
 }
 void artTask(void*){ArtRequest req;for(;;){
- if(xQueueReceive(artRequests,&req,portMAX_DELAY)!=pdTRUE)continue;if(!req.path[0])continue;
+ if(clearCache.exchange(false))clearArtworkFiles();
+ if(xQueueReceive(artRequests,&req,pdMS_TO_TICKS(250))!=pdTRUE)continue;if(!req.path[0])continue;
  String key=cacheName(req.path);uint8_t* p=nullptr;size_t n=0;
- if(artCacheReady){File f=LittleFS.open(key,"r");if(f){n=f.size();if(n>0&&n<=524288){p=(uint8_t*)ps_malloc(n);if(p&&f.read(p,n)!=n){free(p);p=nullptr;}}f.close();if(p)Serial.println("Artwork: cache hit");}}
+ if(artCacheReady&&LittleFS.exists(key)){File f=LittleFS.open(key,"r");if(f){n=f.size();if(n>0&&n<=524288){p=(uint8_t*)ps_malloc(n);if(p&&f.read(p,n)!=n){free(p);p=nullptr;}}f.close();if(p)Serial.println("Artwork: cache hit");}}
  if(!p){HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);h.useHTTP10(true);if(!h.begin(String(server)+req.path))continue;int code=h.GET(),len=h.getSize();
  if(code==200&&len>0&&len<=524288){n=len;p=(uint8_t*)ps_malloc(n);if(p&&h.getStream().readBytes(p,n)!=n){free(p);p=nullptr;}}h.end();
- if(p&&artCacheReady){trimArtCache(n);File f=LittleFS.open(key+".tmp","w");if(f){size_t written=f.write(p,n);f.close();if(written==n){LittleFS.remove(key);LittleFS.rename(key+".tmp",key);}else LittleFS.remove(key+".tmp");}}
+ if(p&&artCacheReady){trimArtCache(n);File f=LittleFS.open(key+".tmp","w");if(f){size_t written=f.write(p,n);f.close();if(written==n){if(LittleFS.exists(key))LittleFS.remove(key);if(!LittleFS.rename(key+".tmp",key))LittleFS.remove(key+".tmp");}else LittleFS.remove(key+".tmp");}}
  }
+ cacheStats();
  if(p){ArtResult res={};strlcpy(res.path,req.path,sizeof(res.path));res.data=p;res.size=n;if(xQueueSend(artResults,&res,0)!=pdTRUE)free(p);}
 }}
 QueueHandle_t metaRequests,metaResults;
@@ -211,7 +217,12 @@ void draw(){
   }else if(page==3){
     tile(12,44,296,44,darkTheme?"Theme: Dark":"Theme: Light","Tap to change");
     tile(12,96,144,48,"Vol -",String(volume));tile(164,96,144,48,"Vol +",String(volume));
-    tile(12,152,144,48,"Speaker test","");tile(164,152,144,48,"Wi-Fi setup","");label(12,216,"Back",2,fg());
+    tile(12,152,144,48,"Speaker test","");tile(164,152,144,48,"Wi-Fi setup","");label(12,216,"Back",2,fg());label(170,216,"Cache >",2,fg());
+  }else if(page==4){
+    tile(12,48,296,64,"Artwork cache",String(cacheUsed.load()/1024)+" / "+String(cacheTotal.load()/1024)+" KB");
+    tile(12,128,296,64,"Clear artwork cache","Tap to confirm");label(12,216,"Back",2,fg());
+  }else if(page==5){
+    tile(12,48,296,64,"Delete cached images?","Wi-Fi settings are retained");tile(12,128,144,64,"Cancel","");tile(164,128,144,64,"Clear","");
   }
 }
 void screen(const String& status) {
@@ -228,7 +239,9 @@ void touch(int x,int y){
   if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;else {stopRadio();portal();return;}}}
   else if(page==1){if(y>=43&&y<203){int k=top+(y-43)/40;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=205){if(x<100)page=0;else if(x<220)top=max(0,top-4);else top=min(max(0,(int)stations.size()-1),top+4);}}
   else if(page==2){return;}
-  else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){stopRadio();portal();return;}if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=0;}
+  else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){stopRadio();portal();return;}if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=x>=160?4:0;}
+  else if(page==4){if(y>=128&&y<192)page=5;else if(y>=205)page=3;}
+  else if(page==5){if(y>=128&&y<192){if(x>=160)clearCache=true;page=4;}}
   draw();
 }
 void portal() {
@@ -274,7 +287,7 @@ void setup() {
   M5.Speaker.begin();
   output.setup();
   output.setMonitor(monitorPCM,nullptr);
-  artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady)LittleFS.mkdir("/art");
+  artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady){if(!LittleFS.exists("/art"))LittleFS.mkdir("/art");cacheStats();}
   artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",8192,nullptr,1,nullptr,0);
   metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",8192,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
@@ -297,6 +310,7 @@ void setup() {
 
 void loop() {
   M5.update();
+  static unsigned shownCache=0; if(page==4&&shownCache!=cacheUsed.load()){shownCache=cacheUsed.load();draw();}
   static uint32_t lastIcons=0;
   if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();}
   
