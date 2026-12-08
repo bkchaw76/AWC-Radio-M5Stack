@@ -47,7 +47,7 @@ struct MetaRequest {char station[128];};
 struct MetaResult {char station[128],title[128],artist[128],art[128];};
 struct ArtRequest {char path[256];};
 struct ArtResult {char path[256];uint8_t* data;size_t size;};
-QueueHandle_t artRequests,artResults;
+QueueHandle_t artRequests,artResults,logoRequests,logoResults;
 String wantedArt,loadedArt;
 uint8_t* artData=nullptr;size_t artSize=0;
 void requestArt(const String& original){String path=original+(original.startsWith("/api/artwork/")?"?size=160":"?size=128");if(path==wantedArt)return;wantedArt=path;loadedArt="";free(artData);artData=nullptr;artSize=0;ArtRequest req={};path.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}
@@ -66,7 +66,7 @@ void trimArtCache(size_t incoming){
 }
 void artTask(void*){ArtRequest req;for(;;){
  if(clearCache.exchange(false))clearArtworkFiles();
- if(xQueueReceive(artRequests,&req,pdMS_TO_TICKS(250))!=pdTRUE)continue;if(!req.path[0])continue;
+ bool listLogo=false;if(xQueueReceive(artRequests,&req,0)!=pdTRUE){if(xQueueReceive(logoRequests,&req,pdMS_TO_TICKS(50))!=pdTRUE)continue;listLogo=true;}if(!req.path[0])continue;
  String key=cacheName(req.path);uint8_t* p=nullptr;size_t n=0;
  if(artCacheReady&&LittleFS.exists(key)){File f=LittleFS.open(key,"r");if(f){n=f.size();if(n>0&&n<=524288){p=(uint8_t*)ps_malloc(n);if(p&&f.read(p,n)!=n){free(p);p=nullptr;}}f.close();if(p)Serial.println("Artwork: cache hit");}}
  if(!p){HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);h.useHTTP10(true);if(!h.begin(String(server)+req.path))continue;int code=h.GET(),len=h.getSize();
@@ -74,7 +74,7 @@ void artTask(void*){ArtRequest req;for(;;){
  if(p&&artCacheReady){trimArtCache(n);File f=LittleFS.open(key+".tmp","w");if(f){size_t written=f.write(p,n);f.close();if(written==n){if(LittleFS.exists(key))LittleFS.remove(key);if(!LittleFS.rename(key+".tmp",key))LittleFS.remove(key+".tmp");}else LittleFS.remove(key+".tmp");}}
  }
  cacheStats();
- if(p){ArtResult res={};strlcpy(res.path,req.path,sizeof(res.path));res.data=p;res.size=n;if(xQueueSend(artResults,&res,0)!=pdTRUE)free(p);}
+ if(p){ArtResult res={};strlcpy(res.path,req.path,sizeof(res.path));res.data=p;res.size=n;if(xQueueSend(listLogo?logoResults:artResults,&res,0)!=pdTRUE)free(p);}
 }}
 QueueHandle_t metaRequests,metaResults;
 String songTitle,songArtist;
@@ -233,6 +233,36 @@ void scanWifi(){if(scanning)return;nets.clear();netTop=0;WiFi.scanDelete();WiFi.
 void testWifi(){if(!newSSID.length())return;stopRadio();radioStatus="Stopped";WiFi.disconnect(false,false);WiFi.begin(newSSID.c_str(),newPass.c_str());testing=true;testStart=millis();page=9;draw();}
 void cancelTest(){testing=false;WiFi.disconnect(false,false);if(ssid.length())WiFi.begin(ssid.c_str(),password.c_str());page=6;draw();}
 
+struct ListLogo {String path;uint8_t* data=nullptr;size_t size=0;uint32_t requested=0;};
+ListLogo listLogos[4];
+M5Canvas stationCanvas(&M5.Display);
+bool stationCanvasReady=false;
+void drawStationRow(int i){
+ int k=top+i;if(k>=(int)stations.size())return;
+ int y=42+i*43;bool active=playing&&k==selected;uint16_t bg=active?0x1AAB:panel(),ink=active?0xffff:fg();
+ if(!stationCanvasReady){stationCanvas.setColorDepth(16);stationCanvasReady=stationCanvas.createSprite(300,39)!=nullptr;}
+ if(!stationCanvasReady){M5.Display.fillRoundRect(10,y,300,39,5,bg);label(59,y+12,stations[k].substring(0,20),2,ink);return;}
+ stationCanvas.fillSprite(darkTheme?0x1083:0xF79E);stationCanvas.fillRoundRect(0,0,300,39,5,bg);
+ if(active)stationCanvas.drawRoundRect(0,0,300,39,5,0x045F);
+ auto &l=listLogos[i];if(l.data)stationCanvas.drawPng(l.data,l.size,5,3,33,33,0,0,0.0f,0.0f);else{stationCanvas.drawCircle(21,19,12,ink);stationCanvas.drawCircle(21,19,4,ink);}
+ stationCanvas.setTextSize(2);stationCanvas.setTextColor(ink);stationCanvas.setCursor(49,12);String name=stations[k];while(name.length()&&stationCanvas.textWidth(name)>225)name.remove(name.length()-1);stationCanvas.print(name);
+ if(active)stationCanvas.fillTriangle(278,12,278,26,289,19,ink);else{stationCanvas.drawLine(280,14,285,19,ink);stationCanvas.drawLine(285,19,280,24,ink);}
+ stationCanvas.pushSprite(10,y);
+}
+void syncListLogos(){
+ for(int i=0;i<4;i++){int k=top+i;String p=k<(int)stations.size()?"/api/logo/"+encoded(stations[k])+"?size=128":String("");auto &l=listLogos[i];if(l.path!=p){free(l.data);l.data=nullptr;l.size=0;l.path=p;l.requested=0;}}
+}
+void drawStationList(){
+ syncListLogos();M5.Display.fillRect(0,40,320,200,darkTheme?0x1083:0xF79E);
+ for(int i=0;i<4;i++)drawStationRow(i);
+ M5.Display.setTextSize(1);auto center=[](int x,const String& t){label(x-M5.Display.textWidth(t)/2,222,t,1,fg());};
+ center(55,"Up");center(160,stations.empty()?"0 / 0":String(top+1)+"-"+String(min(top+4,(int)stations.size()))+" / "+String(stations.size()));center(265,"Down");
+}
+void serviceListLogos(){
+ ArtResult ar;while(xQueueReceive(logoResults,&ar,0)==pdTRUE){bool used=false;if(page==1)for(int i=0;i<4;i++){auto &l=listLogos[i];if(l.path==ar.path){free(l.data);l.data=ar.data;l.size=ar.size;used=true;drawStationRow(i);break;}}if(!used)free(ar.data);}
+ if(page!=1)return;
+ for(auto &l:listLogos){if(l.path.length()&&!l.data&&(!l.requested||millis()-l.requested>10000)){ArtRequest req={};l.path.toCharArray(req.path,sizeof(req.path));if(xQueueSend(logoRequests,&req,0)==pdTRUE)l.requested=millis();break;}}
+}
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
   label(12,10,"GTA VI Radio",2,fg());statusIcons();
@@ -243,8 +273,7 @@ void draw(){
     tile(12,136,144,80,"Settings","Appearance / audio");
     
   }else if(page==1){
-    for(int i=0;i<4 && top+i<(int)stations.size();i++){int k=top+i;tile(12,43+i*40,296,36,stations[k].substring(0,23),"");}
-    label(12,213,"Back",2,fg());label(128,213,"Up",2,fg());label(242,213,"Down",2,fg());
+    drawStationList();
   }else if(page==2){
     drawRadioArt();drawRadioMeta();drawRadioControls();
   }else if(page==3){
@@ -278,7 +307,7 @@ void draw(){
 void changeStation(int delta){if(stations.empty()||WiFi.status()!=WL_CONNECTED)return;bool alreadyRadio=page==2;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;if(alreadyRadio){drawRadioMeta();drawRadioControls();}else draw();}
 void touch(int x,int y){
   if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;}}
-  else if(page==1){if(y>=43&&y<203){int k=top+(y-43)/40;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=205){if(x<100)page=0;else if(x<220)top=max(0,top-4);else top=min(max(0,(int)stations.size()-1),top+4);}}
+  else if(page==1){if(y>=42&&y<214){int k=top+(y-42)/43;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=218){if(x<110)top=max(0,top-4);else if(x>=210&&top+4<(int)stations.size())top+=4;drawStationList();return;}}
   else if(page==2){return;}
   else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){wifiReturnPage=3;page=6;}else if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=x>=160?4:0;}
   else if(page==4){if(y>=128&&y<192)page=5;else if(y>=205)page=3;}
@@ -310,7 +339,7 @@ void setup() {
   output.setup();
   output.setMonitor(monitorPCM,nullptr);
   artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady){if(!LittleFS.exists("/art"))LittleFS.mkdir("/art");cacheStats();}
-  artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",8192,nullptr,1,nullptr,0);
+  logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",8192,nullptr,1,nullptr,0);
   metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",8192,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
   xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,1,nullptr,1);
@@ -329,6 +358,7 @@ void setup() {
 
 void loop() {
   M5.update();
+  serviceListLogos();
   static unsigned shownCache=0; if(page==4&&shownCache!=cacheUsed.load()){shownCache=cacheUsed.load();draw();}
   static uint32_t lastIcons=0;
   if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();}
@@ -355,8 +385,8 @@ void loop() {
     if(M5.BtnA.wasHold()){volume=constrain(volume-16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
     if(M5.BtnC.wasHold()){volume=constrain(volume+16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
     if(M5.BtnB.wasHold()&&page!=0){page=0;draw();}
-    if(M5.BtnA.wasClicked()){if(page==2)changeStation(-1);else if(page==1&&top>0){top=max(0,top-4);draw();}}
-    if(M5.BtnC.wasClicked()){if(page==2)changeStation(1);else if(page==1&&top+4<(int)stations.size()){top+=4;draw();}}
+    if(M5.BtnA.wasClicked()){if(page==2)changeStation(-1);else if(page==1&&top>0){top=max(0,top-4);drawStationList();}}
+    if(M5.BtnC.wasClicked()){if(page==2)changeStation(1);else if(page==1&&top+4<(int)stations.size()){top+=4;drawStationList();}}
     if(page==2&&M5.BtnB.wasClicked()&&!stations.empty()&&WiFi.status()==WL_CONNECTED){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
   if(!playing)delay(10);else delay(1);
 }
