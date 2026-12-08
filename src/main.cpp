@@ -1,3 +1,6 @@
+#include <new>
+#include <esp_heap_caps.h>
+#include <esp_system.h>
 #include <M5Unified.h>
 #include <WiFi.h>
 
@@ -220,18 +223,27 @@ bool btDiscover(const char* name,esp_bd_addr_t mac,int){
  portEXIT_CRITICAL(&btLock);
  return match;
 }
+void btDiag(const char* stage){
+ Serial.printf("BT %s: internal free=%u largest=%u stack=%u\n",stage,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)uxTaskGetStackHighWaterMark(nullptr));Serial.flush();
+}
 void btTestTask(void*){
- btSource=new BluetoothA2DPSource();
+ btDiag("before allocation");
+ btSource=new(std::nothrow) BluetoothA2DPSource();
+ if(!btSource){Serial.println("BT allocation failed");radioBtStarted=false;bluetoothStatus=0;vTaskDelete(nullptr);return;}
+ btDiag("allocated");
  btSource->set_local_name("GTA VI Radio");
  btSource->set_auto_reconnect(false);
  btSource->set_data_callback(btSilence);
  btSource->set_on_connection_state_changed(btConnection,nullptr);
  btSource->set_ssid_callback(btDiscover);
+ btDiag("before start");
  btSource->start();
+ btDiag("after start");
  vTaskDelete(nullptr);
 }
 void startBtScan(){
  if(playing||radioBtStarted.exchange(true))return;
+ btDiag("scan requested");
  bluetoothStatus=1;
  if(xTaskCreatePinnedToCore(btTestTask,"bt-test",8192,nullptr,1,nullptr,0)!=pdPASS){radioBtStarted=false;bluetoothStatus=0;}
 }
@@ -426,7 +438,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.7";
+static const char* firmwareVersion="v1.0.0-beta.8";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -568,6 +580,7 @@ void setup() {
   M5.Speaker.setVolume(64);
   M5.Speaker.tone(880, 150);
   Serial.begin(115200);
+  Serial.printf("Reset reason: %d\n",(int)esp_reset_reason());
   prefs.begin("awc-radio",false);
   volume=prefs.getInt("volume",64); M5.Speaker.setVolume(volume);
   darkTheme = prefs.getBool("darkTheme", true);
