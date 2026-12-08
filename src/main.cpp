@@ -172,8 +172,12 @@ unsigned long started = 0;
 
 uint16_t fg(){return darkTheme?TFT_WHITE:0x1083;}
 uint16_t panel(){return darkTheme?0x2128:0xE71C;}
+template<class Display> void uiFont(Display& d,float size){
+ d.setTextSize(1);
+ d.setFont(size>=2?&fonts::DejaVu18:size>=1.5f?&fonts::DejaVu12:&fonts::DejaVu9);
+}
 void label(int x,int y,const String& text,int size=2,uint16_t color=0xffff){
-  M5.Display.setTextSize(size);M5.Display.setTextColor(color);M5.Display.setCursor(x,y);M5.Display.print(text);
+  uiFont(M5.Display,size);M5.Display.setTextColor(color);M5.Display.setCursor(x,y);M5.Display.print(text);
 }
 void tile(int x,int y,int w,int h,const String& title,const String& sub){
   M5.Display.fillRoundRect(x,y,w,h,10,panel());label(x+10,y+12,title,2,fg());label(x+10,y+h-19,sub,1,fg());
@@ -215,7 +219,7 @@ M5Canvas titleCanvas(&M5.Display);
 void drawSongTitle(){
  if(!titleCanvas.getBuffer()){titleCanvas.setColorDepth(16);if(!titleCanvas.createSprite(180,20))return;}
  titleCanvas.fillSprite(darkTheme?0x1083:0xF79E);
- titleCanvas.setTextSize(1.5f);titleCanvas.setTextColor(fg());
+ uiFont(titleCanvas,1.5f);titleCanvas.setTextColor(fg());
  String title=songTitle;
  if(titleCanvas.textWidth(title)>176){while(title.length()&&titleCanvas.textWidth(title+"...")>176)title.remove(title.length()-1);title+="...";}
  titleCanvas.setCursor(0,2);titleCanvas.print(title);titleCanvas.pushSprite(140,102);
@@ -224,8 +228,13 @@ void drawRadioMeta(){
     M5.Display.fillRect(138,46,182,96,darkTheme?0x1083:0xF79E);
     label(140,48,"LIVE RADIO",1,0x045F);
     String name=stations.empty()?"No stations":stations[selected];
-    label(140,65,name.substring(0,14),2,fg());
-    label(140,83,name.substring(min(14,(int)name.length()),28),2,fg());
+    uiFont(M5.Display,2);
+    int cut=name.length();while(cut>0&&M5.Display.textWidth(name.substring(0,cut))>176)cut--;
+    if(cut<(int)name.length()){int space=name.substring(0,cut+1).lastIndexOf(' ');if(space>0)cut=space;}
+    label(140,65,name.substring(0,cut),2,fg());
+    String rest=name.substring(cut);rest.trim();
+    if(M5.Display.textWidth(rest)>176){while(rest.length()&&M5.Display.textWidth(rest+"...")>176)rest.remove(rest.length()-1);rest+="...";}
+    label(140,83,rest,2,fg());
     drawSongTitle();
     label(140,126,songArtist.substring(0,27),1,fg());
 }
@@ -233,7 +242,7 @@ void drawRadioControls(){
     M5.Display.fillRect(138,143,182,18,darkTheme?0x1083:0xF79E);
     M5.Display.fillRect(0,218,320,22,darkTheme?0x1083:0xF79E);
     label(140,145,radioStatus,1,fg());
-    M5.Display.setTextSize(1);
+    uiFont(M5.Display,1);
     auto centered=[](int cx,const String& text){label(cx-M5.Display.textWidth(text)/2,222,text,1,fg());};
     centered(55,"Previous");centered(160,playing?"Stop":"Play");centered(265,"Next");
 }
@@ -267,7 +276,7 @@ void drawStationRow(int i){
  stationCanvas.fillSprite(darkTheme?0x1083:0xF79E);stationCanvas.fillRoundRect(0,0,300,80,5,bg);
  if(active)stationCanvas.drawRoundRect(0,0,300,80,5,0x045F);
  if(k<(int)listLogos.size()&&listLogos[k].pixels)stationCanvas.pushImage(6,6,68,68,listLogos[k].pixels);else{stationCanvas.drawCircle(40,40,24,ink);stationCanvas.drawCircle(40,40,8,ink);}
- stationCanvas.setTextSize(2);stationCanvas.setTextColor(ink);stationCanvas.setCursor(84,22);String name=stations[k];String line;while(name.length()){int cut=name.length();while(cut>0&&stationCanvas.textWidth(name.substring(0,cut))>190)cut--;if(!cut)break;if(cut<(int)name.length()){int space=name.substring(0,cut+1).lastIndexOf(' ');if(space>0)cut=space;}stationCanvas.print(name.substring(0,cut));name.remove(0,cut);name.trim();if(line.length())break;line="second";stationCanvas.setCursor(84,43);}
+ uiFont(stationCanvas,2);stationCanvas.setTextColor(ink);stationCanvas.setCursor(84,22);String name=stations[k];String line;while(name.length()){int cut=name.length();while(cut>0&&stationCanvas.textWidth(name.substring(0,cut))>190)cut--;if(!cut)break;if(cut<(int)name.length()){int space=name.substring(0,cut+1).lastIndexOf(' ');if(space>0)cut=space;}stationCanvas.print(name.substring(0,cut));name.remove(0,cut);name.trim();if(line.length())break;line="second";stationCanvas.setCursor(84,43);}
  if(active)stationCanvas.fillTriangle(278,33,278,47,289,40,ink);else{stationCanvas.drawLine(280,35,285,40,ink);stationCanvas.drawLine(285,40,280,45,ink);}
  stationCanvas.pushSprite(10,y);
 }
@@ -281,7 +290,7 @@ void syncListLogos(){
 void drawStationList(){
  syncListLogos();M5.Display.fillRect(0,40,320,200,darkTheme?0x1083:0xF79E);
  for(int i=0;i<2;i++)drawStationRow(i);
- M5.Display.setTextSize(1);auto center=[](int x,const String& t){label(x-M5.Display.textWidth(t)/2,222,t,1,fg());};
+ uiFont(M5.Display,1);auto center=[](int x,const String& t){label(x-M5.Display.textWidth(t)/2,222,t,1,fg());};
  center(55,"Up");center(160,stations.empty()?"0 / 0":String(top+1)+"-"+String(min(top+2,(int)stations.size()))+" / "+String(stations.size()));center(265,"Down");
 }
 void serviceListLogos(){
@@ -321,7 +330,7 @@ void drawHomeNow(){
  homeNowCanvas.fillSprite(darkTheme?0x1083:0xF79E);
  homeNowCanvas.fillRoundRect(0,0,144,80,10,panel());
  auto line=[](int y,String v,float size,uint16_t color){
-  homeNowCanvas.setTextSize(size);homeNowCanvas.setTextColor(color);
+  uiFont(homeNowCanvas,size);homeNowCanvas.setTextColor(color);
   if(homeNowCanvas.textWidth(v)>124){while(v.length()&&homeNowCanvas.textWidth(v+"...")>124)v.remove(v.length()-1);v+="...";}
   homeNowCanvas.setCursor(10,y);homeNowCanvas.print(v);
  };
@@ -440,7 +449,7 @@ void paintVolumeOverlay(){
  int percent=(volume*100+127)/255;
  volumeCanvas.fillSprite(0x2104);
  volumeCanvas.drawRoundRect(0,0,196,60,8,0x7BEF);
- volumeCanvas.setTextColor(0xffff);volumeCanvas.setTextSize(2);volumeCanvas.setCursor(12,10);volumeCanvas.print("Volume");
+ volumeCanvas.setTextColor(0xffff);uiFont(volumeCanvas,2);volumeCanvas.setCursor(12,10);volumeCanvas.print("Volume");
  volumeCanvas.setCursor(138,10);volumeCanvas.print(String(percent)+"%");
  volumeCanvas.fillRoundRect(12,36,172,12,6,0x4208);
  if(percent)volumeCanvas.fillRoundRect(12,36,max(1,172*percent/100),12,6,0x045F);
