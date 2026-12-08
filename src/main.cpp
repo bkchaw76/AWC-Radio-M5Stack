@@ -8,28 +8,18 @@
 #include <AudioGeneratorMP3.h>
 #include <AudioOutput.h>
 #include <vector>
-class SpeakerOutput : public AudioOutput {
-  int16_t pcm[2][2048]; int slot=0, used=0; uint32_t rate=44100;
-public:
-  bool SetRate(int hz) override { rate=hz; return true; }
-  bool begin() override { used=0; slot=0; return true; }
-  bool ConsumeSample(int16_t sample[2]) override {
-    if(used==2048) {
-      if(M5.Speaker.isPlaying(0)) { vTaskDelay(1); return false; }
-      if(!M5.Speaker.playRaw(pcm[slot],2048,rate,true,1,0)) { vTaskDelay(1); return false; }
-      slot^=1; used=0;
-    }
-    pcm[slot][used++]=sample[0]; pcm[slot][used++]=sample[1];
-    if((used & 255)==0) vTaskDelay(1);
-    return true;
-  }
-  bool stop() override { M5.Speaker.stop(); used=0; return true; }
-};
+#include "AudioOutputM5Speaker.h"
+#include <AudioFileSourceBuffer.h>
+#include <atomic>
+static constexpr int networkSize=32768, codecSize=29192;
+void* networkMemory=nullptr;
+void* codecMemory=nullptr;
+AudioFileSourceBuffer* buffered=nullptr;
 const char* server="http://192.168.8.8:8088";
 std::vector<String> stations;
 AudioFileSourceHTTPStream* source=nullptr;
 AudioGeneratorMP3* decoder=nullptr;
-SpeakerOutput output;
+AudioOutputM5Speaker output(&M5.Speaker,0);
 int selected=0, page=0, top=0, volume=64;
 String radioStatus="Ready";
 String encoded(const String& name) {
@@ -37,7 +27,7 @@ String encoded(const String& name) {
   for(unsigned char c: name) { if(isalnum(c)&&c<128 || c=='-'||c=='_'||c=='.') out+=(char)c; else {out+='%';out+=hex[c>>4];out+=hex[c&15];} }
   return out;
 }
-void stopAudio(){if(decoder){decoder->stop();delete decoder;decoder=nullptr;} if(source){delete source;source=nullptr;} M5.Speaker.stop();}
+void stopAudio(){if(decoder){decoder->stop();delete decoder;decoder=nullptr;} if(buffered){buffered->close();delete buffered;buffered=nullptr;} if(source){source->close();delete source;source=nullptr;} output.stop();}
 bool loadStations(){
   HTTPClient http; http.setTimeout(3500); http.begin(String(server)+"/api/stations");
   int code=http.GET(); stations.clear();
@@ -45,8 +35,8 @@ bool loadStations(){
   http.end(); selected=0;top=0;radioStatus=stations.empty()?"Server unavailable":"Ready";return !stations.empty();
 }
 QueueHandle_t audioCommands;
-volatile bool playing=false;
-volatile int audioState=0;
+std::atomic<bool> playing{false};
+std::atomic<int> audioState{0};
 struct AudioCommand { bool play; char url[512]; };
 void stopRadio(){AudioCommand c={};xQueueOverwrite(audioCommands,&c);playing=false;}
 void startRadio(){
@@ -57,21 +47,33 @@ void startRadio(){
 }
 void audioTask(void*){
  AudioCommand c;
+ uint32_t frames=0;
  for(;;){
+  vTaskDelay(1);
   if(xQueueReceive(audioCommands,&c,0)==pdTRUE){
    stopAudio();audioState=0;
    if(c.play){
     audioState=1;
+    if(!networkMemory||!codecMemory){audioState=3;continue;}
     Serial.println("Radio: opening HTTP stream");
     source=new AudioFileSourceHTTPStream(c.url);
-    Serial.println("Radio: initializing MP3 decoder");
-    decoder=new AudioGeneratorMP3();
-    if(decoder->begin(source,&output)){audioState=2;Serial.println("Radio: decoder started");}
-    else {stopAudio();audioState=3;}
+    if(!source->isOpen()){stopAudio();audioState=3;continue;}
+    buffered=new AudioFileSourceBuffer(source,networkMemory,networkSize);
+    uint8_t dummy=0;buffered->read(&dummy,0);
+    uint32_t start=millis();
+    while(buffered->getFillLevel()<networkSize*3/4 && millis()-start<3000 && !uxQueueMessagesWaiting(audioCommands)){
+      buffered->loop();vTaskDelay(1);
+    }
+    if(uxQueueMessagesWaiting(audioCommands))continue;
+    decoder=new AudioGeneratorMP3(codecMemory,codecSize);
+    frames=output.getFrames();
+    if(!decoder->begin(buffered,&output)){stopAudio();audioState=3;}
    }
   }
-  if(decoder){if(!decoder->loop()){stopAudio();audioState=3;}}
-  vTaskDelay(1);
+  if(decoder){
+   if(!decoder->loop()){stopAudio();audioState=3;}
+   else if(output.getFrames()!=frames)audioState=2;
+  }
  }
 }
 Preferences prefs;
@@ -93,7 +95,7 @@ void tile(int x,int y,int w,int h,const String& title,const String& sub){
 }
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
-  label(12,10,"GTA VI Radio",2,fg());label(262,12,"v0.5.2",1,fg());
+  label(12,10,"GTA VI Radio",2,fg());label(262,12,"v0.6",1,fg());
   M5.Display.drawFastHLine(12,35,296,0x045F);
   if(page==0){
     tile(12,48,144,80,"Radio",String(stations.size())+" stations");
@@ -119,7 +121,7 @@ void screen(const String& status) {
   currentStatus=status;
   if(status=="Wi-Fi connected"){draw();return;}
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
-  label(12,12,"GTA VI Radio v0.5.2",2,fg());
+  label(12,12,"GTA VI Radio v0.6",2,fg());
   tile(12,48,296,80,status,"Wi-Fi setup");
   label(12,144,setupMode?WiFi.softAPIP().toString():WiFi.localIP().toString(),2,fg());
   label(12,208,"Hold A: Wi-Fi setup",2,fg());
@@ -166,7 +168,14 @@ void setup() {
   auto cfg = M5.config();
   cfg.internal_spk = true;
   M5.begin(cfg);
+  networkMemory=malloc(networkSize);
+  codecMemory=malloc(codecSize);
+  auto speakerConfig=M5.Speaker.config();
+  speakerConfig.sample_rate=48000;
+  speakerConfig.task_pinned_core=1;
+  M5.Speaker.config(speakerConfig);
   M5.Speaker.begin();
+  output.setup();
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
   xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,1,nullptr,1);
   M5.Speaker.setVolume(64);
@@ -179,6 +188,7 @@ void setup() {
   password=prefs.getString("password","");
   if (ssid.isEmpty()) { portal(); return; }
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.begin(ssid.c_str(),password.c_str());
   started=millis();
   screen("Connecting...");
