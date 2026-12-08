@@ -237,8 +237,9 @@ void scanWifi(){if(scanning)return;nets.clear();netTop=0;WiFi.scanDelete();WiFi.
 void testWifi(){if(!newSSID.length())return;stopRadio();radioStatus="Stopped";WiFi.disconnect(false,false);WiFi.begin(newSSID.c_str(),newPass.c_str());testing=true;testStart=millis();page=9;draw();}
 void cancelTest(){testing=false;WiFi.disconnect(false,false);if(ssid.length())WiFi.begin(ssid.c_str(),password.c_str());page=6;draw();}
 
-struct ListLogo {String path;uint8_t* data=nullptr;size_t size=0;uint32_t requested=0;};
-ListLogo listLogos[2];
+struct ListLogo {String path;uint16_t* pixels=nullptr;uint32_t requested=0;};
+std::vector<ListLogo> listLogos;
+M5Canvas logoDecode(&M5.Display);
 M5Canvas stationCanvas(&M5.Display);
 bool stationCanvasReady=false;
 void drawStationRow(int i){
@@ -248,13 +249,17 @@ void drawStationRow(int i){
  if(!stationCanvasReady){M5.Display.fillRoundRect(10,y,300,80,5,bg);label(94,y+30,stations[k].substring(0,20),2,ink);return;}
  stationCanvas.fillSprite(darkTheme?0x1083:0xF79E);stationCanvas.fillRoundRect(0,0,300,80,5,bg);
  if(active)stationCanvas.drawRoundRect(0,0,300,80,5,0x045F);
- auto &l=listLogos[i];if(l.data)stationCanvas.drawPng(l.data,l.size,6,6,68,68,0,0,0.0f,0.0f);else{stationCanvas.drawCircle(40,40,24,ink);stationCanvas.drawCircle(40,40,8,ink);}
+ if(k<(int)listLogos.size()&&listLogos[k].pixels)stationCanvas.pushImage(6,6,68,68,listLogos[k].pixels);else{stationCanvas.drawCircle(40,40,24,ink);stationCanvas.drawCircle(40,40,8,ink);}
  stationCanvas.setTextSize(2);stationCanvas.setTextColor(ink);stationCanvas.setCursor(84,22);String name=stations[k];String line;while(name.length()){int cut=name.length();while(cut>0&&stationCanvas.textWidth(name.substring(0,cut))>190)cut--;if(!cut)break;if(cut<(int)name.length()){int space=name.substring(0,cut+1).lastIndexOf(' ');if(space>0)cut=space;}stationCanvas.print(name.substring(0,cut));name.remove(0,cut);name.trim();if(line.length())break;line="second";stationCanvas.setCursor(84,43);}
  if(active)stationCanvas.fillTriangle(278,33,278,47,289,40,ink);else{stationCanvas.drawLine(280,35,285,40,ink);stationCanvas.drawLine(285,40,280,45,ink);}
  stationCanvas.pushSprite(10,y);
 }
 void syncListLogos(){
- for(int i=0;i<2;i++){int k=top+i;String p=k<(int)stations.size()?"/api/logo/"+encoded(stations[k])+"?size=128":String("");auto &l=listLogos[i];if(l.path!=p){free(l.data);l.data=nullptr;l.size=0;l.path=p;l.requested=0;}}
+ bool same=listLogos.size()==stations.size();
+ if(same)for(size_t i=0;i<stations.size();i++)if(listLogos[i].path!="/api/logo/"+encoded(stations[i])+"?size=128"){same=false;break;}
+ if(same)return;
+ for(auto &l:listLogos)free(l.pixels);listLogos.clear();listLogos.resize(stations.size());
+ for(size_t i=0;i<stations.size();i++)listLogos[i].path="/api/logo/"+encoded(stations[i])+"?size=128";
 }
 void drawStationList(){
  syncListLogos();M5.Display.fillRect(0,40,320,200,darkTheme?0x1083:0xF79E);
@@ -263,9 +268,35 @@ void drawStationList(){
  center(55,"Up");center(160,stations.empty()?"0 / 0":String(top+1)+"-"+String(min(top+2,(int)stations.size()))+" / "+String(stations.size()));center(265,"Down");
 }
 void serviceListLogos(){
- ArtResult ar;while(xQueueReceive(logoResults,&ar,0)==pdTRUE){bool used=false;if(page==1)for(int i=0;i<2;i++){auto &l=listLogos[i];if(l.path==ar.path){free(l.data);l.data=ar.data;l.size=ar.size;used=true;drawStationRow(i);break;}}if(!used)free(ar.data);}
- if(page!=1)return;
- for(auto &l:listLogos){if(l.path.length()&&!l.data&&(!l.requested||millis()-l.requested>10000)){ArtRequest req={};l.path.toCharArray(req.path,sizeof(req.path));if(xQueueSend(logoRequests,&req,0)==pdTRUE)l.requested=millis();break;}}
+ if(WiFi.status()!=WL_CONNECTED)return;
+ syncListLogos();
+ ArtResult ar;
+ if(xQueueReceive(logoResults,&ar,0)==pdTRUE){
+  for(size_t i=0;i<listLogos.size();i++){auto &l=listLogos[i];if(l.path!=ar.path||l.pixels)continue;
+   logoDecode.setColorDepth(16);
+   if(logoDecode.createSprite(68,68)){
+    logoDecode.fillSprite(0x0000);
+    if(logoDecode.drawPng(ar.data,ar.size,0,0,68,68,0,0,0.0f,0.0f)){
+     l.pixels=(uint16_t*)ps_malloc(68*68*2);
+     if(l.pixels)memcpy(l.pixels,logoDecode.getBuffer(),68*68*2);
+    }
+    logoDecode.deleteSprite();
+   }
+   if(page==1&&i>=(size_t)top&&i<(size_t)(top+2))drawStationRow(i-top);
+   break;
+  }
+  free(ar.data);
+ }
+ // Preload one request at a time; visible rows first, then the remaining catalog.
+ static uint32_t last=0;if(millis()-last< (playing?1500:150))return;
+ for(int pass=0;pass<2;pass++){for(size_t i=0;i<listLogos.size();i++){
+  bool visible=page==1&&i>=(size_t)top&&i<(size_t)(top+2);
+  if((pass==0)!=visible)continue;
+  auto &l=listLogos[i];if(l.pixels||(l.requested&&millis()-l.requested<30000))continue;
+  if(playing&&!visible)continue;
+  ArtRequest req={};l.path.toCharArray(req.path,sizeof(req.path));
+  if(xQueueSend(logoRequests,&req,0)==pdTRUE){l.requested=millis();last=millis();}return;
+ }}
 }
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
@@ -315,7 +346,7 @@ void touch(int x,int y){
   else if(page==2){return;}
   else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){wifiReturnPage=3;page=6;}else if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=x>=160?4:0;}
   else if(page==4){if(y>=128&&y<192)page=5;else if(y>=205)page=3;}
-  else if(page==5){if(y>=128&&y<192){if(x>=160)clearCache=true;page=4;}}
+  else if(page==5){if(y>=128&&y<192){if(x>=160){clearCache=true;for(auto &l:listLogos){free(l.pixels);l.pixels=nullptr;l.requested=0;}}page=4;}}
   else if(page==6){if(y>=140&&y<198){scanWifi();return;}else if(y>=205)page=wifiReturnPage;}
   else if(page==7){
     if(y>=43&&y<195&&!scanning){int i=netTop+(y-43)/38;if(i<(int)nets.size()){newSSID=nets[i].name;newPass="";hidden=false;reveal=false;keyMode=0;if(nets[i].open){testWifi();return;}page=8;}}
