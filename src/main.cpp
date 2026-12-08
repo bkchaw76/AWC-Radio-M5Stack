@@ -426,7 +426,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.5";
+static const char* firmwareVersion="v1.0.0-beta.6";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -612,7 +612,7 @@ void validateTouchButton(){
 void serviceVolume(){
  uint32_t now=millis();
  int direction=0;
- bool a=page<3&&touchButton==0&&M5.BtnA.isPressed(),b=M5.BtnB.isPressed(),c=touchButton==2&&M5.BtnC.isPressed();
+ bool a=page<3&&touchButton==0&&M5.BtnA.isPressed(),b=M5.BtnB.isPressed(),c=page<3&&touchButton==2&&M5.BtnC.isPressed();
  if(b||a==c){volumeDirection=0;}
  else {
   if(a&&M5.BtnA.wasHold())direction=-1;
@@ -628,7 +628,9 @@ void serviceVolume(){
  if(volumeDirty&&!volumeOverlay&&!playing){prefs.putInt("volume",volume);volumeDirty=false;}
 }
 bool settingsBack(){
- if(page<3||touchButton!=0||!M5.BtnA.wasClicked())return false;
+ if(page<3)return false;
+ if(touchButton==1&&(M5.BtnB.wasClicked()||M5.BtnB.wasHold())){if(testing)cancelTest();page=0;draw();return true;}
+ if(touchButton!=0||!M5.BtnA.wasClicked())return false;
  switch(page){
  case 3:page=0;break;
  case 5:page=4;break;
