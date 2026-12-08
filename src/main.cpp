@@ -79,7 +79,7 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.11 - MP3 radio");
+  Serial.println("BT test 0.12 - PSRAM MP3 decoder");
 
   pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!pcmRing){Serial.println("PCM allocation failed");return;}
@@ -115,7 +115,7 @@ void wifiTest(void*) {
   for(unsigned i=0;i<station.length();i++){unsigned char c=station[i];if(isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~')encoded+=(char)c;else{encoded+='%';encoded+=hex[c>>4];encoded+=hex[c&15];}}
   Serial.printf("Radio station: %s\n",station.c_str());
   void* net=heap_caps_malloc(131072,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-  void* codec=heap_caps_malloc(29192,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+  void* codec=heap_caps_malloc(29192,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   Serial.printf("Radio memory: net=%p codec=%p internal=%u largest=%u\n",net,codec,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
   if(net&&codec){
    AudioFileSourceHTTPStream source;source.useHTTP10();
