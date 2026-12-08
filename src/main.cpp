@@ -214,7 +214,7 @@ void drawRadioControls(){
     label(140,145,radioStatus,1,fg());
     label(12,222,"Previous",1,fg());label(132,222,playing?"Stop":"Play",1,fg());label(270,222,"Next",1,fg());
 }
-int wifiReturnPage=0;
+int wifiReturnPage=3;
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
   label(12,10,"GTA VI Radio",2,fg());statusIcons();
@@ -223,7 +223,7 @@ void draw(){
     tile(12,48,144,80,"Radio",String(stations.size())+" stations");
     tile(164,48,144,80,"Now Playing",radioStatus);
     tile(12,136,144,80,"Settings","Appearance / audio");
-    tile(164,136,144,80,"Wi-Fi",WiFi.localIP().toString());
+    
   }else if(page==1){
     for(int i=0;i<4 && top+i<(int)stations.size();i++){int k=top+i;tile(12,43+i*40,296,36,stations[k].substring(0,23),"");}
     label(12,213,"Back",2,fg());label(128,213,"Up",2,fg());label(242,213,"Down",2,fg());
@@ -258,7 +258,7 @@ void screen(const String& status) {
 }
 void changeStation(int delta){if(stations.empty())return;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;draw();}
 void touch(int x,int y){
-  if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;else {wifiReturnPage=0;page=6;}}}
+  if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;}}
   else if(page==1){if(y>=43&&y<203){int k=top+(y-43)/40;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=205){if(x<100)page=0;else if(x<220)top=max(0,top-4);else top=min(max(0,(int)stations.size()-1),top+4);}}
   else if(page==2){return;}
   else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){wifiReturnPage=3;page=6;}else if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=x>=160?4:0;}
