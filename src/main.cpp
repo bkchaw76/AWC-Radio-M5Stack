@@ -46,7 +46,11 @@ class RoutedOutput:public AudioOutputM5Speaker{
  public:
  using AudioOutputM5Speaker::AudioOutputM5Speaker;
  int16_t btMonitor[1024];size_t btMonitorIndex=0;
+ bool begin() override{if(radioBluetoothOnly.load())hertz=0;return AudioOutputM5Speaker::begin();}
+ bool SetRate(int hz) override{if(radioBluetoothOnly.load())Serial.printf("BT MP3 sample rate=%d\n",hz);return AudioOutputM5Speaker::SetRate(hz); }
  bool ConsumeSample(int16_t sample[2]) override{
+  // ESP8266Audio first submits a stored sample before decoding the first frame.
+  if(radioBluetoothOnly.load()&&btReady.load()&&getRate()==0)return true;
   if(!btReady.load()||getRate()!=44100){btPlaying=false;if(radioBluetoothOnly.load())return false;return AudioOutputM5Speaker::ConsumeSample(sample);}
   uint32_t w=btWrite.load();if(w-btRead.load(std::memory_order_acquire)>=btRingSize)return false;
   btPlaying=true;int v=btVolume.load();
@@ -482,7 +486,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.19";
+static const char* firmwareVersion="v1.0.0-beta.20";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
