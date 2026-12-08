@@ -426,7 +426,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.4";
+static const char* firmwareVersion="v1.0.0-beta.5";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -612,7 +612,7 @@ void validateTouchButton(){
 void serviceVolume(){
  uint32_t now=millis();
  int direction=0;
- bool a=touchButton==0&&M5.BtnA.isPressed(),b=M5.BtnB.isPressed(),c=touchButton==2&&M5.BtnC.isPressed();
+ bool a=page<3&&touchButton==0&&M5.BtnA.isPressed(),b=M5.BtnB.isPressed(),c=touchButton==2&&M5.BtnC.isPressed();
  if(b||a==c){volumeDirection=0;}
  else {
   if(a&&M5.BtnA.wasHold())direction=-1;
@@ -627,9 +627,23 @@ void serviceVolume(){
  if(volumeOverlay&&(volumePage!=page||(!volumeDirection&&now-volumeChanged>=1300))){volumeOverlay=false;if(volumePage==page&&volumeUnderlay){M5.Display.pushImage(62,90,196,60,volumeUnderlay);if(page==2){drawRadioArt();drawRadioMeta();drawRadioControls();}else if(page==0){drawHomeNow();}else if(page==3||page==11){draw();}}paintedVolume=-1;}
  if(volumeDirty&&!volumeOverlay&&!playing){prefs.putInt("volume",volume);volumeDirty=false;}
 }
+bool settingsBack(){
+ if(page<3||touchButton!=0||!M5.BtnA.wasClicked())return false;
+ switch(page){
+ case 3:page=0;break;
+ case 5:page=4;break;
+ case 6:page=wifiReturnPage;break;
+ case 7:page=6;break;
+ case 8:page=7;break;
+ case 9:cancelTest();return true;
+ default:page=3;break;
+ }
+ draw();return true;
+}
 void loop() {
   M5.update();
   validateTouchButton();
+  if(settingsBack()){delay(10);return;}
   serviceBluetoothTest();
   static uint32_t btRefresh=0;if(page==10&&millis()-btRefresh>=1500&&!M5.Touch.getCount()){btRefresh=millis();draw();}
   serviceVolume();
