@@ -25,7 +25,39 @@ const char* server="http://192.168.8.8:8088";
 std::vector<String> stations;
 AudioFileSourceHTTPStream* source=nullptr;
 AudioGeneratorMP3* decoder=nullptr;
-AudioOutputM5Speaker output(&M5.Speaker,0);
+#include <BluetoothA2DPSource.h>
+static constexpr uint32_t btRingSize=8192;
+static Frame* btRing=nullptr;
+static std::atomic<uint32_t> btWrite{0},btRead{0},btUnderruns{0};
+static std::atomic<bool> btReady{false},btPlaying{false},btPrefilled{false};
+static std::atomic<int> btVolume{64};
+static int32_t btFramesCallback(Frame* frames,int32_t count){
+ uint32_t r=btRead.load(),w=btWrite.load(std::memory_order_acquire);
+ if(!btPlaying.load()){r=w;btPrefilled=false;}
+ else if(w-r>=4096)btPrefilled=true;
+ for(int i=0;i<count;i++){
+  if(btPlaying.load()&&btPrefilled.load()&&r!=w){frames[i]=btRing[r++&(btRingSize-1)];}
+  else{frames[i].channel1=frames[i].channel2=0;btPrefilled=false;if(btPlaying.load())btUnderruns++;}
+ }
+ btRead.store(r,std::memory_order_release);return count;
+}
+class RoutedOutput:public AudioOutputM5Speaker{
+ public:
+ using AudioOutputM5Speaker::AudioOutputM5Speaker;
+ int16_t btMonitor[1024];size_t btMonitorIndex=0;
+ bool ConsumeSample(int16_t sample[2]) override{
+  if(!btReady.load()||getRate()!=44100){btPlaying=false;return AudioOutputM5Speaker::ConsumeSample(sample);}
+  uint32_t w=btWrite.load();if(w-btRead.load(std::memory_order_acquire)>=btRingSize)return false;
+  btPlaying=true;int v=btVolume.load();
+  btRing[w&(btRingSize-1)].channel1=(int32_t)sample[0]*v/255;
+  btRing[w&(btRingSize-1)].channel2=(int32_t)sample[1]*v/255;
+  btWrite.store(w+1,std::memory_order_release);
+  _frames++;if(_monitor){btMonitor[btMonitorIndex++]=sample[0];btMonitor[btMonitorIndex++]=sample[1];if(btMonitorIndex>=1024){_monitor(_monitor_arg,btMonitor,512);btMonitorIndex=0;}}
+  return true;
+ }
+ bool stop() override{if(btPlaying.exchange(false)){btMonitorIndex=0;btPrefilled=false;}return AudioOutputM5Speaker::stop();}
+};
+RoutedOutput output(&M5.Speaker,0);
 std::atomic<unsigned> pcmPeak{0};
 std::atomic<unsigned> pcmFrames{0};
 std::atomic<unsigned> bands[8];
@@ -203,9 +235,11 @@ std::atomic<uint8_t> bluetoothStatus{0};
 // Experimental A2DP connection test, explicitly enabled over serial.
 #include <BluetoothA2DPSource.h>
 BluetoothA2DPSource* btSource=nullptr;
+void btAudioChanged(esp_a2d_audio_state_t state,void*){btReady=(state==ESP_A2D_AUDIO_STATE_STARTED);if(!btReady)btPlaying=false;}
 char btTarget[128]={};
 int32_t btSilence(uint8_t* data,int32_t len){memset(data,0,len);return len;}
 void btConnection(esp_a2d_connection_state_t state,void*){
+ if(state!=ESP_A2D_CONNECTION_STATE_CONNECTED){btReady=false;btPlaying=false;}
  bluetoothStatus.store(state==ESP_A2D_CONNECTION_STATE_CONNECTED?2:state==ESP_A2D_CONNECTION_STATE_CONNECTING?1:0);
 }
 struct BtDevice {char name[64];uint8_t mac[6];};
@@ -226,23 +260,24 @@ bool btDiscover(const char* name,esp_bd_addr_t mac,int){
 void btDiag(const char* stage){
  Serial.printf("BT %s: internal free=%u largest=%u stack=%u\n",stage,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)uxTaskGetStackHighWaterMark(nullptr));Serial.flush();
 }
-void btTestTask(void*){
+void btInit(){
  btDiag("before allocation");
  btSource=new(std::nothrow) BluetoothA2DPSource();
- if(!btSource){Serial.println("BT allocation failed");radioBtStarted=false;bluetoothStatus=0;vTaskDelete(nullptr);return;}
+ if(!btSource){Serial.println("BT allocation failed");radioBtStarted=false;bluetoothStatus=0;return;}
  btDiag("allocated");
  btSource->set_local_name("GTA VI Radio");
  btSource->set_auto_reconnect(false);
- btSource->set_data_callback(btSilence);
+ btSource->set_data_callback_in_frames(btFramesCallback);
+ btSource->set_on_audio_state_changed(btAudioChanged,nullptr);
  btSource->set_on_connection_state_changed(btConnection,nullptr);
  btSource->set_ssid_callback(btDiscover);
  btDiag("before start");
  btSource->start();
  btDiag("after start");
- vTaskDelete(nullptr);
 }
 void startBtScan(){
- Serial.println("BT scan temporarily disabled for recovery");
+ if(playing||radioBtStarted.load())return;
+ Preferences boot;boot.begin("bt-boot",false);boot.putBool("once",true);boot.end();ESP.restart();
 }
 void serviceBluetoothTest(){}
 void statusIcons(bool force=false){
@@ -435,7 +470,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.11";
+static const char* firmwareVersion="v1.0.0-beta.12";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -475,7 +510,7 @@ void draw(){
     if(bluetoothStatus==2){btValue="Connected";portENTER_CRITICAL(&btLock);for(int k=0;k<btCount;k++)if(!memcmp(btChosen,btDevices[k].mac,6)){char name[64];memcpy(name,btDevices[k].name,64);portEXIT_CRITICAL(&btLock);btValue=String(name).substring(0,18);goto btValueReady;}portEXIT_CRITICAL(&btLock);}
     btValueReady:
     settingsRow(1,"Bluetooth",btValue);
-    settingsRow(2,"Audio output","Speaker");
+    settingsRow(2,"Audio output",btReady.load()?"Bluetooth":"Auto / Speaker");
     settingsRow(3,"Display",darkTheme?"Dark":"Light");
     label(12,222,"Back",1,fg());label(145,222,"Home",1,fg());label(278,222,"Next",1,fg());
   }else if(page==15){
@@ -491,7 +526,7 @@ void draw(){
     tile(12,48,296,64,darkTheme?"Dark theme":"Light theme","Tap to change");label(12,218,"Back",2,fg());
   }else if(page==10){
     label(12,44,"Bluetooth (test)",2,fg());
-    label(12,65,playing?"Stop radio before scanning":bluetoothStatus==2?"Connected - silent test":radioBtStarted?"Discovering devices":"Tap Scan to begin",1,fg());
+    label(12,65,playing?"Stop radio before scanning":bluetoothStatus==2?"Connected - Auto audio":radioBtStarted?"Discovering devices":"Scan restarts with Bluetooth",1,fg());
     BtDevice snapshot[12];int n;
     portENTER_CRITICAL(&btLock);n=btCount;memcpy(snapshot,btDevices,sizeof(snapshot));portEXIT_CRITICAL(&btLock);
     for(int j=0;j<3&&btTop+j<n;j++){int y=83+j*34;M5.Display.fillRoundRect(12,y,296,30,5,panel());label(20,y+7,String(snapshot[btTop+j].name).substring(0,26),2,fg());}
@@ -539,7 +574,7 @@ void touch(int x,int y){
    else if(y>=185&&y<215){if(x>=200)startBtScan();else if(x<70)btTop=max(0,btTop-3);else {portENTER_CRITICAL(&btLock);if(btTop+3<btCount)btTop+=3;portEXIT_CRITICAL(&btLock);}}
    else if(y>=215)page=3;
   }
-  else if(page==11){if(y>=48&&y<112){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=128&&y<192&&!playing)M5.Speaker.tone(660,250);else if(y>=215)page=3;}
+  else if(page==11){if(y>=48&&y<112){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);btVolume=volume;prefs.putInt("volume",volume);}else if(y>=128&&y<192&&!playing)M5.Speaker.tone(660,250);else if(y>=215)page=3;}
   else if(page==4){if(y>=128&&y<192)page=5;else if(y>=205)page=15;}
   else if(page==5){if(y>=128&&y<192){if(x>=160){clearCache=true;for(auto &l:listLogos){free(l.pixels);l.pixels=nullptr;l.requested=0;}}page=4;}}
   else if(page==6){if(y>=140&&y<198){scanWifi();return;}else if(y>=205)page=wifiReturnPage;}
@@ -556,24 +591,30 @@ void touch(int x,int y){
   draw();
 }
 void setup() {
+  Serial.begin(115200);
+  Preferences boot;boot.begin("bt-boot",false);bool enableBt=boot.getBool("once",false);boot.remove("once");boot.end();
+  if(enableBt){
+   btRing=(Frame*)ps_malloc(btRingSize*sizeof(Frame));
+   if(btRing){radioBtStarted=true;btInit();}
+  }
   auto cfg = M5.config();
   cfg.internal_spk = true;
   M5.begin(cfg);
   networkMemory=ps_malloc(networkSize);
-  codecMemory=malloc(codecSize);
+  codecMemory=ps_malloc(codecSize);
   auto speakerConfig=M5.Speaker.config();
   speakerConfig.sample_rate=48000;
   speakerConfig.task_pinned_core=1;
   M5.Speaker.config(speakerConfig);
   M5.Speaker.begin();
   output.setup();
-  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue)xTaskCreatePinnedToCore(spectrumTask,"spectrum",6144,nullptr,1,nullptr,0);
+  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue)xTaskCreatePinnedToCore(spectrumTask,"spectrum",4096,nullptr,1,nullptr,0);
   output.setMonitor(monitorPCM,nullptr);
   artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady){if(!LittleFS.exists("/art"))LittleFS.mkdir("/art");cacheStats();}
-  logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",8192,nullptr,1,nullptr,0);
-  metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",8192,nullptr,1,nullptr,0);
+  logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",6144,nullptr,1,nullptr,0);
+  metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",6144,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
-  xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,2,nullptr,1);
+  xTaskCreatePinnedToCore(audioTask,"radio",12288,nullptr,2,nullptr,1);
   M5.Speaker.setVolume(64);
   M5.Speaker.tone(880, 150);
   Serial.begin(115200);
