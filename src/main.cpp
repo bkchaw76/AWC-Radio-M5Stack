@@ -170,26 +170,26 @@ void statusIcons(){
   auto& d=M5.Display;
   uint16_t bg=darkTheme?0x1083:0xF79E;
   uint16_t muted=darkTheme?0x52AA:0xBDF7;
-  d.fillRect(177,5,143,29,bg);
+  d.fillRect(230,5,90,29,bg);
   bool connected=WiFi.status()==WL_CONNECTED;
   int rssi=connected?WiFi.RSSI():-100;
   int bars=!connected?0:rssi>=-55?4:rssi>=-67?3:rssi>=-78?2:1;
-  for(int i=0;i<4;i++){int h=4+i*4;d.fillRoundRect(181+i*5,25-h,4,h,1,i<bars?0x045F:muted);}
-  if(!connected){d.drawLine(180,8,201,27,0xF800);}
+  for(int i=0;i<4;i++){int h=4+i*4;d.fillRoundRect(233+i*5,25-h,4,h,1,i<bars?0x045F:muted);}
+  if(!connected){d.drawLine(232,8,253,27,0xF800);}
   int level=M5.Power.getBatteryLevel();
   bool charging=M5.Power.isCharging();
   uint16_t batteryColor=charging?0x05E0:level>=0&&level<=20?0xF800:fg();
-  d.drawRoundRect(230,10,27,14,3,fg());
-  d.fillRect(257,14,2,6,fg());
-  if(level>=0){int w=constrain(level,0,100)*21/100;if(w)d.fillRect(233,13,w,8,batteryColor);}
+  d.drawRoundRect(258,10,27,14,3,fg());
+  d.fillRect(285,14,2,6,fg());
+  if(level>=0){int w=constrain(level,0,100)*21/100;if(w)d.fillRect(261,13,w,8,batteryColor);}
   if(charging){
     // Center the charging bolt over the battery, with a contrasting outline.
-    d.fillTriangle(245,8,237,18,245,18,0x0000);
-    d.fillTriangle(241,26,250,15,241,15,0x0000);
-    d.fillTriangle(244,10,239,17,244,17,0xFFE0);
-    d.fillTriangle(242,24,248,16,242,16,0xFFE0);
+    d.fillTriangle(273,8,265,18,273,18,0x0000);
+    d.fillTriangle(269,26,278,15,269,15,0x0000);
+    d.fillTriangle(272,10,267,17,272,17,0xFFE0);
+    d.fillTriangle(270,24,276,16,270,16,0xFFE0);
   }
-  label(264,12,level<0?"--%":String(constrain(level,0,100))+"%",1,fg());
+  label(291,12,level<0?"--%":String(constrain(level,0,100))+"%",1,fg());
 }
 void drawRadioArt(){
     M5.Display.fillRoundRect(12,48,116,116,8,panel());
