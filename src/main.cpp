@@ -486,7 +486,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.20";
+static const char* firmwareVersion="v1.0.0-beta.21";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -606,6 +606,15 @@ void touch(int x,int y){
   }else if(page==9&&y>=205){cancelTest();return;}
   draw();
 }
+// Queue payloads are ordinary byte storage, not DMA buffers. Keep the
+// FreeRTOS control block internal and place payload storage in PSRAM.
+QueueHandle_t radioQueue(UBaseType_t count,UBaseType_t itemSize){
+ auto* control=(StaticQueue_t*)heap_caps_calloc(1,sizeof(StaticQueue_t),MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+ auto* storage=(uint8_t*)ps_malloc(count*itemSize);
+ if(control&&storage){auto q=xQueueCreateStatic(count,itemSize,storage,control);if(q)return q;}
+ free(control);free(storage);
+ return xQueueCreate(count,itemSize);
+}
 void setup() {
   Serial.begin(115200);
   Preferences boot;boot.begin("bt-boot",false);bool enableBt=boot.getBool("once",false);if(enableBt)boot.remove("once");boot.end();
@@ -636,17 +645,18 @@ void setup() {
   M5.Speaker.config(speakerConfig);
   if(!enableBt)M5.Speaker.begin();
   output.setup();
-  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue&&!enableBt)xTaskCreatePinnedToCore(spectrumTask,"spectrum",4096,nullptr,1,nullptr,0);
+  spectrumQueue=radioQueue(1,sizeof(SpectrumFrame));if(spectrumQueue&&!enableBt)xTaskCreatePinnedToCore(spectrumTask,"spectrum",4096,nullptr,1,nullptr,0);
   output.setMonitor(monitorPCM,nullptr);
   if(!enableBt){artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady){if(!LittleFS.exists("/art"))LittleFS.mkdir("/art");cacheStats();}}
-  logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));if(!enableBt)xTaskCreatePinnedToCore(artTask,"artwork",6144,nullptr,1,nullptr,0);
-  metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));if(!enableBt)xTaskCreatePinnedToCore(metaTask,"metadata",6144,nullptr,1,nullptr,0);
-  audioCommands=xQueueCreate(1,sizeof(AudioCommand));
+  logoRequests=radioQueue(4,sizeof(ArtRequest));logoResults=radioQueue(4,sizeof(ArtResult));artRequests=radioQueue(1,sizeof(ArtRequest));artResults=radioQueue(1,sizeof(ArtResult));if(!enableBt)xTaskCreatePinnedToCore(artTask,"artwork",6144,nullptr,1,nullptr,0);
+  metaRequests=radioQueue(1,sizeof(MetaRequest));metaResults=radioQueue(1,sizeof(MetaResult));if(!enableBt)xTaskCreatePinnedToCore(metaTask,"metadata",6144,nullptr,1,nullptr,0);
+  audioCommands=radioQueue(1,sizeof(AudioCommand));
   if(!enableBt)radioWorkerReady=(xTaskCreatePinnedToCore(audioTask,"radio",12288,nullptr,2,nullptr,1)==pdPASS);
   M5.Speaker.setVolume(volume);
   if(!enableBt)M5.Speaker.tone(880, 150);
   Serial.begin(115200);
   Serial.printf("Reset reason: %d\n",(int)esp_reset_reason());
+  if(!spectrumQueue||!logoRequests||!logoResults||!artRequests||!artResults||!metaRequests||!metaResults||!audioCommands){Serial.println("Queue allocation failed; stopping startup");for(;;)delay(1000);}
   btDiag("after UI and workers");
   Serial.printf("PSRAM free=%u largest=%u total=%u\n",(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),(unsigned)ESP.getPsramSize());
   started=millis();draw();btDiag("after first draw");
