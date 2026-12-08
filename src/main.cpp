@@ -1,4 +1,3 @@
-#include <esp_bt.h>
 #include <new>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
@@ -232,7 +231,6 @@ void btTestTask(void*){
  btSource=new(std::nothrow) BluetoothA2DPSource();
  if(!btSource){Serial.println("BT allocation failed");radioBtStarted=false;bluetoothStatus=0;vTaskDelete(nullptr);return;}
  btDiag("allocated");
- btSource->set_reset_ble(false);
  btSource->set_local_name("GTA VI Radio");
  btSource->set_auto_reconnect(false);
  btSource->set_data_callback(btSilence);
@@ -244,10 +242,7 @@ void btTestTask(void*){
  vTaskDelete(nullptr);
 }
 void startBtScan(){
- if(playing||radioBtStarted.exchange(true))return;
- btDiag("scan requested");
- bluetoothStatus=1;
- if(xTaskCreatePinnedToCore(btTestTask,"bt-test",8192,nullptr,1,nullptr,0)!=pdPASS){radioBtStarted=false;bluetoothStatus=0;}
+ Serial.println("BT scan temporarily disabled for recovery");
 }
 void serviceBluetoothTest(){}
 void statusIcons(bool force=false){
@@ -440,7 +435,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.9";
+static const char* firmwareVersion="v1.0.0-beta.10";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -564,22 +559,8 @@ void setup() {
   auto cfg = M5.config();
   cfg.internal_spk = true;
   M5.begin(cfg);
-  Serial.begin(115200);
-  Serial.printf("Reset reason: %d\n",(int)esp_reset_reason());
-  btDiag("early controller init");
-  esp_err_t releaseResult=esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
-  Serial.printf("BT BLE release: %d\n",(int)releaseResult);
-  if(esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_IDLE){
-    esp_bt_controller_config_t config=BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    config.mode=ESP_BT_MODE_CLASSIC_BT;
-    esp_err_t err=esp_bt_controller_init(&config);
-    Serial.printf("BT controller init: %d\n",(int)err);
-    if(err==ESP_OK){err=esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);Serial.printf("BT controller enable: %d\n",(int)err);}
-  }
-  btDiag("early controller complete");
   networkMemory=ps_malloc(networkSize);
-  codecMemory=ps_malloc(codecSize);
-  if(!codecMemory)codecMemory=malloc(codecSize);
+  codecMemory=malloc(codecSize);
   auto speakerConfig=M5.Speaker.config();
   speakerConfig.sample_rate=48000;
   speakerConfig.task_pinned_core=1;
@@ -595,6 +576,8 @@ void setup() {
   xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,2,nullptr,1);
   M5.Speaker.setVolume(64);
   M5.Speaker.tone(880, 150);
+  Serial.begin(115200);
+  Serial.printf("Reset reason: %d\n",(int)esp_reset_reason());
   prefs.begin("awc-radio",false);
   volume=prefs.getInt("volume",64); M5.Speaker.setVolume(volume);
   darkTheme = prefs.getBool("darkTheme", true);
