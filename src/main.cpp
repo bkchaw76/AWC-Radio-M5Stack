@@ -20,7 +20,7 @@ void gap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* p){
 void setup(){
  Serial.begin(115200);
  auto cfg=M5.config();cfg.internal_spk=false;M5.begin(cfg);
- M5.Display.setTextSize(2);M5.Display.println("BT test 0.1");
+ M5.Display.setTextSize(2);M5.Display.println("BT test 0.2");
  M5.Display.println("A: Init  B: Scan");
  M5.Display.println("C: WiFi on");
  Serial.printf("Reset reason %d\n",(int)esp_reset_reason());mem("Boot");
@@ -31,11 +31,18 @@ void loop(){
   mem("Before BT");
   esp_bt_controller_config_t c=BT_CONTROLLER_INIT_CONFIG_DEFAULT();
   c.mode=ESP_BT_MODE_CLASSIC_BT;
-  bool ok=check("Release BLE",esp_bt_controller_mem_release(ESP_BT_MODE_BLE));
-  if(ok)ok=check("Controller init",esp_bt_controller_init(&c));
-  if(ok)ok=check("Controller enable",esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT));
-  if(ok)ok=check("Bluedroid init",esp_bluedroid_init());
-  if(ok)ok=check("Bluedroid enable",esp_bluedroid_enable());
+  auto status=esp_bt_controller_get_status();
+  Serial.printf("Controller status: %d\n",(int)status);
+  bool ok=true;
+  if(status==ESP_BT_CONTROLLER_STATUS_IDLE){
+   esp_err_t e=esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+   check("Release BLE",e);
+   ok=check("Controller init",esp_bt_controller_init(&c));
+  }
+  if(ok&&esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_INITED)ok=check("Controller enable",esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT));
+  if(ok)ok=esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_ENABLED;
+  if(ok&&esp_bluedroid_get_status()==ESP_BLUEDROID_STATUS_UNINITIALIZED)ok=check("Bluedroid init",esp_bluedroid_init());
+  if(ok&&esp_bluedroid_get_status()==ESP_BLUEDROID_STATUS_INITIALIZED)ok=check("Bluedroid enable",esp_bluedroid_enable());
   if(ok)ok=check("GAP callback",esp_bt_gap_register_callback(gap));
   ready=ok;mem("After BT");M5.Display.println(ok?"BT ready":"BT failed; reset");
  }
