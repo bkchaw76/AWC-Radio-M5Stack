@@ -14,7 +14,7 @@ void screen(const String& status) {
   M5.Display.setTextColor(TFT_WHITE);
   M5.Display.setTextSize(2);
   M5.Display.setCursor(12, 15);
-  M5.Display.println("AWC Radio");
+  M5.Display.println("AWC Radio v0.3");
   M5.Display.setCursor(12, 65);
   M5.Display.println(status);
   M5.Display.setCursor(12, 140);
@@ -63,7 +63,6 @@ void setup() {
   M5.Speaker.setVolume(64);
   M5.Speaker.tone(880, 150);
   Serial.begin(115200);
-  M5.Display.setRotation(0);
   prefs.begin("awc-radio",false);
   ssid=prefs.getString("ssid","");
   password=prefs.getString("password","");
