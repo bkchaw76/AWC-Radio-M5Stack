@@ -470,7 +470,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.12";
+static const char* firmwareVersion="v1.0.0-beta.13";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -597,6 +597,15 @@ void setup() {
    btRing=(Frame*)ps_malloc(btRingSize*sizeof(Frame));
    if(btRing){radioBtStarted=true;btInit();}
   }
+  prefs.begin("awc-radio",false);
+  volume=prefs.getInt("volume",64); M5.Speaker.setVolume(volume);
+  darkTheme = prefs.getBool("darkTheme", true);
+  ssid=prefs.getString("ssid","");
+  password=prefs.getString("password","");
+  WiFi.mode(WIFI_STA);WiFi.setSleep(false);WiFi.setAutoReconnect(true);
+  if(ssid.length())WiFi.begin(ssid.c_str(),password.c_str());
+
+  btDiag("after WiFi init");
   auto cfg = M5.config();
   cfg.internal_spk = true;
   M5.begin(cfg);
@@ -615,17 +624,11 @@ void setup() {
   metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",6144,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
   xTaskCreatePinnedToCore(audioTask,"radio",12288,nullptr,2,nullptr,1);
-  M5.Speaker.setVolume(64);
+  M5.Speaker.setVolume(volume);
   M5.Speaker.tone(880, 150);
   Serial.begin(115200);
   Serial.printf("Reset reason: %d\n",(int)esp_reset_reason());
-  prefs.begin("awc-radio",false);
-  volume=prefs.getInt("volume",64); M5.Speaker.setVolume(volume);
-  darkTheme = prefs.getBool("darkTheme", true);
-  ssid=prefs.getString("ssid","");
-  password=prefs.getString("password","");
-  WiFi.mode(WIFI_STA);WiFi.setSleep(false);WiFi.setAutoReconnect(true);
-  if(ssid.length())WiFi.begin(ssid.c_str(),password.c_str());
+  btDiag("after UI and workers");
   started=millis();draw();
 }
 
