@@ -227,10 +227,12 @@ M5Canvas titleCanvas(&M5.Display);
 void drawSongTitle(){
  if(!titleCanvas.getBuffer()){titleCanvas.setColorDepth(16);if(!titleCanvas.createSprite(180,20))return;}
  titleCanvas.fillSprite(darkTheme?0x1083:0xF79E);
- uiFont(titleCanvas,1.5f);titleCanvas.setTextColor(fg());
+ titleCanvas.setTextSize(1);titleCanvas.setTextColor(fg());
  String title=songTitle;
+ const lgfx::IFont* choices[]={&fonts::DejaVu18,&fonts::DejaVu12,&fonts::DejaVu9};
+ for(auto font:choices){titleCanvas.setFont(font);if(titleCanvas.textWidth(title)<=176&&titleCanvas.fontHeight()<=20)break;}
  if(titleCanvas.textWidth(title)>176){while(title.length()&&titleCanvas.textWidth(title+"...")>176)title.remove(title.length()-1);title+="...";}
- titleCanvas.setCursor(0,2);titleCanvas.print(title);titleCanvas.pushSprite(140,102);
+ titleCanvas.setCursor(0,max(0,(20-(int)titleCanvas.fontHeight())/2));titleCanvas.print(title);titleCanvas.pushSprite(140,102);
 }
 void drawRadioMeta(){
     M5.Display.fillRect(138,46,182,96,darkTheme?0x1083:0xF79E);
