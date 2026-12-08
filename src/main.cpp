@@ -214,6 +214,7 @@ void drawRadioControls(){
     label(140,145,radioStatus,1,fg());
     label(12,222,"Previous",1,fg());label(132,222,playing?"Stop":"Play",1,fg());label(270,222,"Next",1,fg());
 }
+int wifiReturnPage=0;
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
   label(12,10,"GTA VI Radio",2,fg());statusIcons();
@@ -231,12 +232,19 @@ void draw(){
   }else if(page==3){
     tile(12,44,296,44,darkTheme?"Theme: Dark":"Theme: Light","Tap to change");
     tile(12,96,144,48,"Vol -",String(volume));tile(164,96,144,48,"Vol +",String(volume));
-    tile(12,152,144,48,"Speaker test","");tile(164,152,144,48,"Wi-Fi setup","");label(12,216,"Back",2,fg());label(170,216,"Cache >",2,fg());
+    tile(12,152,144,48,"Speaker test","");tile(164,152,144,48,"Wi-Fi","Network settings");label(12,216,"Back",2,fg());label(170,216,"Cache >",2,fg());
   }else if(page==4){
     tile(12,48,296,64,"Artwork cache",String(cacheUsed.load()/1024)+" / "+String(cacheTotal.load()/1024)+" KB");
     tile(12,128,296,64,"Clear artwork cache","Tap to confirm");label(12,216,"Back",2,fg());
   }else if(page==5){
     tile(12,48,296,64,"Delete cached images?","Wi-Fi settings are retained");tile(12,128,144,64,"Cancel","");tile(164,128,144,64,"Clear","");
+  }else if(page==6){
+    bool online=WiFi.status()==WL_CONNECTED;
+    label(12,46,online?"Connected":"Disconnected",2,online?0x05E0:fg());
+    label(12,72,(online?WiFi.SSID():ssid).substring(0,25),2,fg());
+    label(12,99,"IP: "+WiFi.localIP().toString(),1,fg());
+    label(12,116,online?"Signal: "+String(WiFi.RSSI())+" dBm":"No connection",1,fg());
+    tile(12,140,296,58,"Change Wi-Fi network","Configure another access point");label(12,216,"Back",2,fg());
   }
 }
 void screen(const String& status) {
@@ -250,12 +258,13 @@ void screen(const String& status) {
 }
 void changeStation(int delta){if(stations.empty())return;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;draw();}
 void touch(int x,int y){
-  if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;else {stopRadio();portal();return;}}}
+  if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;else {wifiReturnPage=0;page=6;}}}
   else if(page==1){if(y>=43&&y<203){int k=top+(y-43)/40;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=205){if(x<100)page=0;else if(x<220)top=max(0,top-4);else top=min(max(0,(int)stations.size()-1),top+4);}}
   else if(page==2){return;}
-  else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){stopRadio();portal();return;}if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=x>=160?4:0;}
+  else if(page==3){if(y>=44&&y<88){darkTheme=!darkTheme;prefs.putBool("darkTheme",darkTheme);}else if(y>=96&&y<144){volume=constrain(volume+(x<160?-16:16),0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);}else if(y>=152&&y<200){if(x>=160){wifiReturnPage=3;page=6;}else if(!playing)M5.Speaker.tone(660,250);}else if(y>=205)page=x>=160?4:0;}
   else if(page==4){if(y>=128&&y<192)page=5;else if(y>=205)page=3;}
   else if(page==5){if(y>=128&&y<192){if(x>=160)clearCache=true;page=4;}}
+  else if(page==6){if(y>=140&&y<198){stopRadio();portal();return;}else if(y>=205)page=wifiReturnPage;}
   draw();
 }
 void portal() {
@@ -333,7 +342,7 @@ void loop() {
     auto t=M5.Touch.getDetail();
     if(M5.BtnB.wasClicked()||(t.wasPressed()&&t.y>=208&&t.y<240)){
       web.stop();WiFi.softAPdisconnect(true);WiFi.mode(WIFI_STA);WiFi.setSleep(false);
-      setupMode=false;connected=false;page=0;started=millis();
+      setupMode=false;connected=false;page=ssid.length()?6:0;started=millis();
       if(ssid.length()){WiFi.begin(ssid.c_str(),password.c_str());screen("Connecting...");}
       else {screen("No saved Wi-Fi");}
       return;
