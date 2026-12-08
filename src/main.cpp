@@ -263,7 +263,7 @@ void draw(){
     tile(12,140,296,58,"Change Wi-Fi network","Configure another access point");label(12,216,"Back",2,fg());label(12,202,netMessage,1,fg());
   }else if(page==7){
     if(scanning)label(12,60,"Scanning...",2,fg());
-    else for(int i=0;i<4&&netTop+i<(int)nets.size();i++){auto &n=nets[netTop+i];tile(12,43+i*38,296,34,n.name.substring(0,23),String(n.rssi)+" dBm"+(n.open?" Open":" Secured"));}
+    else for(int i=0;i<4&&netTop+i<(int)nets.size();i++){auto &n=nets[netTop+i];int y=43+i*38;M5.Display.fillRoundRect(12,y,296,34,5,panel());label(20,y+3,n.name.substring(0,23),2,fg());label(20,y+21,String(n.rssi)+" dBm"+(n.open?"  Open":"  Secured"),1,fg());}
     label(12,198,"Back",1,fg());label(80,198,"Up",1,fg());label(132,198,"Down",1,fg());label(202,198,"Rescan",1,fg());label(12,222,"Hidden network",1,fg());
   }else if(page==8){
     String v=hidden?newSSID:newPass;if(!hidden&&!reveal){v="";for(unsigned i=0;i<newPass.length();i++)v+="*";}
