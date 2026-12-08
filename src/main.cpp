@@ -172,9 +172,14 @@ unsigned long started = 0;
 
 uint16_t fg(){return darkTheme?TFT_WHITE:0x1083;}
 uint16_t panel(){return darkTheme?0x2128:0xE71C;}
+#include "InterFonts.generated.h"
 template<class Display> void uiFont(Display& d,float size){
+ static M5Canvas small(&M5.Display),medium(&M5.Display),large(&M5.Display);
+ static bool readySmall=small.loadFont(inter10),readyMedium=medium.loadFont(inter13),readyLarge=large.loadFont(inter16);
  d.setTextSize(1);
- d.setFont(size>=2?&fonts::DejaVu18:size>=1.5f?&fonts::DejaVu12:&fonts::DejaVu9);
+ if(size>=2)d.setFont(readyLarge?large.getFont():&fonts::DejaVu18);
+ else if(size>=1.5f)d.setFont(readyMedium?medium.getFont():&fonts::DejaVu12);
+ else d.setFont(readySmall?small.getFont():&fonts::DejaVu9);
 }
 void label(int x,int y,const String& text,int size=2,uint16_t color=0xffff){
   uiFont(M5.Display,size);M5.Display.setTextColor(color);M5.Display.setCursor(x,y);M5.Display.print(text);
