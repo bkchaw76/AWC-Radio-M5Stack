@@ -1,3 +1,4 @@
+#include <Arduino.h>
 /*
   Streaming of sound data with Bluetooth to other Bluetooth device.
   We can build a list of available devices and connect to a specific one,
@@ -52,7 +53,7 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.3 - upstream discovery example");
+  Serial.println("BT test 0.4 - upstream discovery example");
 
   a2dp_source.set_ssid_callback(isValid);
   a2dp_source.set_auto_reconnect(false);
