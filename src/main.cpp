@@ -355,8 +355,8 @@ void loop() {
     if(M5.BtnA.wasHold()){volume=constrain(volume-16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
     if(M5.BtnC.wasHold()){volume=constrain(volume+16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
     if(M5.BtnB.wasHold()){page=0;draw();}
-    if(M5.BtnA.wasClicked())changeStation(-1);
-    if(M5.BtnC.wasClicked())changeStation(1);
-    if(M5.BtnB.wasClicked()&&!stations.empty()&&WiFi.status()==WL_CONNECTED){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
+    if(page==2&&M5.BtnA.wasClicked())changeStation(-1);
+    if(page==2&&M5.BtnC.wasClicked())changeStation(1);
+    if(page==2&&M5.BtnB.wasClicked()&&!stations.empty()&&WiFi.status()==WL_CONNECTED){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
   if(!playing)delay(10);else delay(1);
 }
