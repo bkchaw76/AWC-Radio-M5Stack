@@ -1,7 +1,7 @@
 name: Core2 firmware
 on:
   push:
-    branches: [main]
+    branches: [feature/v0.5-radio]
   workflow_dispatch:
 jobs:
   build:
