@@ -16,10 +16,12 @@ public:
   bool ConsumeSample(int16_t sample[2]) override {
     if(used==2048) {
       if(M5.Speaker.isPlaying(0)) { vTaskDelay(1); return false; }
-      if(!M5.Speaker.playRaw(pcm[slot],2048,rate,true,1,0)) return false;
+      if(!M5.Speaker.playRaw(pcm[slot],2048,rate,true,1,0)) { vTaskDelay(1); return false; }
       slot^=1; used=0;
     }
-    pcm[slot][used++]=sample[0]; pcm[slot][used++]=sample[1]; return true;
+    pcm[slot][used++]=sample[0]; pcm[slot][used++]=sample[1];
+    if((used & 255)==0) vTaskDelay(1);
+    return true;
   }
   bool stop() override { M5.Speaker.stop(); used=0; return true; }
 };
@@ -60,9 +62,11 @@ void audioTask(void*){
    stopAudio();audioState=0;
    if(c.play){
     audioState=1;
+    Serial.println("Radio: opening HTTP stream");
     source=new AudioFileSourceHTTPStream(c.url);
+    Serial.println("Radio: initializing MP3 decoder");
     decoder=new AudioGeneratorMP3();
-    if(decoder->begin(source,&output))audioState=2;
+    if(decoder->begin(source,&output)){audioState=2;Serial.println("Radio: decoder started");}
     else {stopAudio();audioState=3;}
    }
   }
@@ -89,7 +93,7 @@ void tile(int x,int y,int w,int h,const String& title,const String& sub){
 }
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
-  label(12,10,"GTA VI Radio",2,fg());label(262,12,"v0.5.1",1,fg());
+  label(12,10,"GTA VI Radio",2,fg());label(262,12,"v0.5.2",1,fg());
   M5.Display.drawFastHLine(12,35,296,0x045F);
   if(page==0){
     tile(12,48,144,80,"Radio",String(stations.size())+" stations");
@@ -115,7 +119,7 @@ void screen(const String& status) {
   currentStatus=status;
   if(status=="Wi-Fi connected"){draw();return;}
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
-  label(12,12,"GTA VI Radio v0.5.1",2,fg());
+  label(12,12,"GTA VI Radio v0.5.2",2,fg());
   tile(12,48,296,80,status,"Wi-Fi setup");
   label(12,144,setupMode?WiFi.softAPIP().toString():WiFi.localIP().toString(),2,fg());
   label(12,208,"Hold A: Wi-Fi setup",2,fg());
@@ -164,7 +168,7 @@ void setup() {
   M5.begin(cfg);
   M5.Speaker.begin();
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
-  xTaskCreatePinnedToCore(audioTask,"radio",12288,nullptr,1,nullptr,0);
+  xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,1,nullptr,1);
   M5.Speaker.setVolume(64);
   M5.Speaker.tone(880, 150);
   Serial.begin(115200);
