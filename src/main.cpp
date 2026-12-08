@@ -212,7 +212,9 @@ void drawRadioControls(){
     M5.Display.fillRect(138,143,182,18,darkTheme?0x1083:0xF79E);
     M5.Display.fillRect(0,218,320,22,darkTheme?0x1083:0xF79E);
     label(140,145,radioStatus,1,fg());
-    label(12,222,"Previous",1,fg());label(132,222,playing?"Stop":"Play",1,fg());label(270,222,"Next",1,fg());
+    M5.Display.setTextSize(1);
+    auto centered=[](int cx,const String& text){label(cx-M5.Display.textWidth(text)/2,222,text,1,fg());};
+    centered(55,"Previous");centered(160,playing?"Stop":"Play");centered(265,"Next");
 }
 int wifiReturnPage=3;
 struct Net {String name; int rssi; bool open;};
