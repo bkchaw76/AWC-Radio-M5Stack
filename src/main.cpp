@@ -64,14 +64,18 @@ void trimArtCache(size_t incoming){
  dir.close();if(victim.isEmpty()||!LittleFS.remove(victim))break;
  }
 }
-void artTask(void*){ArtRequest req;for(;;){
- if(clearCache.exchange(false))clearArtworkFiles();
+std::atomic<bool> playing{false};
+void saveArtCache(const String& key,const uint8_t* p,size_t n){trimArtCache(n);File f=LittleFS.open(key+".tmp","w");if(f){size_t written=f.write(p,n);f.close();if(written==n){if(LittleFS.exists(key))LittleFS.remove(key);if(!LittleFS.rename(key+".tmp",key))LittleFS.remove(key+".tmp");}else LittleFS.remove(key+".tmp");}}
+void artTask(void*){ArtRequest req;struct Pending {String key;uint8_t* data;size_t size;};std::vector<Pending> pending;size_t pendingBytes=0;for(;;){
+ if(!playing&&!pending.empty()){auto item=pending.front();pending.erase(pending.begin());pendingBytes-=item.size;if(artCacheReady&&!LittleFS.exists(item.key))saveArtCache(item.key,item.data,item.size);free(item.data);cacheStats();vTaskDelay(1);}
+
+ if(clearCache.exchange(false)){for(auto &item:pending)free(item.data);pending.clear();pendingBytes=0;clearArtworkFiles();}
  bool listLogo=false;if(xQueueReceive(artRequests,&req,0)!=pdTRUE){if(xQueueReceive(logoRequests,&req,pdMS_TO_TICKS(50))!=pdTRUE)continue;listLogo=true;}if(!req.path[0])continue;
  String key=cacheName(req.path);uint8_t* p=nullptr;size_t n=0;
  if(artCacheReady&&LittleFS.exists(key)){File f=LittleFS.open(key,"r");if(f){n=f.size();if(n>0&&n<=524288){p=(uint8_t*)ps_malloc(n);if(p&&f.read(p,n)!=n){free(p);p=nullptr;}}f.close();if(p)Serial.println("Artwork: cache hit");}}
  if(!p){HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);h.useHTTP10(true);if(!h.begin(String(server)+req.path))continue;int code=h.GET(),len=h.getSize();
  if(code==200&&len>0&&len<=524288){n=len;p=(uint8_t*)ps_malloc(n);if(p&&h.getStream().readBytes(p,n)!=n){free(p);p=nullptr;}}h.end();
- if(p&&artCacheReady){trimArtCache(n);File f=LittleFS.open(key+".tmp","w");if(f){size_t written=f.write(p,n);f.close();if(written==n){if(LittleFS.exists(key))LittleFS.remove(key);if(!LittleFS.rename(key+".tmp",key))LittleFS.remove(key+".tmp");}else LittleFS.remove(key+".tmp");}}
+ if(p&&artCacheReady){if(!playing)saveArtCache(key,p,n);else if(pendingBytes+n<=512*1024){bool duplicate=false;for(auto &item:pending)if(item.key==key)duplicate=true;if(!duplicate){uint8_t* copy=(uint8_t*)ps_malloc(n);if(copy){memcpy(copy,p,n);pending.push_back({key,copy,n});pendingBytes+=n;}}}}
  }
  cacheStats();
  if(p){ArtResult res={};strlcpy(res.path,req.path,sizeof(res.path));res.data=p;res.size=n;if(xQueueSend(listLogo?logoResults:artResults,&res,0)!=pdTRUE)free(p);}
@@ -104,7 +108,7 @@ bool loadStations(){
   http.end(); selected=0;top=0;radioStatus=stations.empty()?"Server unavailable":"Ready";return !stations.empty();
 }
 QueueHandle_t audioCommands;
-std::atomic<bool> playing{false};
+
 std::atomic<int> audioState{0};
 struct AudioCommand { bool play; char url[512]; };
 void stopRadio(){AudioCommand c={};xQueueOverwrite(audioCommands,&c);playing=false;}
@@ -342,7 +346,7 @@ void setup() {
   logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",8192,nullptr,1,nullptr,0);
   metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",8192,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
-  xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,1,nullptr,1);
+  xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,2,nullptr,1);
   M5.Speaker.setVolume(64);
   M5.Speaker.tone(880, 150);
   Serial.begin(115200);
