@@ -29,7 +29,7 @@ AudioGeneratorMP3* decoder=nullptr;
 static constexpr uint32_t btRingSize=8192;
 static Frame* btRing=nullptr;
 static std::atomic<uint32_t> btWrite{0},btRead{0},btUnderruns{0};
-static std::atomic<bool> radioBluetoothOnly{false};
+static std::atomic<bool> radioBluetoothOnly{false},radioWorkerReady{false};
 static std::atomic<bool> btReady{false},btPlaying{false},btPrefilled{false};
 static std::atomic<int> btVolume{64};
 static int32_t btFramesCallback(Frame* frames,int32_t count){
@@ -164,7 +164,8 @@ struct AudioCommand { bool play; char url[512]; };
 void stopRadio(){AudioCommand c={};xQueueOverwrite(audioCommands,&c);playing=false;}
 int lastRadioStation=-1;
 void startRadio(){
- if(radioBluetoothOnly.load()&&!btReady.load()){radioStatus="Connect Bluetooth first";return;}
+ if(radioBluetoothOnly.load()&&!btReady.load()){radioStatus="Waiting for BT audio";Serial.println("Radio: waiting for A2DP audio state");return;}
+ if(!radioWorkerReady.load()){radioStatus="Radio worker unavailable";Serial.println("Radio: worker not started");return;}
  if(stations.empty())return;
  if(lastRadioStation!=selected){songTitle="";songArtist="";requestArt("/api/logo/"+encoded(stations[selected]));lastRadioStation=selected;}MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);
  AudioCommand c={};c.play=true;
@@ -185,7 +186,7 @@ void audioTask(void*){
     source=new(std::nothrow) AudioFileSourceHTTPStream();
     if(!source){audioState=3;continue;}
     source->useHTTP10(); // Request close-delimited MP3, not HTTP/1.1 chunk framing.
-    if(!source->open(c.url)){stopAudio();audioState=3;continue;}
+    if(!source->open(c.url)){Serial.println("Radio: HTTP open failed");stopAudio();audioState=3;continue;}
     buffered=new(std::nothrow) AudioFileSourceBuffer(source,networkMemory,networkSize);
     if(!buffered){stopAudio();audioState=3;continue;}
     uint8_t dummy=0;buffered->read(&dummy,0);
@@ -197,7 +198,7 @@ void audioTask(void*){
     decoder=new(std::nothrow) AudioGeneratorMP3(codecMemory,codecSize);
     if(!decoder){stopAudio();audioState=3;continue;}
     frames=output.getFrames();
-    if(!decoder->begin(buffered,&output)){stopAudio();audioState=3;}
+    if(!decoder->begin(buffered,&output)){Serial.println("Radio: MP3 begin failed");stopAudio();audioState=3;}
    }
   }
   if(decoder){
@@ -243,7 +244,7 @@ std::atomic<uint8_t> bluetoothStatus{0};
 // Experimental A2DP connection test, explicitly enabled over serial.
 #include <BluetoothA2DPSource.h>
 BluetoothA2DPSource* btSource=nullptr;
-void btAudioChanged(esp_a2d_audio_state_t state,void*){btReady=(state==ESP_A2D_AUDIO_STATE_STARTED);if(!btReady)btPlaying=false;}
+void btAudioChanged(esp_a2d_audio_state_t state,void*){Serial.printf("BT audio state=%d\n",(int)state);btReady=(state==ESP_A2D_AUDIO_STATE_STARTED);if(!btReady)btPlaying=false;}
 char btTarget[128]={};
 int32_t btSilence(uint8_t* data,int32_t len){memset(data,0,len);return len;}
 void btConnection(esp_a2d_connection_state_t state,void*){
@@ -291,8 +292,8 @@ void serviceBluetoothTest(){
  static bool workerStarted=false;
  if(!radioBluetoothOnly.load()||workerStarted||!btReady.load())return;
  btDiag("paired before radio worker");
- if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<20000)return;
- if(xTaskCreatePinnedToCore(audioTask,"radio",8192,nullptr,2,nullptr,1)==pdPASS){workerStarted=true;btDiag("paired after radio worker");}
+ static uint32_t lastAttempt=0;if(millis()-lastAttempt<2000)return;lastAttempt=millis();
+ if(xTaskCreatePinnedToCore(audioTask,"radio",8192,nullptr,2,nullptr,1)==pdPASS){workerStarted=true;radioWorkerReady=true;btDiag("paired after radio worker");}
 }
 void statusIcons(bool force=false){
  static M5Canvas wifi(&M5.Display),battery(&M5.Display),percent(&M5.Display),bt(&M5.Display);
@@ -485,7 +486,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.17";
+static const char* firmwareVersion="v1.0.0-beta.18";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -641,7 +642,7 @@ void setup() {
   logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));if(!enableBt)xTaskCreatePinnedToCore(artTask,"artwork",6144,nullptr,1,nullptr,0);
   metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));if(!enableBt)xTaskCreatePinnedToCore(metaTask,"metadata",6144,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
-  if(!enableBt)xTaskCreatePinnedToCore(audioTask,"radio",12288,nullptr,2,nullptr,1);
+  if(!enableBt)radioWorkerReady=(xTaskCreatePinnedToCore(audioTask,"radio",12288,nullptr,2,nullptr,1)==pdPASS);
   M5.Speaker.setVolume(volume);
   if(!enableBt)M5.Speaker.tone(880, 150);
   Serial.begin(115200);
