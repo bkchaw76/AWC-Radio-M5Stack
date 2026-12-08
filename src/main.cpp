@@ -27,13 +27,22 @@ void screen(const String& status) {
 
 void portal() {
   setupMode = true;
-  WiFi.mode(WIFI_AP);
+  WiFi.mode(WIFI_AP_STA);
   if (!WiFi.softAP("AWC-Radio-Setup", "awcsetup123")) {
     screen("AP failed");
     return;
   }
   web.on("/", HTTP_GET, [](){
-    web.send(200, "text/html", "<meta name='viewport' content='width=device-width,initial-scale=1'><h1>AWC Radio Wi-Fi</h1><form method='post' action='/save'>SSID <input name='ssid' required maxlength='32'><p>Password <input name='password' type='password' maxlength='63'><p><button>Save and restart</button></form>");
+    int n = WiFi.scanNetworks(false, false);
+    String html = "<meta name='viewport' content='width=device-width,initial-scale=1'><style>body{background:#10141b;color:white;font:16px system-ui;padding:20px}input,select,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0 16px;border-radius:9px;border:1px solid #536070;font:inherit}button{background:#1678df;color:white}a{color:#69b7ff}</style><h1>AWC Radio Wi-Fi</h1><label>Nearby networks</label><select onchange='document.getElementById(\"ssid\").value=this.value'><option value=''>Select a network</option>";
+    for(int i=0;i<n;i++){
+      String name=WiFi.SSID(i);
+      name.replace("&","&amp;"); name.replace("<","&lt;"); name.replace(">","&gt;"); name.replace("\"","&quot;"); name.replace("'","&#39;");
+      html += "<option value='"+name+"'>"+name+" ("+String(WiFi.RSSI(i))+" dBm)</option>";
+    }
+    WiFi.scanDelete();
+    html += "</select><a href='/'>Rescan networks</a><form method='post' action='/save'><p>Network name (or hidden SSID)<input id='ssid' name='ssid' required maxlength='32'>Password<input name='password' type='password' maxlength='63'><button>Save and restart</button></form>";
+    web.send(200,"text/html",html);
   });
   web.on("/save", HTTP_POST, [](){
     String s = web.arg("ssid"), p = web.arg("password");
@@ -54,7 +63,7 @@ void setup() {
   M5.Speaker.setVolume(64);
   M5.Speaker.tone(880, 150);
   Serial.begin(115200);
-  M5.Display.setRotation(1);
+  M5.Display.setRotation(0);
   prefs.begin("awc-radio",false);
   ssid=prefs.getString("ssid","");
   password=prefs.getString("password","");
