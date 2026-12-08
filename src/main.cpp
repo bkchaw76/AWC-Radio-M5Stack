@@ -21,6 +21,8 @@ void screen(const String& status) {
   M5.Display.println(setupMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString());
   M5.Display.setCursor(12, 210);
   M5.Display.println("Hold A: Wi-Fi setup");
+  M5.Display.setCursor(12, 185);
+  M5.Display.println("B: Speaker test");
 }
 
 void portal() {
@@ -46,7 +48,11 @@ void portal() {
 
 void setup() {
   auto cfg = M5.config();
+  cfg.internal_spk = true;
   M5.begin(cfg);
+  M5.Speaker.begin();
+  M5.Speaker.setVolume(64);
+  M5.Speaker.tone(880, 150);
   Serial.begin(115200);
   M5.Display.setRotation(1);
   prefs.begin("awc-radio",false);
@@ -61,6 +67,7 @@ void setup() {
 
 void loop() {
   M5.update();
+  if (M5.BtnB.wasPressed()) M5.Speaker.tone(660, 250);
   if (M5.BtnA.wasHold() && !setupMode) { portal(); }
   if (setupMode) { web.handleClient(); delay(10); return; }
   static bool connected=false;
