@@ -204,32 +204,13 @@ void drawRadioArt(){
     if(artData&&artSize){if(loadedArt.startsWith("/api/artwork/"))M5.Display.drawJpg(artData,artSize,12,48,116,116,0,0,0.0f,0.0f);else M5.Display.drawPng(artData,artSize,12,48,116,116,0,0,0.0f,0.0f);}
 }
 M5Canvas titleCanvas(&M5.Display);
-String titleScrollText;
-std::vector<String> titleLines;
-uint32_t titleScrollStart=0,lastTitleFrame=0;
-int lastTitleOffset=-1;
-void drawSongTitle(bool force=false){
- if(titleScrollText!=songTitle||titleLines.empty()){
-  titleScrollText=songTitle;titleLines.clear();String rest=songTitle;
-  M5.Display.setTextSize(1.5f);
-  while(rest.length()){
-   int cut=rest.length();while(cut>1&&M5.Display.textWidth(rest.substring(0,cut))>176)cut--;
-   if(cut<(int)rest.length()){int space=rest.substring(0,cut+1).lastIndexOf(' ');if(space>0)cut=space;}
-   titleLines.push_back(rest.substring(0,cut));rest.remove(0,cut);rest.trim();
-  }
-  if(titleLines.empty())titleLines.push_back("");
-  titleScrollStart=millis();lastTitleOffset=-1;
- }
- int travel=(titleLines.size()-1)*12;
- uint32_t elapsed=(millis()-titleScrollStart)%(2400+travel*65);
- int offset=elapsed<1200?0:min(travel,(int)((elapsed-1200)/65));
- if(!force&&offset==lastTitleOffset)return;
- lastTitleOffset=offset;
- uint16_t bg=darkTheme?0x1083:0xF79E;
- if(!titleCanvas.getBuffer()){titleCanvas.setColorDepth(16);if(!titleCanvas.createSprite(180,20)){label(140,104,titleLines[0],1,fg());return;}}
- titleCanvas.fillSprite(bg);titleCanvas.setTextSize(1.5f);titleCanvas.setTextColor(fg());
- for(size_t i=0;i<titleLines.size();i++){int y=2+(int)i*12-offset;if(y>-12&&y<20){titleCanvas.setCursor(0,y);titleCanvas.print(titleLines[i]);}}
- titleCanvas.pushSprite(140,102);
+void drawSongTitle(){
+ if(!titleCanvas.getBuffer()){titleCanvas.setColorDepth(16);if(!titleCanvas.createSprite(180,20))return;}
+ titleCanvas.fillSprite(darkTheme?0x1083:0xF79E);
+ titleCanvas.setTextSize(1.5f);titleCanvas.setTextColor(fg());
+ String title=songTitle;
+ if(titleCanvas.textWidth(title)>176){while(title.length()&&titleCanvas.textWidth(title+"...")>176)title.remove(title.length()-1);title+="...";}
+ titleCanvas.setCursor(0,2);titleCanvas.print(title);titleCanvas.pushSprite(140,102);
 }
 void drawRadioMeta(){
     M5.Display.fillRect(138,46,182,96,darkTheme?0x1083:0xF79E);
@@ -237,7 +218,7 @@ void drawRadioMeta(){
     String name=stations.empty()?"No stations":stations[selected];
     label(140,65,name.substring(0,14),2,fg());
     label(140,83,name.substring(min(14,(int)name.length()),28),2,fg());
-    drawSongTitle(true);
+    drawSongTitle();
     label(140,126,songArtist.substring(0,27),1,fg());
 }
 void drawRadioControls(){
@@ -458,7 +439,6 @@ void loop() {
   M5.update();
   serviceVolume();
   serviceListLogos();
-  if(page==2&&!volumeOverlay&&millis()-lastTitleFrame>=65){lastTitleFrame=millis();drawSongTitle();}
   static unsigned shownCache=0; if(page==4&&shownCache!=cacheUsed.load()){shownCache=cacheUsed.load();draw();}
   static uint32_t lastIcons=0;
   if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();}
