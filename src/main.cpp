@@ -32,6 +32,7 @@ static std::atomic<uint32_t> btWrite{0},btRead{0},btUnderruns{0};
 static std::atomic<bool> radioBluetoothOnly{false},radioWorkerReady{false};
 static std::atomic<bool> btReady{false},btPlaying{false},btPrefilled{false};
 static std::atomic<int> btVolume{64};
+static std::atomic<uint32_t> btSent{0},btNonzero{0},btCalls{0};
 static int32_t btFramesCallback(Frame* frames,int32_t count){
  uint32_t r=btRead.load(),w=btWrite.load(std::memory_order_acquire);
  if(!btPlaying.load()){r=w;btPrefilled=false;}
@@ -40,6 +41,8 @@ static int32_t btFramesCallback(Frame* frames,int32_t count){
   if(btPlaying.load()&&btPrefilled.load()&&r!=w){frames[i]=btRing[r++&(btRingSize-1)];}
   else{frames[i].channel1=frames[i].channel2=0;btPrefilled=false;if(btPlaying.load())btUnderruns++;}
  }
+ uint32_t nonzero=0;for(int i=0;i<count;i++)if(frames[i].channel1||frames[i].channel2)nonzero++;
+ btSent.fetch_add(count);btNonzero.fetch_add(nonzero);btCalls.fetch_add(1);
  btRead.store(r,std::memory_order_release);return count;
 }
 class RoutedOutput:public AudioOutputM5Speaker{
@@ -278,6 +281,7 @@ void btInit(){
  btDiag("allocated");
  btSource->set_local_name("GTA VI Radio");
  btSource->set_auto_reconnect(false);
+ btSource->set_volume(100);
  btSource->set_data_callback_in_frames(btFramesCallback);
  btSource->set_on_audio_state_changed(btAudioChanged,nullptr);
  btSource->set_on_connection_state_changed(btConnection,nullptr);
@@ -293,7 +297,8 @@ void startBtScan(){
 void serviceBluetoothTest(){
  if(!radioBluetoothOnly.load())return;
  if(btReady.load()&&!radioWorkerReady.exchange(true))btDiag("BT audio using application loop");
- static uint32_t lastResume=0;
+ static uint32_t lastResume=0,lastPcmLog=0;
+ if(millis()-lastPcmLog>=2000){lastPcmLog=millis();Serial.printf("BT PCM: calls=%u frames=%u nonzero=%u underruns=%u fill=%u volume=%d ready=%d playing=%d\n",(unsigned)btCalls.exchange(0),(unsigned)btSent.exchange(0),(unsigned)btNonzero.exchange(0),(unsigned)btUnderruns.exchange(0),(unsigned)(btWrite.load()-btRead.load()),btVolume.load(),(int)btReady.load(),(int)btPlaying.load());}
  if(bluetoothStatus.load()==2&&!btReady.load()&&radioWorkerReady.load()&&playing&&millis()-lastResume>=3000){
   lastResume=millis();
   esp_err_t result=esp_a2d_media_ctrl(ESP_A2D_MEDIA_CTRL_START);
@@ -492,7 +497,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.23";
+static const char* firmwareVersion="v1.0.0-beta.24";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
