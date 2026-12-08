@@ -14,7 +14,7 @@
 #include <math.h>
 #include <LittleFS.h>
 #include <mbedtls/sha256.h>
-static constexpr int networkSize=32768, codecSize=29192;
+static constexpr int networkSize=131072, codecSize=29192;
 void* networkMemory=nullptr;
 void* codecMemory=nullptr;
 AudioFileSourceBuffer* buffered=nullptr;
@@ -26,20 +26,26 @@ AudioOutputM5Speaker output(&M5.Speaker,0);
 std::atomic<unsigned> pcmPeak{0};
 std::atomic<unsigned> pcmFrames{0};
 std::atomic<unsigned> bands[8];
+struct SpectrumFrame {unsigned rate,count;int16_t mono[1024];};
+QueueHandle_t spectrumQueue=nullptr;
+std::atomic<unsigned> audioBufferLevel{0};
 void monitorPCM(void*,const int16_t* data,size_t frames){
- unsigned peak=0;
- if(data)for(size_t i=0;i<frames*2;i++){unsigned v=abs((int)data[i]);if(v>peak)peak=v;}
+ if(!data||!frames){pcmPeak=0;for(auto& b:bands)b=0;return;}
+ unsigned peak=0;for(size_t i=0;i<frames*2;i++){unsigned v=abs((int)data[i]);if(v>peak)peak=v;}
  pcmPeak=peak;pcmFrames+=frames;
- // Lightweight Goertzel analysis of actual PCM, eight frequency bands.
- const float freq[8]={80,160,320,640,1250,2500,5000,10000};
- if(!data||!frames){for(auto& b:bands)b=0;return;}
- static unsigned skip=0;if(++skip%4)return;
- float rate=output.getRate();if(rate<22000)return;
- for(int b=0;b<8;b++){float c=2*cosf(6.2831853f*freq[b]/rate),q1=0,q2=0;
- for(size_t i=0;i<frames;i++){float x=(data[2*i]+data[2*i+1])*0.5f;float q=x+c*q1-q2;q2=q1;q1=q;}
- float p=sqrtf(fmaxf(0,q1*q1+q2*q2-c*q1*q2))/frames;
+ static unsigned skip=0;if(++skip%4||!spectrumQueue)return;
+ SpectrumFrame f;f.rate=output.getRate();f.count=min((size_t)1024,frames);
+ for(unsigned i=0;i<f.count;i++)f.mono[i]=((int)data[2*i]+data[2*i+1])/2;
+ xQueueOverwrite(spectrumQueue,&f);
+}
+void spectrumTask(void*){
+ SpectrumFrame f;const float freq[8]={80,160,320,640,1250,2500,5000,10000};
+ for(;;){if(xQueueReceive(spectrumQueue,&f,portMAX_DELAY)!=pdTRUE||f.rate<22000||!f.count)continue;
+ for(int b=0;b<8;b++){float c=2*cosf(6.2831853f*freq[b]/f.rate),q1=0,q2=0;
+ for(unsigned i=0;i<f.count;i++){float q=f.mono[i]+c*q1-q2;q2=q1;q1=q;}
+ float p=sqrtf(fmaxf(0,q1*q1+q2*q2-c*q1*q2))/f.count;
  bands[b]=(unsigned)fminf(24,fmaxf(0,8*log10f(1+p/20)));
- }
+ }vTaskDelay(1);}
 }
 int selected=0, page=0, top=0, volume=64;
 String radioStatus="Ready";
@@ -73,11 +79,12 @@ void artTask(void*){ArtRequest req;struct Pending {String key;uint8_t* data;size
  bool listLogo=false;if(xQueueReceive(artRequests,&req,0)!=pdTRUE){if(xQueueReceive(logoRequests,&req,pdMS_TO_TICKS(50))!=pdTRUE)continue;listLogo=true;}if(!req.path[0])continue;
  String key=cacheName(req.path);uint8_t* p=nullptr;size_t n=0;
  if(artCacheReady&&LittleFS.exists(key)){File f=LittleFS.open(key,"r");if(f){n=f.size();if(n>0&&n<=524288){p=(uint8_t*)ps_malloc(n);if(p&&f.read(p,n)!=n){free(p);p=nullptr;}}f.close();if(p)Serial.println("Artwork: cache hit");}}
+ if(!p&&playing&&audioBufferLevel.load()<16384){xQueueSend(listLogo?logoRequests:artRequests,&req,0);vTaskDelay(pdMS_TO_TICKS(250));continue;}
  if(!p){HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);h.useHTTP10(true);if(!h.begin(String(server)+req.path))continue;int code=h.GET(),len=h.getSize();
  if(code==200&&len>0&&len<=524288){n=len;p=(uint8_t*)ps_malloc(n);if(p&&h.getStream().readBytes(p,n)!=n){free(p);p=nullptr;}}h.end();
  if(p&&artCacheReady){if(!playing)saveArtCache(key,p,n);else if(pendingBytes+n<=512*1024){bool duplicate=false;for(auto &item:pending)if(item.key==key)duplicate=true;if(!duplicate){uint8_t* copy=(uint8_t*)ps_malloc(n);if(copy){memcpy(copy,p,n);pending.push_back({key,copy,n});pendingBytes+=n;}}}}
  }
- cacheStats();
+ if(!playing)cacheStats();
  if(p){ArtResult res={};strlcpy(res.path,req.path,sizeof(res.path));res.data=p;res.size=n;if(xQueueSend(listLogo?logoResults:artResults,&res,0)!=pdTRUE)free(p);}
 }}
 QueueHandle_t metaRequests,metaResults;
@@ -122,11 +129,11 @@ void startRadio(){
 }
 void audioTask(void*){
  AudioCommand c;
- uint32_t frames=0, lastLog=0;
+ uint32_t frames=0, lastLog=0; unsigned minFill=networkSize,lowSamples=0;
  for(;;){
   vTaskDelay(1);
   if(xQueueReceive(audioCommands,&c,0)==pdTRUE){
-   stopAudio();audioState=c.play?1:0;
+   stopAudio();audioBufferLevel=0;minFill=networkSize;lowSamples=0;audioState=c.play?1:0;
    if(c.play){
     audioState=1;
     if(!networkMemory||!codecMemory){audioState=3;continue;}
@@ -137,7 +144,7 @@ void audioTask(void*){
     buffered=new AudioFileSourceBuffer(source,networkMemory,networkSize);
     uint8_t dummy=0;buffered->read(&dummy,0);
     uint32_t start=millis();
-    while(buffered->getFillLevel()<networkSize*3/4 && millis()-start<3000 && !uxQueueMessagesWaiting(audioCommands)){
+    while(buffered->getFillLevel()<networkSize/2 && millis()-start<5000 && !uxQueueMessagesWaiting(audioCommands)){
       buffered->loop();vTaskDelay(1);
     }
     if(uxQueueMessagesWaiting(audioCommands))continue;
@@ -147,7 +154,8 @@ void audioTask(void*){
    }
   }
   if(decoder){
-   if(millis()-lastLog>=2000){lastLog=millis();Serial.printf("Audio: bytes=%lu buffer=%lu frames=%u rate=%lu peak=%u volume=%d\n",(unsigned long)source->getPos(),(unsigned long)buffered->getFillLevel(),pcmFrames.load(),(unsigned long)output.getRate(),pcmPeak.load(),M5.Speaker.getVolume());}
+   unsigned fill=buffered->getFillLevel();audioBufferLevel=fill;minFill=min(minFill,fill);if(fill<4096)lowSamples++;
+   if(millis()-lastLog>=2000){lastLog=millis();Serial.printf("Audio buffer: min=%u lowSamples=%u\n",minFill,lowSamples);minFill=networkSize;lowSamples=0;Serial.printf("Audio: bytes=%lu buffer=%lu frames=%u rate=%lu peak=%u volume=%d\n",(unsigned long)source->getPos(),(unsigned long)buffered->getFillLevel(),pcmFrames.load(),(unsigned long)output.getRate(),pcmPeak.load(),M5.Speaker.getVolume());}
    if(!decoder->loop()){stopAudio();if(!uxQueueMessagesWaiting(audioCommands))audioState=3;}
    else if(output.getFrames()!=frames)audioState=2;
   }
@@ -389,7 +397,7 @@ void setup() {
   auto cfg = M5.config();
   cfg.internal_spk = true;
   M5.begin(cfg);
-  networkMemory=malloc(networkSize);
+  networkMemory=ps_malloc(networkSize);
   codecMemory=malloc(codecSize);
   auto speakerConfig=M5.Speaker.config();
   speakerConfig.sample_rate=48000;
@@ -397,6 +405,7 @@ void setup() {
   M5.Speaker.config(speakerConfig);
   M5.Speaker.begin();
   output.setup();
+  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue)xTaskCreatePinnedToCore(spectrumTask,"spectrum",6144,nullptr,1,nullptr,0);
   output.setMonitor(monitorPCM,nullptr);
   artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady){if(!LittleFS.exists("/art"))LittleFS.mkdir("/art");cacheStats();}
   logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",8192,nullptr,1,nullptr,0);
@@ -469,7 +478,7 @@ void loop() {
     started=millis();
     static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2&&!volumeOverlay)drawRadioArt();}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path+(path.startsWith("/api/artwork/")?"?size=160":"?size=128")!=wantedArt){requestArt(path);}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2&&!volumeOverlay)drawRadioMeta();else if(page==0&&!volumeOverlay)drawHomeNow();}}
     if(playing&&!stations.empty()&&millis()-lastMeta>=5000){lastMeta=millis();MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);}
-    if(page==2&&millis()-lastViz>=80){lastViz=millis();for(int i=0;i<8;i++){int h=playing?bands[i].load()*40/24:0;M5.Display.fillRect(12+i*37,172,29,40,darkTheme?0x1083:0xF79E);if(h)M5.Display.fillRect(12+i*37,212-h,29,h,0x045F);}}
+    if(page==2&&millis()-lastViz>=80){lastViz=millis();static M5Canvas viz(&M5.Display);static int previous[8]={-1,-1,-1,-1,-1,-1,-1,-1};static uint32_t lastPush=0;int heights[8];bool changed=millis()-lastPush>=500;for(int i=0;i<8;i++){heights[i]=playing?bands[i].load()*40/24:0;if(heights[i]!=previous[i])changed=true;}if(changed){if(!viz.getBuffer()){viz.setColorDepth(16);viz.createSprite(288,40);}if(viz.getBuffer()){viz.fillSprite(darkTheme?0x1083:0xF79E);for(int i=0;i<8;i++){previous[i]=heights[i];if(heights[i])viz.fillRect(i*37,40-heights[i],29,heights[i],0x045F);}viz.pushSprite(12,172);lastPush=millis();}}}
     static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2&&!volumeOverlay)drawRadioControls();else if(page==0&&!volumeOverlay)drawHomeNow();}
   }else{
     if(connected){connected=false;stopRadio();radioStatus="Disconnected";if(page==0||page==2||page==6)draw();}
