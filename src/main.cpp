@@ -209,8 +209,11 @@ void drawRadioMeta(){
     String name=stations.empty()?"No stations":stations[selected];
     label(140,65,name.substring(0,14),2,fg());
     label(140,83,name.substring(min(14,(int)name.length()),28),2,fg());
-    label(140,108,songTitle.substring(0,27),1,fg());
-    label(140,122,songArtist.substring(0,27),1,fg());
+    M5.Display.setTextSize(2);
+    String title=songTitle;
+    if(M5.Display.textWidth(title)>176){while(title.length()&&M5.Display.textWidth(title+"...")>176)title.remove(title.length()-1);title+="...";}
+    label(140,104,title,2,fg());
+    label(140,126,songArtist.substring(0,27),1,fg());
 }
 void drawRadioControls(){
     M5.Display.fillRect(138,143,182,18,darkTheme?0x1083:0xF79E);
