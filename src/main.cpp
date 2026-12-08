@@ -181,17 +181,20 @@ void audioTask(void*){
     audioState=1;
     if(!networkMemory||!codecMemory){audioState=3;continue;}
     Serial.println("Radio: opening HTTP stream");
-    source=new AudioFileSourceHTTPStream();
+    source=new(std::nothrow) AudioFileSourceHTTPStream();
+    if(!source){audioState=3;continue;}
     source->useHTTP10(); // Request close-delimited MP3, not HTTP/1.1 chunk framing.
     if(!source->open(c.url)){stopAudio();audioState=3;continue;}
-    buffered=new AudioFileSourceBuffer(source,networkMemory,networkSize);
+    buffered=new(std::nothrow) AudioFileSourceBuffer(source,networkMemory,networkSize);
+    if(!buffered){stopAudio();audioState=3;continue;}
     uint8_t dummy=0;buffered->read(&dummy,0);
     uint32_t start=millis();
     while(buffered->getFillLevel()<networkSize/2 && millis()-start<5000 && !uxQueueMessagesWaiting(audioCommands)){
       buffered->loop();vTaskDelay(1);
     }
     if(uxQueueMessagesWaiting(audioCommands))continue;
-    decoder=new AudioGeneratorMP3(codecMemory,codecSize);
+    decoder=new(std::nothrow) AudioGeneratorMP3(codecMemory,codecSize);
+    if(!decoder){stopAudio();audioState=3;continue;}
     frames=output.getFrames();
     if(!decoder->begin(buffered,&output)){stopAudio();audioState=3;}
    }
@@ -216,9 +219,12 @@ unsigned long started = 0;
 uint16_t fg(){return darkTheme?TFT_WHITE:0x1083;}
 uint16_t panel(){return darkTheme?0x2128:0xE71C;}
 #include "InterFonts.generated.h"
+static M5Canvas fontSmall(&M5.Display),fontMedium(&M5.Display),fontLarge(&M5.Display);
+static bool fontSmallReady=false,fontMediumReady=false,fontLargeReady=false;
 template<class Display> void uiFont(Display& d,float size){
- static M5Canvas small(&M5.Display),medium(&M5.Display),large(&M5.Display);
- static bool readySmall=small.loadFont(inter10),readyMedium=medium.loadFont(inter13),readyLarge=large.loadFont(inter16);
+ auto& small=fontSmall;auto& medium=fontMedium;auto& large=fontLarge;
+ bool readySmall=fontSmallReady,readyMedium=fontMediumReady,readyLarge=fontLargeReady;
+
  d.setTextSize(1);
  if(size>=2)d.setFont(readyLarge?large.getFont():&fonts::DejaVu18);
  else if(size>=1.5f)d.setFont(readyMedium?medium.getFont():&fonts::DejaVu12);
@@ -431,6 +437,7 @@ void serviceListLogos(){
  if(xQueueReceive(logoResults,&ar,0)==pdTRUE){
   for(size_t i=0;i<listLogos.size();i++){auto &l=listLogos[i];if(l.path!=ar.path||l.pixels)continue;
    logoDecode.setColorDepth(16);
+   logoDecode.setPsram(true);
    if(logoDecode.createSprite(68,68)){
     logoDecode.fillSprite(0x0000);
     if(logoDecode.drawPng(ar.data,ar.size,0,0,68,68,0,0,0.0f,0.0f)){
@@ -471,7 +478,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.15";
+static const char* firmwareVersion="v1.0.0-beta.16";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -600,7 +607,7 @@ void setup() {
    if(btRing){radioBtStarted=true;btInit();}
   }
   prefs.begin("awc-radio",false);
-  volume=prefs.getInt("volume",64); M5.Speaker.setVolume(volume);
+  volume=prefs.getInt("volume",64);btVolume=volume;
   darkTheme = prefs.getBool("darkTheme", true);
   ssid=prefs.getString("ssid","");
   password=prefs.getString("password","");
@@ -611,6 +618,8 @@ void setup() {
   auto cfg = M5.config();
   cfg.internal_spk = !enableBt;
   M5.begin(cfg);
+  fontSmall.setPsram(true);fontMedium.setPsram(true);fontLarge.setPsram(true);
+  fontSmallReady=fontSmall.loadFont(inter10);fontMediumReady=fontMedium.loadFont(inter13);fontLargeReady=fontLarge.loadFont(inter16);
   networkMemory=ps_malloc(networkSize);
   codecMemory=ps_malloc(codecSize);
   auto speakerConfig=M5.Speaker.config();
@@ -619,7 +628,7 @@ void setup() {
   M5.Speaker.config(speakerConfig);
   if(!enableBt)M5.Speaker.begin();
   output.setup();
-  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue&&!enableBt)xTaskCreatePinnedToCore(spectrumTask,"spectrum",4096,nullptr,1,nullptr,0);
+  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue)xTaskCreatePinnedToCore(spectrumTask,"spectrum",4096,nullptr,1,nullptr,0);
   output.setMonitor(monitorPCM,nullptr);
   artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady){if(!LittleFS.exists("/art"))LittleFS.mkdir("/art");cacheStats();}
   logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));if(!enableBt)xTaskCreatePinnedToCore(artTask,"artwork",6144,nullptr,1,nullptr,0);
@@ -631,7 +640,8 @@ void setup() {
   Serial.begin(115200);
   Serial.printf("Reset reason: %d\n",(int)esp_reset_reason());
   btDiag("after UI and workers");
-  started=millis();draw();
+  Serial.printf("PSRAM free=%u largest=%u total=%u\n",(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),(unsigned)ESP.getPsramSize());
+  started=millis();draw();btDiag("after first draw");
 }
 
 M5Canvas volumeCanvas(&M5.Display);
@@ -685,7 +695,7 @@ void serviceVolume(){
    else if(now-volumeRepeat>=160){direction=volumeDirection;volumeRepeat=now;}
   }
  }
- if(direction){int next=constrain(volume+direction*8,0,255);if(next!=volume){volume=next;M5.Speaker.setVolume(volume);volumeDirty=true;}volumeChanged=now;if(!volumeOverlay){if(!volumeUnderlay)volumeUnderlay=(uint16_t*)ps_malloc(196*60*2);if(volumeUnderlay){M5.Display.readRect(62,90,196,60,volumeUnderlay);volumePage=page;paintedVolume=-1;overlayArtDirty=overlayMetaDirty=overlayControlsDirty=false;volumeOverlay=true;}}}
+ if(direction){int next=constrain(volume+direction*8,0,255);if(next!=volume){volume=next;btVolume=volume;M5.Speaker.setVolume(volume);volumeDirty=true;}volumeChanged=now;if(!volumeOverlay){if(!volumeUnderlay)volumeUnderlay=(uint16_t*)ps_malloc(196*60*2);if(volumeUnderlay){M5.Display.readRect(62,90,196,60,volumeUnderlay);volumePage=page;paintedVolume=-1;overlayArtDirty=overlayMetaDirty=overlayControlsDirty=false;volumeOverlay=true;}}}
  if(volumeOverlay&&(volumePage!=page||(!volumeDirection&&now-volumeChanged>=1300))){volumeOverlay=false;if(volumePage==page&&volumeUnderlay){M5.Display.pushImage(62,90,196,60,volumeUnderlay);if(page==2){if(overlayArtDirty)drawRadioArt();if(overlayMetaDirty)drawRadioMeta();if(overlayControlsDirty)drawRadioControls();}else if(page==0&&(overlayMetaDirty||overlayControlsDirty)){drawHomeNow();}}paintedVolume=-1;}
  if(volumeDirty&&!volumeOverlay&&!playing){prefs.putInt("volume",volume);volumeDirty=false;}
 }
