@@ -188,7 +188,7 @@ void loop() {
   if(WiFi.status()==WL_CONNECTED){
     if(!connected){connected=true;loadStations();screen("Wi-Fi connected");}
     started=millis();
-
+    static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2)draw();}
     auto t=M5.Touch.getDetail();
     if(t.wasPressed()&&t.y<240)touch(t.x,t.y);
     if(M5.BtnA.wasClicked())changeStation(-1);
