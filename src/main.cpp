@@ -34,7 +34,7 @@ String encoded(const String& name) {
   for(unsigned char c: name) { if(isalnum(c)&&c<128 || c=='-'||c=='_'||c=='.') out+=(char)c; else {out+='%';out+=hex[c>>4];out+=hex[c&15];} }
   return out;
 }
-void stopAudio(){if(decoder){decoder->stop();delete decoder;decoder=nullptr;} if(buffered){buffered->close();delete buffered;buffered=nullptr;} if(source){source->close();delete source;source=nullptr;} output.stop();}
+void stopAudio(){Serial.println("Radio: closing previous stream");if(decoder){if(decoder->isRunning())decoder->stop();delete decoder;decoder=nullptr;} if(buffered){buffered->close();delete buffered;buffered=nullptr;} if(source){source->close();delete source;source=nullptr;} output.stop();pcmPeak=0;pcmFrames=0;Serial.println("Radio: stream closed");}
 bool loadStations(){
   HTTPClient http; http.setTimeout(3500); http.begin(String(server)+"/api/stations");
   int code=http.GET(); stations.clear();
@@ -50,7 +50,7 @@ void startRadio(){
  if(stations.empty())return;
  AudioCommand c={};c.play=true;
  String url=stations[selected]=="Radio Paradise (TEST)" ? String("http://stream.radioparadise.com/mp3-128") : String(server)+"/api/stations/"+encoded(stations[selected])+"/stream?codec=mp3&bitrate=128";
- url.toCharArray(c.url,sizeof(c.url));xQueueOverwrite(audioCommands,&c);playing=true;radioStatus="Connecting";
+ url.toCharArray(c.url,sizeof(c.url));xQueueOverwrite(audioCommands,&c);playing=true;audioState=1;radioStatus="Connecting";
 }
 void audioTask(void*){
  AudioCommand c;
@@ -58,13 +58,14 @@ void audioTask(void*){
  for(;;){
   vTaskDelay(1);
   if(xQueueReceive(audioCommands,&c,0)==pdTRUE){
-   stopAudio();audioState=0;
+   stopAudio();audioState=c.play?1:0;
    if(c.play){
     audioState=1;
     if(!networkMemory||!codecMemory){audioState=3;continue;}
     Serial.println("Radio: opening HTTP stream");
-    source=new AudioFileSourceHTTPStream(c.url);
-    if(!source->isOpen()){stopAudio();audioState=3;continue;}
+    source=new AudioFileSourceHTTPStream();
+    source->useHTTP10(); // Request close-delimited MP3, not HTTP/1.1 chunk framing.
+    if(!source->open(c.url)){stopAudio();audioState=3;continue;}
     buffered=new AudioFileSourceBuffer(source,networkMemory,networkSize);
     uint8_t dummy=0;buffered->read(&dummy,0);
     uint32_t start=millis();
@@ -78,8 +79,8 @@ void audioTask(void*){
    }
   }
   if(decoder){
-   if(millis()-lastLog>=2000){lastLog=millis();Serial.printf("Audio: bytes=%lu buffer=%lu frames=%u rate=%lu peak=%u volume=%d\\n",(unsigned long)source->getPos(),(unsigned long)buffered->getFillLevel(),pcmFrames.load(),(unsigned long)output.getRate(),pcmPeak.load(),M5.Speaker.getVolume());}
-   if(!decoder->loop()){stopAudio();audioState=3;}
+   if(millis()-lastLog>=2000){lastLog=millis();Serial.printf("Audio: bytes=%lu buffer=%lu frames=%u rate=%lu peak=%u volume=%d\n",(unsigned long)source->getPos(),(unsigned long)buffered->getFillLevel(),pcmFrames.load(),(unsigned long)output.getRate(),pcmPeak.load(),M5.Speaker.getVolume());}
+   if(!decoder->loop()){stopAudio();if(!uxQueueMessagesWaiting(audioCommands))audioState=3;}
    else if(output.getFrames()!=frames)audioState=2;
   }
  }
@@ -156,7 +157,7 @@ void screen(const String& status) {
   label(12,144,setupMode?WiFi.softAPIP().toString():WiFi.localIP().toString(),2,fg());
   label(12,208,"Hold A: Wi-Fi setup",2,fg());
 }
-void changeStation(int delta){if(stations.empty())return;selected=(selected+delta+stations.size())%stations.size();startRadio();page=2;draw();}
+void changeStation(int delta){if(stations.empty())return;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;draw();}
 void touch(int x,int y){
   if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;else {stopRadio();portal();return;}}}
   else if(page==1){if(y>=43&&y<203){int k=top+(y-43)/40;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=205){if(x<100)page=0;else if(x<220)top=max(0,top-4);else top=min(max(0,(int)stations.size()-1),top+4);}}
