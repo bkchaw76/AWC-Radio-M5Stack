@@ -12,6 +12,8 @@
 #include <AudioFileSourceBuffer.h>
 #include <atomic>
 #include <math.h>
+#include <LittleFS.h>
+#include <mbedtls/sha256.h>
 static constexpr int networkSize=32768, codecSize=29192;
 void* networkMemory=nullptr;
 void* codecMemory=nullptr;
@@ -49,7 +51,25 @@ QueueHandle_t artRequests,artResults;
 String wantedArt,loadedArt;
 uint8_t* artData=nullptr;size_t artSize=0;
 void requestArt(const String& path){if(path==wantedArt)return;wantedArt=path;loadedArt="";free(artData);artData=nullptr;artSize=0;ArtRequest req={};path.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}
-void artTask(void*){ArtRequest req;for(;;){if(xQueueReceive(artRequests,&req,portMAX_DELAY)!=pdTRUE)continue;if(!req.path[0])continue;HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);h.useHTTP10(true);if(!h.begin(String(server)+req.path))continue;int code=h.GET(),n=h.getSize();if(code==200&&n>0&&n<=524288){uint8_t* p=(uint8_t*)ps_malloc(n);if(p){size_t got=h.getStream().readBytes(p,n);if(got==(size_t)n){ArtResult res={};strlcpy(res.path,req.path,sizeof(res.path));res.data=p;res.size=got;if(xQueueSend(artResults,&res,0)!=pdTRUE)free(p);}else free(p);}}h.end();}}
+bool artCacheReady=false;
+String cacheName(const char* path){unsigned char digest[32];mbedtls_sha256_ret((const unsigned char*)path,strlen(path),digest,0);char hex[65];for(int i=0;i<32;i++)snprintf(hex+i*2,3,"%02x",digest[i]);return String("/art/")+hex;}
+void trimArtCache(size_t incoming){
+ while(LittleFS.totalBytes()-LittleFS.usedBytes()<incoming+65536){
+ File dir=LittleFS.open("/art");if(!dir)return;String victim;time_t oldest=0;File f=dir.openNextFile();
+ while(f){if(!f.isDirectory()&&(victim.isEmpty()||f.getLastWrite()<oldest)){victim=f.path();oldest=f.getLastWrite();}f.close();f=dir.openNextFile();}
+ dir.close();if(victim.isEmpty()||!LittleFS.remove(victim))break;
+ }
+}
+void artTask(void*){ArtRequest req;for(;;){
+ if(xQueueReceive(artRequests,&req,portMAX_DELAY)!=pdTRUE)continue;if(!req.path[0])continue;
+ String key=cacheName(req.path);uint8_t* p=nullptr;size_t n=0;
+ if(artCacheReady){File f=LittleFS.open(key,"r");if(f){n=f.size();if(n>0&&n<=524288){p=(uint8_t*)ps_malloc(n);if(p&&f.read(p,n)!=n){free(p);p=nullptr;}}f.close();if(p)Serial.println("Artwork: cache hit");}}
+ if(!p){HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);h.useHTTP10(true);if(!h.begin(String(server)+req.path))continue;int code=h.GET(),len=h.getSize();
+ if(code==200&&len>0&&len<=524288){n=len;p=(uint8_t*)ps_malloc(n);if(p&&h.getStream().readBytes(p,n)!=n){free(p);p=nullptr;}}h.end();
+ if(p&&artCacheReady){trimArtCache(n);File f=LittleFS.open(key+".tmp","w");if(f){size_t written=f.write(p,n);f.close();if(written==n){LittleFS.remove(key);LittleFS.rename(key+".tmp",key);}else LittleFS.remove(key+".tmp");}}
+ }
+ if(p){ArtResult res={};strlcpy(res.path,req.path,sizeof(res.path));res.data=p;res.size=n;if(xQueueSend(artResults,&res,0)!=pdTRUE)free(p);}
+}}
 QueueHandle_t metaRequests,metaResults;
 String songTitle,songArtist;
 String encoded(const String& name);
@@ -254,6 +274,7 @@ void setup() {
   M5.Speaker.begin();
   output.setup();
   output.setMonitor(monitorPCM,nullptr);
+  artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady)LittleFS.mkdir("/art");
   artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",8192,nullptr,1,nullptr,0);
   metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",8192,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
