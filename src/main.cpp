@@ -25,12 +25,12 @@ BluetoothA2DPSource a2dp_source;
 
 // The supported audio codec in ESP32 A2DP is SBC. SBC audio stream is encoded
 // from PCM data normally formatted as 44.1kHz sampling rate, two-channel 16-bit sample data
-static int16_t tone[337];
+static int16_t btToneSamples[337];
 int32_t get_data_frames(Frame *frame, int32_t frame_count) {
     static unsigned pos=0;
     for(int32_t i=0;i<frame_count;i++){
-        frame[i].channel1=tone[pos];
-        frame[i].channel2=tone[pos];
+        frame[i].channel1=btToneSamples[pos];
+        frame[i].channel2=btToneSamples[pos];
         if(++pos==337)pos=0;
     }
     return frame_count;
@@ -50,9 +50,9 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.7 - precomputed tone");
+  Serial.println("BT test 0.8 - precomputed tone");
 
-  for(unsigned i=0;i<337;i++) tone[i]=(int16_t)(3000.0*sin(2.0*PI*i/337.0));
+  for(unsigned i=0;i<337;i++) btToneSamples[i]=(int16_t)(3000.0*sin(2.0*PI*i/337.0));
   a2dp_source.set_on_connection_state_changed(connectionState, nullptr);
   a2dp_source.set_ssid_callback(isValid);
   a2dp_source.set_auto_reconnect(false);
