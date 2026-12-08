@@ -470,7 +470,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.13";
+static const char* firmwareVersion="v1.0.0-beta.14";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -592,7 +592,7 @@ void touch(int x,int y){
 }
 void setup() {
   Serial.begin(115200);
-  Preferences boot;boot.begin("bt-boot",false);bool enableBt=boot.getBool("once",false);boot.remove("once");boot.end();
+  Preferences boot;boot.begin("bt-boot",false);bool enableBt=boot.getBool("once",false);if(enableBt)boot.remove("once");boot.end();
   if(enableBt){
    btRing=(Frame*)ps_malloc(btRingSize*sizeof(Frame));
    if(btRing){radioBtStarted=true;btInit();}
@@ -602,7 +602,7 @@ void setup() {
   darkTheme = prefs.getBool("darkTheme", true);
   ssid=prefs.getString("ssid","");
   password=prefs.getString("password","");
-  WiFi.mode(WIFI_STA);WiFi.setSleep(false);WiFi.setAutoReconnect(true);
+  WiFi.mode(WIFI_STA);WiFi.setSleep(true);WiFi.setAutoReconnect(true);
   if(ssid.length())WiFi.begin(ssid.c_str(),password.c_str());
 
   btDiag("after WiFi init");
