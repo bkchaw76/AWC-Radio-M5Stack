@@ -275,7 +275,7 @@ void draw(){
   }else if(page==9){label(12,60,"Connecting...",2,fg());label(12,90,newSSID.substring(0,25),2,fg());label(12,216,"Cancel",2,fg());
   }
 }
-void changeStation(int delta){if(stations.empty()||WiFi.status()!=WL_CONNECTED)return;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;draw();}
+void changeStation(int delta){if(stations.empty()||WiFi.status()!=WL_CONNECTED)return;bool alreadyRadio=page==2;selected=(selected+delta+(int)stations.size())%(int)stations.size();startRadio();page=2;if(alreadyRadio){drawRadioMeta();drawRadioControls();}else draw();}
 void touch(int x,int y){
   if(page==0){if(y>=48&&y<128){page=x<160?1:2;}else if(y>=136&&y<216){if(x<160)page=3;}}
   else if(page==1){if(y>=43&&y<203){int k=top+(y-43)/40;if(k<(int)stations.size()){selected=k;startRadio();page=2;}}else if(y>=205){if(x<100)page=0;else if(x<220)top=max(0,top-4);else top=min(max(0,(int)stations.size()-1),top+4);}}
