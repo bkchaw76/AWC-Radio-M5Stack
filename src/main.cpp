@@ -182,8 +182,11 @@ void statusIcons(){
   d.fillRect(257,14,2,6,fg());
   if(level>=0){int w=constrain(level,0,100)*21/100;if(w)d.fillRect(233,13,w,8,batteryColor);}
   if(charging){
-    d.fillTriangle(219,7,212,17,219,17,0xFD20);
-    d.fillTriangle(216,26,223,15,216,15,0xFD20);
+    // Center the charging bolt over the battery, with a contrasting outline.
+    d.fillTriangle(245,8,237,18,245,18,0x0000);
+    d.fillTriangle(241,26,250,15,241,15,0x0000);
+    d.fillTriangle(244,10,239,17,244,17,0xFFE0);
+    d.fillTriangle(242,24,248,16,242,16,0xFFE0);
   }
   label(264,12,level<0?"--%":String(constrain(level,0,100))+"%",1,fg());
 }
