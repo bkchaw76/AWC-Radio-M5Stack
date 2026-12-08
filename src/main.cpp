@@ -435,7 +435,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.10";
+static const char* firmwareVersion="v1.0.0-beta.11";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -593,6 +593,7 @@ uint16_t* volumeUnderlay=nullptr;
 int volumePage=-1;
 int paintedVolume=-1;
 bool volumeOverlay=false,volumeDirty=false;
+bool overlayArtDirty=false,overlayMetaDirty=false,overlayControlsDirty=false;
 uint32_t volumeChanged=0,volumeRepeat=0;
 int volumeDirection=0;
 void paintVolumeOverlay(){
@@ -638,8 +639,8 @@ void serviceVolume(){
    else if(now-volumeRepeat>=160){direction=volumeDirection;volumeRepeat=now;}
   }
  }
- if(direction){int next=constrain(volume+direction*8,0,255);if(next!=volume){volume=next;M5.Speaker.setVolume(volume);volumeDirty=true;}volumeChanged=now;if(!volumeOverlay){if(!volumeUnderlay)volumeUnderlay=(uint16_t*)ps_malloc(196*60*2);if(volumeUnderlay){M5.Display.readRect(62,90,196,60,volumeUnderlay);volumePage=page;paintedVolume=-1;volumeOverlay=true;}}}
- if(volumeOverlay&&(volumePage!=page||(!volumeDirection&&now-volumeChanged>=1300))){volumeOverlay=false;if(volumePage==page&&volumeUnderlay){M5.Display.pushImage(62,90,196,60,volumeUnderlay);if(page==2){drawRadioArt();drawRadioMeta();drawRadioControls();}else if(page==0){drawHomeNow();}else if(page==3||page==11){draw();}}paintedVolume=-1;}
+ if(direction){int next=constrain(volume+direction*8,0,255);if(next!=volume){volume=next;M5.Speaker.setVolume(volume);volumeDirty=true;}volumeChanged=now;if(!volumeOverlay){if(!volumeUnderlay)volumeUnderlay=(uint16_t*)ps_malloc(196*60*2);if(volumeUnderlay){M5.Display.readRect(62,90,196,60,volumeUnderlay);volumePage=page;paintedVolume=-1;overlayArtDirty=overlayMetaDirty=overlayControlsDirty=false;volumeOverlay=true;}}}
+ if(volumeOverlay&&(volumePage!=page||(!volumeDirection&&now-volumeChanged>=1300))){volumeOverlay=false;if(volumePage==page&&volumeUnderlay){M5.Display.pushImage(62,90,196,60,volumeUnderlay);if(page==2){if(overlayArtDirty)drawRadioArt();if(overlayMetaDirty)drawRadioMeta();if(overlayControlsDirty)drawRadioControls();}else if(page==0&&(overlayMetaDirty||overlayControlsDirty)){drawHomeNow();}}paintedVolume=-1;}
  if(volumeDirty&&!volumeOverlay&&!playing){prefs.putInt("volume",volume);volumeDirty=false;}
 }
 bool settingsBack(){
@@ -680,11 +681,11 @@ void loop() {
   if(WiFi.status()==WL_CONNECTED){
     if(!connected){connected=true;loadStations();draw();}
     started=millis();
-    static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2&&!volumeOverlay)drawRadioArt();}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path+(path.startsWith("/api/artwork/")?"?size=160":"?size=128")!=wantedArt){requestArt(path);}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2&&!volumeOverlay)drawRadioMeta();else if(page==0&&!volumeOverlay)drawHomeNow();}}
+    static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2){if(volumeOverlay)overlayArtDirty=true;else drawRadioArt();}}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path+(path.startsWith("/api/artwork/")?"?size=160":"?size=128")!=wantedArt){requestArt(path);}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2||page==0){if(volumeOverlay)overlayMetaDirty=true;else if(page==2)drawRadioMeta();else drawHomeNow();}}}
     if(playing&&!stations.empty()&&millis()-lastMeta>=5000){lastMeta=millis();MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);}
     if(page==2&&!volumeOverlay&&!marqueeDone){static uint32_t lastMarquee=0;if(millis()-lastMarquee>=45){lastMarquee=millis();drawSongTitle(false);}}
     if(page==2&&millis()-lastViz>=80){lastViz=millis();static M5Canvas viz(&M5.Display);static int previous[8]={-1,-1,-1,-1,-1,-1,-1,-1};static uint32_t lastPush=0;int heights[8];bool changed=millis()-lastPush>=500;for(int i=0;i<8;i++){heights[i]=playing?bands[i].load()*40/24:0;if(heights[i]!=previous[i])changed=true;}if(changed){if(!viz.getBuffer()){viz.setColorDepth(16);viz.createSprite(288,40);}if(viz.getBuffer()){viz.fillSprite(darkTheme?0x1083:0xF79E);for(int i=0;i<8;i++){previous[i]=heights[i];if(heights[i])viz.fillRect(i*37,40-heights[i],29,heights[i],0x045F);}viz.pushSprite(12,172);lastPush=millis();}}}
-    static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2&&!volumeOverlay)drawRadioControls();else if(page==0&&!volumeOverlay)drawHomeNow();}
+    static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2||page==0){if(volumeOverlay)overlayControlsDirty=true;else if(page==2)drawRadioControls();else drawHomeNow();}}
   }else{
     if(connected){connected=false;stopRadio();radioStatus="Disconnected";if(page==0||page==2||page==6)draw();}
     if(ssid.length()&&!scanning&&millis()-started>20000){started=millis();WiFi.reconnect();}
