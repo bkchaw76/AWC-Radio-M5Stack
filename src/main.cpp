@@ -194,13 +194,28 @@ void label(int x,int y,const String& text,int size=2,uint16_t color=0xffff){
 void tile(int x,int y,int w,int h,const String& title,const String& sub){
   M5.Display.fillRoundRect(x,y,w,h,10,panel());label(x+10,y+12,title,2,fg());label(x+10,y+h-19,sub,1,fg());
 }
+// Bluetooth state is published by the future A2DP connection controller.
+// 0 = disconnected, 1 = connecting, 2 = connected.
+std::atomic<uint8_t> bluetoothStatus{0};
 void statusIcons(bool force=false){
- static M5Canvas wifi(&M5.Display),battery(&M5.Display),percent(&M5.Display);
+ static M5Canvas wifi(&M5.Display),battery(&M5.Display),percent(&M5.Display),bt(&M5.Display);
+ static int oldBt=0;
  static int oldBars=-1,oldLevel=-999;
  static bool oldCharging=false,oldTheme=false;
  force=force||oldTheme!=darkTheme;
  uint16_t bg=darkTheme?0x1083:0xF79E;
  uint16_t muted=darkTheme?0x52AA:0xBDF7;
+ int btState=bluetoothStatus.load();
+ if(btState!=oldBt||(force&&btState)){
+  if(!bt.getBuffer()){bt.setColorDepth(16);bt.createSprite(20,29);}
+  if(bt.getBuffer()){
+   bt.fillSprite(bg);
+   if(btState){uint16_t c=btState==2?0x045F:muted;
+    bt.drawLine(10,4,10,23,c);bt.drawLine(10,4,16,10,c);bt.drawLine(16,10,4,20,c);
+    bt.drawLine(10,23,16,17,c);bt.drawLine(16,17,4,7,c);}
+   bt.pushSprite(210,5);oldBt=btState;
+  }
+ }
  bool connected=WiFi.status()==WL_CONNECTED;
  int rssi=connected?WiFi.RSSI():-100;
  int bars=!connected?0:rssi>=-55?4:rssi>=-67?3:rssi>=-78?2:1;
