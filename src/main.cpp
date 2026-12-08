@@ -164,6 +164,7 @@ struct AudioCommand { bool play; char url[512]; };
 void stopRadio(){AudioCommand c={};xQueueOverwrite(audioCommands,&c);playing=false;}
 int lastRadioStation=-1;
 void startRadio(){
+ if(radioBluetoothOnly.load()&&!btReady.load()){radioStatus="Connect Bluetooth first";return;}
  if(stations.empty())return;
  if(lastRadioStation!=selected){songTitle="";songArtist="";requestArt("/api/logo/"+encoded(stations[selected]));lastRadioStation=selected;}MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);
  AudioCommand c={};c.play=true;
@@ -286,7 +287,13 @@ void startBtScan(){
  if(playing||radioBtStarted.load())return;
  Preferences boot;boot.begin("bt-boot",false);boot.putBool("once",true);boot.end();ESP.restart();
 }
-void serviceBluetoothTest(){}
+void serviceBluetoothTest(){
+ static bool workerStarted=false;
+ if(!radioBluetoothOnly.load()||workerStarted||!btReady.load())return;
+ btDiag("paired before radio worker");
+ if(heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<20000)return;
+ if(xTaskCreatePinnedToCore(audioTask,"radio",8192,nullptr,2,nullptr,1)==pdPASS){workerStarted=true;btDiag("paired after radio worker");}
+}
 void statusIcons(bool force=false){
  static M5Canvas wifi(&M5.Display),battery(&M5.Display),percent(&M5.Display),bt(&M5.Display);
  static int oldBt=0;
@@ -478,7 +485,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.16";
+static const char* firmwareVersion="v1.0.0-beta.17";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
@@ -619,7 +626,7 @@ void setup() {
   cfg.internal_spk = !enableBt;
   M5.begin(cfg);
   fontSmall.setPsram(true);fontMedium.setPsram(true);fontLarge.setPsram(true);
-  fontSmallReady=fontSmall.loadFont(inter10);fontMediumReady=fontMedium.loadFont(inter13);fontLargeReady=fontLarge.loadFont(inter16);
+  if(!enableBt){fontSmallReady=fontSmall.loadFont(inter10);fontMediumReady=fontMedium.loadFont(inter13);fontLargeReady=fontLarge.loadFont(inter16);}
   networkMemory=ps_malloc(networkSize);
   codecMemory=ps_malloc(codecSize);
   auto speakerConfig=M5.Speaker.config();
@@ -628,13 +635,13 @@ void setup() {
   M5.Speaker.config(speakerConfig);
   if(!enableBt)M5.Speaker.begin();
   output.setup();
-  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue)xTaskCreatePinnedToCore(spectrumTask,"spectrum",4096,nullptr,1,nullptr,0);
+  spectrumQueue=xQueueCreate(1,sizeof(SpectrumFrame));if(spectrumQueue&&!enableBt)xTaskCreatePinnedToCore(spectrumTask,"spectrum",4096,nullptr,1,nullptr,0);
   output.setMonitor(monitorPCM,nullptr);
-  artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady){if(!LittleFS.exists("/art"))LittleFS.mkdir("/art");cacheStats();}
+  if(!enableBt){artCacheReady=LittleFS.begin(false);if(!artCacheReady){artCacheReady=LittleFS.begin(true);}if(artCacheReady){if(!LittleFS.exists("/art"))LittleFS.mkdir("/art");cacheStats();}}
   logoRequests=xQueueCreate(4,sizeof(ArtRequest));logoResults=xQueueCreate(4,sizeof(ArtResult));artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));if(!enableBt)xTaskCreatePinnedToCore(artTask,"artwork",6144,nullptr,1,nullptr,0);
   metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));if(!enableBt)xTaskCreatePinnedToCore(metaTask,"metadata",6144,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
-  xTaskCreatePinnedToCore(audioTask,"radio",enableBt?8192:12288,nullptr,2,nullptr,1);
+  if(!enableBt)xTaskCreatePinnedToCore(audioTask,"radio",12288,nullptr,2,nullptr,1);
   M5.Speaker.setVolume(volume);
   if(!enableBt)M5.Speaker.tone(880, 150);
   Serial.begin(115200);
