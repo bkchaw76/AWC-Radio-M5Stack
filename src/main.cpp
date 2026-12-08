@@ -11,6 +11,7 @@
 #include "AudioOutputM5Speaker.h"
 #include <AudioFileSourceBuffer.h>
 #include <atomic>
+#include <math.h>
 static constexpr int networkSize=32768, codecSize=29192;
 void* networkMemory=nullptr;
 void* codecMemory=nullptr;
@@ -22,13 +23,41 @@ AudioGeneratorMP3* decoder=nullptr;
 AudioOutputM5Speaker output(&M5.Speaker,0);
 std::atomic<unsigned> pcmPeak{0};
 std::atomic<unsigned> pcmFrames{0};
+std::atomic<unsigned> bands[8];
 void monitorPCM(void*,const int16_t* data,size_t frames){
  unsigned peak=0;
  if(data)for(size_t i=0;i<frames*2;i++){unsigned v=abs((int)data[i]);if(v>peak)peak=v;}
  pcmPeak=peak;pcmFrames+=frames;
+ // Lightweight Goertzel analysis of actual PCM, eight frequency bands.
+ const float freq[8]={80,160,320,640,1250,2500,5000,10000};
+ if(!data||!frames){for(auto& b:bands)b=0;return;}
+ static unsigned skip=0;if(++skip%4)return;
+ float rate=output.getRate();if(rate<22000)return;
+ for(int b=0;b<8;b++){float c=2*cosf(6.2831853f*freq[b]/rate),q1=0,q2=0;
+ for(size_t i=0;i<frames;i++){float x=(data[2*i]+data[2*i+1])*0.5f;float q=x+c*q1-q2;q2=q1;q1=q;}
+ float p=sqrtf(fmaxf(0,q1*q1+q2*q2-c*q1*q2))/frames;
+ bands[b]=(unsigned)fminf(24,fmaxf(0,8*log10f(1+p/20)));
+ }
 }
 int selected=0, page=0, top=0, volume=64;
 String radioStatus="Ready";
+struct MetaRequest {char station[128];};
+struct MetaResult {char station[128],title[128],artist[128];};
+QueueHandle_t metaRequests,metaResults;
+String songTitle,songArtist;
+String encoded(const String& name);
+void metaTask(void*){
+ MetaRequest req;
+ for(;;){if(xQueueReceive(metaRequests,&req,portMAX_DELAY)!=pdTRUE)continue;
+ MetaResult res={};strlcpy(res.station,req.station,sizeof(res.station));
+ HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);
+ if(h.begin(String(server)+"/api/stations/"+encoded(String(req.station))+"/now")){
+ if(h.GET()==200){JsonDocument doc;if(!deserializeJson(doc,h.getString())){
+ strlcpy(res.title,doc["title"]|"",sizeof(res.title));strlcpy(res.artist,doc["artist"]|"",sizeof(res.artist));
+ xQueueOverwrite(metaResults,&res);}}h.end();}
+ }
+}
+
 String encoded(const String& name) {
   String out; const char* hex="0123456789ABCDEF";
   for(unsigned char c: name) { if(isalnum(c)&&c<128 || c=='-'||c=='_'||c=='.') out+=(char)c; else {out+='%';out+=hex[c>>4];out+=hex[c&15];} }
@@ -39,7 +68,7 @@ bool loadStations(){
   HTTPClient http; http.setTimeout(3500); http.begin(String(server)+"/api/stations");
   int code=http.GET(); stations.clear();
   if(code==200){JsonDocument doc; if(!deserializeJson(doc,http.getString())) for(JsonObject item:doc.as<JsonArray>()){const char* n=item["name"];if(n)stations.push_back(String(n));}}
-  http.end(); selected=0;top=0;stations.push_back("Radio Paradise (TEST)");radioStatus="Ready";return true;
+  http.end(); selected=0;top=0;radioStatus=stations.empty()?"Server unavailable":"Ready";return !stations.empty();
 }
 QueueHandle_t audioCommands;
 std::atomic<bool> playing{false};
@@ -48,8 +77,9 @@ struct AudioCommand { bool play; char url[512]; };
 void stopRadio(){AudioCommand c={};xQueueOverwrite(audioCommands,&c);playing=false;}
 void startRadio(){
  if(stations.empty())return;
+ songTitle="";songArtist="";MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);
  AudioCommand c={};c.play=true;
- String url=stations[selected]=="Radio Paradise (TEST)" ? String("http://stream.radioparadise.com/mp3-128") : String(server)+"/api/stations/"+encoded(stations[selected])+"/stream?codec=mp3&bitrate=128";
+ String url=String(server)+"/api/stations/"+encoded(stations[selected])+"/stream?codec=mp3&bitrate=128";
  url.toCharArray(c.url,sizeof(c.url));xQueueOverwrite(audioCommands,&c);playing=true;audioState=1;radioStatus="Connecting";
 }
 void audioTask(void*){
@@ -138,8 +168,9 @@ void draw(){
     label(12,213,"Back",2,fg());label(128,213,"Up",2,fg());label(242,213,"Down",2,fg());
   }else if(page==2){
     M5.Display.fillRoundRect(12,48,296,88,12,panel());
-    label(24,60,"LIVE RADIO",1,fg());label(24,84,stations.empty()?"No stations":stations[selected].substring(0,23),2,fg());
-    label(24,111,radioStatus,1,fg());
+    label(24,55,stations.empty()?"No stations":stations[selected].substring(0,23),2,fg());
+    label(24,77,songTitle.substring(0,43),1,fg());label(24,90,songArtist.substring(0,43),1,fg());
+    label(24,116,radioStatus,1,fg());
     tile(12,148,92,54,"Prev","");tile(114,148,92,54,playing?"Stop":"Play","");tile(216,148,92,54,"Next","");
     label(12,216,"Back",2,fg());
   }else if(page==3){
@@ -208,6 +239,7 @@ void setup() {
   M5.Speaker.begin();
   output.setup();
   output.setMonitor(monitorPCM,nullptr);
+  metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",8192,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
   xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,1,nullptr,1);
   M5.Speaker.setVolume(64);
@@ -229,13 +261,16 @@ void setup() {
 void loop() {
   M5.update();
   static uint32_t lastIcons=0;
-  if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();if(!setupMode&&page==2&&WiFi.status()==WL_CONNECTED){M5.Display.fillRect(160,110,140,18,panel());label(164,111,"PCM "+String(pcmPeak.load()),1,fg());}}
+  if(millis()-lastIcons>=2000){lastIcons=millis();statusIcons();}
   if(M5.BtnA.wasHold()&&!setupMode){stopRadio();portal();}
   if(setupMode){web.handleClient();delay(10);return;}
   static bool connected=false;
   if(WiFi.status()==WL_CONNECTED){
     if(!connected){connected=true;loadStations();screen("Wi-Fi connected");}
     started=millis();
+    static uint32_t lastMeta=0,lastViz=0;MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2)draw();}}
+    if(playing&&!stations.empty()&&millis()-lastMeta>=5000){lastMeta=millis();MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);}
+    if(page==2&&millis()-lastViz>=80){lastViz=millis();for(int i=0;i<8;i++){int h=playing?bands[i].load():0;M5.Display.fillRect(178+i*15,105,11,25,panel());if(h)M5.Display.fillRect(178+i*15,130-h,11,h,0x045F);}}
     static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2)draw();}
     auto t=M5.Touch.getDetail();
     if(t.wasPressed()&&t.y<240)touch(t.x,t.y);
