@@ -337,7 +337,7 @@ void loop() {
   if(scanning){int n=WiFi.scanComplete();if(n!=WIFI_SCAN_RUNNING){scanning=false;for(int i=0;i<n;i++){String name=WiFi.SSID(i);if(name.length())nets.push_back({name,WiFi.RSSI(i),WiFi.encryptionType(i)==WIFI_AUTH_OPEN});}WiFi.scanDelete();if(page==7)draw();}}
   if(testing){if(WiFi.status()==WL_CONNECTED&&WiFi.SSID()==newSSID){testing=false;ssid=newSSID;password=newPass;prefs.putString("ssid",ssid);prefs.putString("password",password);netMessage="Network saved";page=6;connected=false;draw();}
     else if(millis()-testStart>20000){netMessage="Connection failed";cancelTest();}
-    else{auto t=M5.Touch.getDetail();if(t.wasPressed()&&t.y>=205&&t.y<240)cancelTest();delay(10);return;}}
+    else{auto t=M5.Touch.getDetail();if(M5.BtnB.wasHold()){cancelTest();page=0;draw();}else if(t.wasPressed()&&t.y>=205&&t.y<240)cancelTest();delay(10);return;}}
   if(WiFi.status()==WL_CONNECTED){
     if(!connected){connected=true;loadStations();draw();}
     started=millis();
@@ -351,10 +351,10 @@ void loop() {
   }
     auto t=M5.Touch.getDetail();
     if(t.wasPressed()&&t.y<240)touch(t.x,t.y);
-    if(page>=6){if(M5.BtnB.wasHold()){page=3;draw();}delay(10);return;}
+    if(page>=6){if(M5.BtnB.wasHold()){page=0;draw();}delay(10);return;}
     if(M5.BtnA.wasHold()){volume=constrain(volume-16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
     if(M5.BtnC.wasHold()){volume=constrain(volume+16,0,255);M5.Speaker.setVolume(volume);prefs.putInt("volume",volume);if(page==3)draw();}
-    if(M5.BtnB.wasHold()){page=0;draw();}
+    if(M5.BtnB.wasHold()&&page!=0){page=0;draw();}
     if(page==2&&M5.BtnA.wasClicked())changeStation(-1);
     if(page==2&&M5.BtnC.wasClicked())changeStation(1);
     if(page==2&&M5.BtnB.wasClicked()&&!stations.empty()&&WiFi.status()==WL_CONNECTED){bool alreadyRadio=page==2;if(playing){stopRadio();radioStatus="Stopped";}else startRadio();page=2;if(alreadyRadio)drawRadioControls();else draw();}
