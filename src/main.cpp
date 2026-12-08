@@ -42,7 +42,14 @@ void monitorPCM(void*,const int16_t* data,size_t frames){
 int selected=0, page=0, top=0, volume=64;
 String radioStatus="Ready";
 struct MetaRequest {char station[128];};
-struct MetaResult {char station[128],title[128],artist[128];};
+struct MetaResult {char station[128],title[128],artist[128],art[128];};
+struct ArtRequest {char path[256];};
+struct ArtResult {char path[256];uint8_t* data;size_t size;};
+QueueHandle_t artRequests,artResults;
+String wantedArt,loadedArt;
+uint8_t* artData=nullptr;size_t artSize=0;
+void requestArt(const String& path){if(path==wantedArt)return;wantedArt=path;loadedArt="";free(artData);artData=nullptr;artSize=0;ArtRequest req={};path.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}
+void artTask(void*){ArtRequest req;for(;;){if(xQueueReceive(artRequests,&req,portMAX_DELAY)!=pdTRUE)continue;if(!req.path[0])continue;HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);h.useHTTP10(true);if(!h.begin(String(server)+req.path))continue;int code=h.GET(),n=h.getSize();if(code==200&&n>0&&n<=524288){uint8_t* p=(uint8_t*)ps_malloc(n);if(p){size_t got=h.getStream().readBytes(p,n);if(got==(size_t)n){ArtResult res={};strlcpy(res.path,req.path,sizeof(res.path));res.data=p;res.size=got;if(xQueueSend(artResults,&res,0)!=pdTRUE)free(p);}else free(p);}}h.end();}}
 QueueHandle_t metaRequests,metaResults;
 String songTitle,songArtist;
 String encoded(const String& name);
@@ -53,7 +60,7 @@ void metaTask(void*){
  HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);
  if(h.begin(String(server)+"/api/stations/"+encoded(String(req.station))+"/now")){
  if(h.GET()==200){JsonDocument doc;if(!deserializeJson(doc,h.getString())){
- strlcpy(res.title,doc["title"]|"",sizeof(res.title));strlcpy(res.artist,doc["artist"]|"",sizeof(res.artist));
+ strlcpy(res.title,doc["title"]|"",sizeof(res.title));strlcpy(res.artist,doc["artist"]|"",sizeof(res.artist));strlcpy(res.art,doc["artwork"]|"",sizeof(res.art));
  xQueueOverwrite(metaResults,&res);}}h.end();}
  }
 }
@@ -77,7 +84,7 @@ struct AudioCommand { bool play; char url[512]; };
 void stopRadio(){AudioCommand c={};xQueueOverwrite(audioCommands,&c);playing=false;}
 void startRadio(){
  if(stations.empty())return;
- songTitle="";songArtist="";MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);
+ songTitle="";songArtist="";requestArt("/api/logo/"+encoded(stations[selected]));MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);
  AudioCommand c={};c.play=true;
  String url=String(server)+"/api/stations/"+encoded(stations[selected])+"/stream?codec=mp3&bitrate=128";
  url.toCharArray(c.url,sizeof(c.url));xQueueOverwrite(audioCommands,&c);playing=true;audioState=1;radioStatus="Connecting";
@@ -172,6 +179,7 @@ void draw(){
     M5.Display.drawCircle(70,101,13,0x045F);
     M5.Display.fillCircle(70,101,3,fg());
     label(28,149,"GTA VI RADIO",1,fg());
+    if(artData&&artSize){if(loadedArt.startsWith("/api/artwork/"))M5.Display.drawJpg(artData,artSize,12,48,116,116,0,0,0.0f,0.0f);else M5.Display.drawPng(artData,artSize,12,48,116,116,0,0,0.0f,0.0f);}
     label(140,48,"LIVE RADIO",1,0x045F);
     String name=stations.empty()?"No stations":stations[selected];
     label(140,65,name.substring(0,14),2,fg());
@@ -246,6 +254,7 @@ void setup() {
   M5.Speaker.begin();
   output.setup();
   output.setMonitor(monitorPCM,nullptr);
+  artRequests=xQueueCreate(1,sizeof(ArtRequest));artResults=xQueueCreate(1,sizeof(ArtResult));xTaskCreatePinnedToCore(artTask,"artwork",8192,nullptr,1,nullptr,0);
   metaRequests=xQueueCreate(1,sizeof(MetaRequest));metaResults=xQueueCreate(1,sizeof(MetaResult));xTaskCreatePinnedToCore(metaTask,"metadata",8192,nullptr,1,nullptr,0);
   audioCommands=xQueueCreate(1,sizeof(AudioCommand));
   xTaskCreatePinnedToCore(audioTask,"radio",16384,nullptr,1,nullptr,1);
@@ -275,7 +284,7 @@ void loop() {
   if(WiFi.status()==WL_CONNECTED){
     if(!connected){connected=true;loadStations();screen("Wi-Fi connected");}
     started=millis();
-    static uint32_t lastMeta=0,lastViz=0;MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2)draw();}}
+    static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2)draw();}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path!=wantedArt){requestArt(path);if(page==2)draw();}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2)draw();}}
     if(playing&&!stations.empty()&&millis()-lastMeta>=5000){lastMeta=millis();MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);}
     if(page==2&&millis()-lastViz>=80){lastViz=millis();for(int i=0;i<8;i++){int h=playing?bands[i].load()*40/24:0;M5.Display.fillRect(12+i*37,172,29,40,darkTheme?0x1083:0xF79E);if(h)M5.Display.fillRect(12+i*37,212-h,29,h,0x045F);}}
     static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2)draw();}
