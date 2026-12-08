@@ -3,6 +3,12 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <ArduinoJson.h>
+#include <AudioFileSourceHTTPStream.h>
+#include <AudioFileSourceBuffer.h>
+#include <AudioGeneratorMP3.h>
+#include <AudioOutput.h>
+#include <esp_heap_caps.h>
 /*
   Streaming of sound data with Bluetooth to other Bluetooth device.
   We can build a list of available devices and connect to a specific one,
@@ -29,21 +35,35 @@ BluetoothA2DPSource a2dp_source;
 
 // The supported audio codec in ESP32 A2DP is SBC. SBC audio stream is encoded
 // from PCM data normally formatted as 44.1kHz sampling rate, two-channel 16-bit sample data
-static int16_t btToneSamples[100];
-static std::atomic<uint32_t> btCallbacks{0}, btFrames{0};
+static constexpr uint32_t ringSize=8192;
+static Frame* pcmRing=nullptr;
+static std::atomic<uint32_t> wr{0},rd{0},btCallbacks{0},btFrames{0},underruns{0};
 static std::atomic<int> btAudioState{-1};
-void audioStateChanged(esp_a2d_audio_state_t state, void*) { btAudioState.store((int)state); }
-int32_t get_data_frames(Frame *frame, int32_t frame_count) {
-    static unsigned pos=0;
-    for(int32_t i=0;i<frame_count;i++){
-        frame[i].channel1=btToneSamples[pos];
-        frame[i].channel2=btToneSamples[pos];
-        if(++pos==100)pos=0;
-    }
-    btCallbacks.fetch_add(1, std::memory_order_relaxed);
-    btFrames.fetch_add(frame_count, std::memory_order_relaxed);
-    return frame_count;
+static std::atomic<bool> prefilled{false};
+void audioStateChanged(esp_a2d_audio_state_t state,void*){btAudioState.store((int)state);}
+int32_t get_data_frames(Frame* frame,int32_t count){
+ uint32_t r=rd.load(std::memory_order_relaxed),w=wr.load(std::memory_order_acquire);
+ if(!prefilled.load()&&w-r>=4096)prefilled=true;
+ for(int32_t i=0;i<count;i++){
+  if(prefilled.load()&&r!=w){frame[i]=pcmRing[r&(ringSize-1)];++r;}
+  else{frame[i].channel1=frame[i].channel2=0;underruns.fetch_add(1,std::memory_order_relaxed);prefilled=false;}
+ }
+ rd.store(r,std::memory_order_release);
+ btCallbacks.fetch_add(1);btFrames.fetch_add(count);return count;
 }
+class RadioPcmOutput:public AudioOutput{
+ public:
+ bool begin() override{return true;}
+ bool stop() override{return true;}
+ bool SetRate(int hz) override{Serial.printf("MP3 rate=%d\n",hz);return hz==44100;}
+ bool ConsumeSample(int16_t sample[2]) override{
+  uint32_t w=wr.load(std::memory_order_relaxed);
+  if(w-rd.load(std::memory_order_acquire)>=ringSize)return false;
+  pcmRing[w&(ringSize-1)].channel1=sample[0];
+  pcmRing[w&(ringSize-1)].channel2=sample[1];
+  wr.store(w+1,std::memory_order_release);return true;
+ }
+};
 void connectionState(esp_a2d_connection_state_t state, void*) {
     Serial.printf("A2DP connection state: %d\n", (int)state);
 }
@@ -59,9 +79,10 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.10 - WiFi coexistence");
+  Serial.println("BT test 0.11 - MP3 radio");
 
-  for(unsigned i=0;i<100;i++) btToneSamples[i]=(int16_t)(12000.0*sin(2.0*PI*i/100.0));
+  pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  if(!pcmRing){Serial.println("PCM allocation failed");return;}
   a2dp_source.set_on_connection_state_changed(connectionState, nullptr);
   a2dp_source.set_on_audio_state_changed(audioStateChanged, nullptr);
   a2dp_source.set_ssid_callback(isValid);
@@ -83,30 +104,44 @@ void wifiTest(void*) {
   if(ssid.isEmpty()){Serial.println("WiFi: no saved radio credentials");vTaskDelete(nullptr);return;}
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid.c_str(),password.c_str());
-  for(;;){
-    if(WiFi.status()==WL_CONNECTED){
-      HTTPClient http;
-      http.setConnectTimeout(3000);
-      http.setTimeout(3000);
-      if(http.begin("http://192.168.8.8:8088/api/stations")){
-        int code=http.GET();
-        size_t bytes=0;
-        if(code==200){String body=http.getString();bytes=body.length();}
-        Serial.printf("WiFi HTTP: %d bytes=%u RSSI=%d\n",code,(unsigned)bytes,WiFi.RSSI());
-        http.end();
-      }
-    }else Serial.printf("WiFi status=%d\n",(int)WiFi.status());
-    vTaskDelay(pdMS_TO_TICKS(5000));
+  while(WiFi.status()!=WL_CONNECTED){Serial.printf("WiFi status=%d\n",(int)WiFi.status());vTaskDelay(pdMS_TO_TICKS(1000));}
+  String station;
+  {HTTPClient http;http.setTimeout(5000);
+   if(http.begin("http://192.168.8.8:8088/api/stations")&&http.GET()==200){
+    JsonDocument doc;if(!deserializeJson(doc,http.getString()))station=doc[0]["name"].as<String>();
+   }http.end();}
+  if(station.isEmpty()){Serial.println("No station found");vTaskDelete(nullptr);return;}
+  String encoded;const char* hex="0123456789ABCDEF";
+  for(unsigned i=0;i<station.length();i++){unsigned char c=station[i];if(isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~')encoded+=(char)c;else{encoded+='%';encoded+=hex[c>>4];encoded+=hex[c&15];}}
+  Serial.printf("Radio station: %s\n",station.c_str());
+  void* net=heap_caps_malloc(131072,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  void* codec=heap_caps_malloc(29192,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+  Serial.printf("Radio memory: net=%p codec=%p internal=%u largest=%u\n",net,codec,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+  if(net&&codec){
+   AudioFileSourceHTTPStream source;source.useHTTP10();
+   String url="http://192.168.8.8:8088/api/stations/"+encoded+"/stream?codec=mp3&bitrate=128";
+   if(source.open(url.c_str())){
+    AudioFileSourceBuffer buffered(&source,net,131072);
+    uint8_t dummy=0;buffered.read(&dummy,0);
+    uint32_t start=millis();while(buffered.getFillLevel()<65536&&millis()-start<5000){buffered.loop();vTaskDelay(1);}
+    RadioPcmOutput output;AudioGeneratorMP3 decoder(codec,29192);
+    if(decoder.begin(&buffered,&output)){
+     while(decoder.isRunning()){if(!decoder.loop())break;vTaskDelay(1);}
+     decoder.stop();
+    }
+    buffered.close();
+   }else Serial.println("Stream open failed");
   }
+  free(net);free(codec);Serial.println("Radio worker ended");vTaskDelete(nullptr);
 }
 void loop() {
   static bool wifiStarted=false;
-  if(!wifiStarted && btAudioState.load()==2){
+  if(pcmRing && !wifiStarted && btAudioState.load()==2){
     wifiStarted=true;
     if(xTaskCreatePinnedToCore(wifiTest,"wifi-test",8192,nullptr,1,nullptr,1)!=pdPASS)Serial.println("WiFi task creation failed");
   }
   // to prevent watchdog in release > 1.0.6
   static uint32_t last=0;
-  if(millis()-last>=1000){last=millis();Serial.printf("Audio state=%d callbacks/s=%lu frames/s=%lu\n",btAudioState.load(),(unsigned long)btCallbacks.exchange(0),(unsigned long)btFrames.exchange(0));}
+  if(millis()-last>=1000){last=millis();Serial.printf("PCM fill=%u silence/s=%u internal=%u\n",(unsigned)(wr.load()-rd.load()),(unsigned)underruns.exchange(0),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));Serial.printf("Audio state=%d callbacks/s=%lu frames/s=%lu\n",btAudioState.load(),(unsigned long)btCallbacks.exchange(0),(unsigned long)btFrames.exchange(0));}
   delay(10);
 }
