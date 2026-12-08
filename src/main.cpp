@@ -307,13 +307,29 @@ void serviceListLogos(){
   if(xQueueSend(logoRequests,&req,0)==pdTRUE){l.requested=millis();last=millis();}return;
  }}
 }
+M5Canvas homeNowCanvas(&M5.Display);
+void drawHomeNow(){
+ if(!homeNowCanvas.getBuffer()){homeNowCanvas.setColorDepth(16);if(!homeNowCanvas.createSprite(144,80))return;}
+ homeNowCanvas.fillSprite(darkTheme?0x1083:0xF79E);
+ homeNowCanvas.fillRoundRect(0,0,144,80,10,panel());
+ auto line=[](int y,String v,float size,uint16_t color){
+  homeNowCanvas.setTextSize(size);homeNowCanvas.setTextColor(color);
+  if(homeNowCanvas.textWidth(v)>124){while(v.length()&&homeNowCanvas.textWidth(v+"...")>124)v.remove(v.length()-1);v+="...";}
+  homeNowCanvas.setCursor(10,y);homeNowCanvas.print(v);
+ };
+ line(8,"Now Playing",1.5f,fg());
+ line(27,stations.empty()?"No station":stations[constrain(selected,0,(int)stations.size()-1)],1,0x045F);
+ line(43,songTitle.length()?songTitle:radioStatus,1,fg());
+ line(59,songArtist,1,fg());
+ homeNowCanvas.pushSprite(164,48);
+}
 void draw(){
   M5.Display.fillScreen(darkTheme?0x1083:0xF79E);
   label(12,10,"GTA VI Radio",2,fg());statusIcons();
   M5.Display.drawFastHLine(12,35,296,0x045F);
   if(page==0){
     tile(12,48,144,80,"Radio",String(stations.size())+" stations");
-    tile(164,48,144,80,"Now Playing",radioStatus);
+    drawHomeNow();
     tile(12,136,144,80,"Settings","Appearance / audio");
     
   }else if(page==1){
@@ -432,7 +448,7 @@ void serviceVolume(){
   else if(now-volumeRepeat>=160){direction=volumeDirection;volumeRepeat=now;}
  }
  if(direction){int next=constrain(volume+direction*8,0,255);if(next!=volume){volume=next;M5.Speaker.setVolume(volume);volumeDirty=true;}volumeChanged=now;if(!volumeOverlay){if(!volumeUnderlay)volumeUnderlay=(uint16_t*)ps_malloc(196*60*2);if(volumeUnderlay){M5.Display.readRect(62,90,196,60,volumeUnderlay);volumePage=page;paintedVolume=-1;volumeOverlay=true;}}}
- if(volumeOverlay&&(volumePage!=page||(!volumeDirection&&now-volumeChanged>=1300))){volumeOverlay=false;if(volumePage==page&&volumeUnderlay){M5.Display.pushImage(62,90,196,60,volumeUnderlay);if(page==2){drawRadioArt();drawRadioMeta();drawRadioControls();}else if(page==3){tile(12,96,144,48,"Vol -",String(volume));tile(164,96,144,48,"Vol +",String(volume));}}paintedVolume=-1;}
+ if(volumeOverlay&&(volumePage!=page||(!volumeDirection&&now-volumeChanged>=1300))){volumeOverlay=false;if(volumePage==page&&volumeUnderlay){M5.Display.pushImage(62,90,196,60,volumeUnderlay);if(page==2){drawRadioArt();drawRadioMeta();drawRadioControls();}else if(page==0){drawHomeNow();}else if(page==3){tile(12,96,144,48,"Vol -",String(volume));tile(164,96,144,48,"Vol +",String(volume));}}paintedVolume=-1;}
  if(volumeDirty&&!volumeOverlay&&!playing){prefs.putInt("volume",volume);volumeDirty=false;}
 }
 void loop() {
@@ -451,10 +467,10 @@ void loop() {
   if(WiFi.status()==WL_CONNECTED){
     if(!connected){connected=true;loadStations();draw();}
     started=millis();
-    static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2&&!volumeOverlay)drawRadioArt();}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path+(path.startsWith("/api/artwork/")?"?size=160":"?size=128")!=wantedArt){requestArt(path);}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2&&!volumeOverlay)drawRadioMeta();}}
+    static uint32_t lastMeta=0,lastViz=0,lastArtRetry=0;ArtResult ar;if(xQueueReceive(artResults,&ar,0)==pdTRUE){if(wantedArt==ar.path){free(artData);artData=ar.data;artSize=ar.size;loadedArt=ar.path;if(page==2&&!volumeOverlay)drawRadioArt();}else free(ar.data);}if(playing&&!artData&&wantedArt.length()&&millis()-lastArtRetry>10000){lastArtRetry=millis();ArtRequest req={};wantedArt.toCharArray(req.path,sizeof(req.path));xQueueOverwrite(artRequests,&req);}MetaResult res;if(xQueueReceive(metaResults,&res,0)==pdTRUE&&!stations.empty()&&stations[selected]==res.station){String path=res.art[0]?String(res.art):"/api/logo/"+encoded(stations[selected]);if(path+(path.startsWith("/api/artwork/")?"?size=160":"?size=128")!=wantedArt){requestArt(path);}if(songTitle!=res.title||songArtist!=res.artist){songTitle=res.title;songArtist=res.artist;if(page==2&&!volumeOverlay)drawRadioMeta();else if(page==0&&!volumeOverlay)drawHomeNow();}}
     if(playing&&!stations.empty()&&millis()-lastMeta>=5000){lastMeta=millis();MetaRequest req={};stations[selected].toCharArray(req.station,sizeof(req.station));xQueueOverwrite(metaRequests,&req);}
     if(page==2&&millis()-lastViz>=80){lastViz=millis();for(int i=0;i<8;i++){int h=playing?bands[i].load()*40/24:0;M5.Display.fillRect(12+i*37,172,29,40,darkTheme?0x1083:0xF79E);if(h)M5.Display.fillRect(12+i*37,212-h,29,h,0x045F);}}
-    static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2&&!volumeOverlay)drawRadioControls();}
+    static int lastState=-1; int state=audioState; if(state!=lastState){lastState=state;if(state==2)radioStatus="Playing";else if(state==3){playing=false;radioStatus="Stream failed";}if(page==2&&!volumeOverlay)drawRadioControls();else if(page==0&&!volumeOverlay)drawHomeNow();}
   }else{
     if(connected){connected=false;stopRadio();radioStatus="Disconnected";if(page==0||page==2||page==6)draw();}
     if(ssid.length()&&!scanning&&millis()-started>20000){started=millis();WiFi.reconnect();}
