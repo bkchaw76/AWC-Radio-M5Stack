@@ -209,7 +209,7 @@ struct BtDevice {char name[64];uint8_t mac[6];};
 BtDevice btDevices[12]={};
 int btCount=0,btTop=0;
 portMUX_TYPE btLock=portMUX_INITIALIZER_UNLOCKED;
-std::atomic<bool> btStarted{false},btSelect{false};
+std::atomic<bool> radioBtStarted{false},btSelect{false};
 uint8_t btChosen[6]={};
 bool btDiscover(const char* name,esp_bd_addr_t mac,int){
  bool match=false;
@@ -231,9 +231,9 @@ void btTestTask(void*){
  vTaskDelete(nullptr);
 }
 void startBtScan(){
- if(playing||btStarted.exchange(true))return;
+ if(playing||radioBtStarted.exchange(true))return;
  bluetoothStatus=1;
- if(xTaskCreatePinnedToCore(btTestTask,"bt-test",8192,nullptr,1,nullptr,0)!=pdPASS){btStarted=false;bluetoothStatus=0;}
+ if(xTaskCreatePinnedToCore(btTestTask,"bt-test",8192,nullptr,1,nullptr,0)!=pdPASS){radioBtStarted=false;bluetoothStatus=0;}
 }
 void serviceBluetoothTest(){}
 void statusIcons(bool force=false){
@@ -426,7 +426,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.2";
+static const char* firmwareVersion="v1.0.0-beta.3";
 void settingsRow(int y,const String& name,const String& value){
  M5.Display.fillRoundRect(12,y,296,29,6,panel());
  M5.Display.fillRoundRect(19,y+7,4,15,2,0x045F);
@@ -448,14 +448,14 @@ void draw(){
     drawRadioArt();drawRadioMeta();drawRadioControls();
   }else if(page==3){
     settingsRow(43,"Wi-Fi",WiFi.status()==WL_CONNECTED?"Connected":"Offline");
-    settingsRow(76,"Bluetooth",bluetoothStatus==2?"Connected":btStarted?"Scanning":"Off");
+    settingsRow(76,"Bluetooth",bluetoothStatus==2?"Connected":radioBtStarted?"Scanning":"Off");
     settingsRow(109,"Appearance",darkTheme?"Dark":"Light");
     settingsRow(142,"Audio",String(volume*100/255)+"%");
     settingsRow(175,"Storage",String(cacheUsed.load()/1024)+" KB");
     label(12,218,"Back",2,fg());label(180,222,firmwareVersion,1,fg());
   }else if(page==10){
     label(12,44,"Bluetooth (test)",2,fg());
-    label(12,65,playing?"Stop radio before scanning":bluetoothStatus==2?"Connected - silent test":btStarted?"Discovering devices":"Tap Scan to begin",1,fg());
+    label(12,65,playing?"Stop radio before scanning":bluetoothStatus==2?"Connected - silent test":radioBtStarted?"Discovering devices":"Tap Scan to begin",1,fg());
     BtDevice snapshot[12];int n;
     portENTER_CRITICAL(&btLock);n=btCount;memcpy(snapshot,btDevices,sizeof(snapshot));portEXIT_CRITICAL(&btLock);
     for(int j=0;j<3&&btTop+j<n;j++){int y=83+j*34;M5.Display.fillRoundRect(12,y,296,30,5,panel());label(20,y+7,String(snapshot[btTop+j].name).substring(0,26),2,fg());}
