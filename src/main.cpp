@@ -7,22 +7,30 @@ Preferences prefs;
 WebServer web(80);
 String ssid, password;
 bool setupMode = false;
+bool darkTheme = true;
+String currentStatus;
 unsigned long started = 0;
 
 void screen(const String& status) {
-  M5.Display.fillScreen(TFT_BLACK);
+  currentStatus = status;
+  M5.Display.fillScreen(darkTheme ? 0x1083 : 0xF79E);
+  M5.Display.setTextColor(darkTheme ? TFT_WHITE : TFT_BLACK);
+  M5.Display.fillRoundRect(8, 8, 304, 36, 8, 0x045F);
   M5.Display.setTextColor(TFT_WHITE);
   M5.Display.setTextSize(2);
   M5.Display.setCursor(12, 15);
   M5.Display.println("GTA VI Radio v0.4");
+  M5.Display.setTextColor(darkTheme ? TFT_WHITE : TFT_BLACK);
   M5.Display.setCursor(12, 65);
   M5.Display.println(status);
-  M5.Display.setCursor(12, 140);
+  M5.Display.setCursor(12, 105);
   M5.Display.println(setupMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString());
-  M5.Display.setCursor(12, 210);
+  M5.Display.setCursor(12, 160);
   M5.Display.println("Hold A: Wi-Fi setup");
   M5.Display.setCursor(12, 185);
   M5.Display.println("B: Speaker test");
+  M5.Display.setCursor(12, 210);
+  M5.Display.println(darkTheme ? "C: Light mode" : "C: Dark mode");
 }
 
 void portal() {
@@ -64,6 +72,7 @@ void setup() {
   M5.Speaker.tone(880, 150);
   Serial.begin(115200);
   prefs.begin("awc-radio",false);
+  darkTheme = prefs.getBool("darkTheme", true);
   ssid=prefs.getString("ssid","");
   password=prefs.getString("password","");
   if (ssid.isEmpty()) { portal(); return; }
@@ -75,6 +84,12 @@ void setup() {
 
 void loop() {
   M5.update();
+  if (M5.BtnC.wasPressed()) {
+    darkTheme = !darkTheme;
+    prefs.putBool("darkTheme", darkTheme);
+    String status = currentStatus;
+    screen(status);
+  }
   if (M5.BtnB.wasPressed()) M5.Speaker.tone(660, 250);
   if (M5.BtnA.wasHold() && !setupMode) { portal(); }
   if (setupMode) { web.handleClient(); delay(10); return; }
