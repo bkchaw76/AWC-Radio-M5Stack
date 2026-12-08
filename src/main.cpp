@@ -97,7 +97,14 @@ void metaTask(void*){
  HTTPClient h;h.setTimeout(2500);h.setConnectTimeout(2000);
  if(h.begin(String(server)+"/api/stations/"+encoded(String(req.station))+"/now")){
  if(h.GET()==200){JsonDocument doc;if(!deserializeJson(doc,h.getString())){
- strlcpy(res.title,doc["title"]|"",sizeof(res.title));strlcpy(res.artist,doc["artist"]|"",sizeof(res.artist));strlcpy(res.art,doc["artwork"]|"",sizeof(res.art));
+ String kind=doc["kind"]|"song";kind.toLowerCase();
+ if(kind=="song"||kind.isEmpty()){
+  strlcpy(res.title,doc["title"]|"",sizeof(res.title));strlcpy(res.artist,doc["artist"]|"",sizeof(res.artist));strlcpy(res.art,doc["artwork"]|"",sizeof(res.art));
+ }else{
+  String category=kind=="jingles"||kind=="jingle"?"Jingles":kind=="ads"||kind=="ad"?"Advertisement":kind=="talk"?"Talk":kind=="news"?"News":kind=="dj"?"DJ":kind;
+  if(category.length())category[0]=toupper((unsigned char)category[0]);
+  strlcpy(res.title,category.c_str(),sizeof(res.title));
+ }
  xQueueOverwrite(metaResults,&res);}}h.end();}
  }
 }
