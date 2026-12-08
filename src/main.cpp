@@ -47,7 +47,7 @@ class RoutedOutput:public AudioOutputM5Speaker{
  using AudioOutputM5Speaker::AudioOutputM5Speaker;
  int16_t btMonitor[1024];size_t btMonitorIndex=0;
  bool ConsumeSample(int16_t sample[2]) override{
-  if(!btReady.load()||getRate()!=44100){btPlaying=false;if(radioBluetoothOnly.load()){vTaskDelay(1);return false;}return AudioOutputM5Speaker::ConsumeSample(sample);}
+  if(!btReady.load()||getRate()!=44100){btPlaying=false;if(radioBluetoothOnly.load())return false;return AudioOutputM5Speaker::ConsumeSample(sample);}
   uint32_t w=btWrite.load();if(w-btRead.load(std::memory_order_acquire)>=btRingSize)return false;
   btPlaying=true;int v=btVolume.load();
   btRing[w&(btRingSize-1)].channel1=(int32_t)sample[0]*v/255;
@@ -172,31 +172,29 @@ void startRadio(){
  String url=String(server)+"/api/stations/"+encoded(stations[selected])+"/stream?codec=mp3&bitrate=128";
  url.toCharArray(c.url,sizeof(c.url));xQueueOverwrite(audioCommands,&c);playing=true;audioState=1;radioStatus="Connecting";
 }
-void audioTask(void*){
+void audioStep(){
  AudioCommand c;
- uint32_t frames=0, lastLog=0; unsigned minFill=networkSize,lowSamples=0;
- for(;;){
-  vTaskDelay(1);
+ static uint32_t frames=0, lastLog=0; static unsigned minFill=networkSize,lowSamples=0;
   if(xQueueReceive(audioCommands,&c,0)==pdTRUE){
    stopAudio();audioBufferLevel=0;minFill=networkSize;lowSamples=0;audioState=c.play?1:0;
    if(c.play){
     audioState=1;
-    if(!networkMemory||!codecMemory){audioState=3;continue;}
+    if(!networkMemory||!codecMemory){audioState=3;return;}
     Serial.println("Radio: opening HTTP stream");
     source=new(std::nothrow) AudioFileSourceHTTPStream();
-    if(!source){audioState=3;continue;}
+    if(!source){audioState=3;return;}
     source->useHTTP10(); // Request close-delimited MP3, not HTTP/1.1 chunk framing.
-    if(!source->open(c.url)){Serial.println("Radio: HTTP open failed");stopAudio();audioState=3;continue;}
+    if(!source->open(c.url)){Serial.println("Radio: HTTP open failed");stopAudio();audioState=3;return;}
     buffered=new(std::nothrow) AudioFileSourceBuffer(source,networkMemory,networkSize);
-    if(!buffered){stopAudio();audioState=3;continue;}
+    if(!buffered){stopAudio();audioState=3;return;}
     uint8_t dummy=0;buffered->read(&dummy,0);
     uint32_t start=millis();
     while(buffered->getFillLevel()<networkSize/2 && millis()-start<5000 && !uxQueueMessagesWaiting(audioCommands)){
       buffered->loop();vTaskDelay(1);
     }
-    if(uxQueueMessagesWaiting(audioCommands))continue;
+    if(uxQueueMessagesWaiting(audioCommands))return;
     decoder=new(std::nothrow) AudioGeneratorMP3(codecMemory,codecSize);
-    if(!decoder){stopAudio();audioState=3;continue;}
+    if(!decoder){stopAudio();audioState=3;return;}
     frames=output.getFrames();
     if(!decoder->begin(buffered,&output)){Serial.println("Radio: MP3 begin failed");stopAudio();audioState=3;}
    }
@@ -207,8 +205,8 @@ void audioTask(void*){
    if(!decoder->loop()){stopAudio();if(!uxQueueMessagesWaiting(audioCommands))audioState=3;}
    else if(output.getFrames()!=frames)audioState=2;
   }
- }
 }
+void audioTask(void*){for(;;){audioStep();vTaskDelay(1);}}
 Preferences prefs;
 
 String ssid, password;
@@ -289,11 +287,9 @@ void startBtScan(){
  Preferences boot;boot.begin("bt-boot",false);boot.putBool("once",true);boot.end();ESP.restart();
 }
 void serviceBluetoothTest(){
- static bool workerStarted=false;
- if(!radioBluetoothOnly.load()||workerStarted||!btReady.load())return;
- btDiag("paired before radio worker");
- static uint32_t lastAttempt=0;if(millis()-lastAttempt<2000)return;lastAttempt=millis();
- if(xTaskCreatePinnedToCore(audioTask,"radio",8192,nullptr,2,nullptr,1)==pdPASS){workerStarted=true;radioWorkerReady=true;btDiag("paired after radio worker");}
+ if(!radioBluetoothOnly.load())return;
+ if(btReady.load()&&!radioWorkerReady.exchange(true))btDiag("BT audio using application loop");
+ audioStep();
 }
 void statusIcons(bool force=false){
  static M5Canvas wifi(&M5.Display),battery(&M5.Display),percent(&M5.Display),bt(&M5.Display);
@@ -486,7 +482,7 @@ void drawHomeNow(){
  line(59,songArtist,1,fg());
  homeNowCanvas.pushSprite(164,48);
 }
-static const char* firmwareVersion="v1.0.0-beta.18";
+static const char* firmwareVersion="v1.0.0-beta.19";
 void settingsIcon(int i,int x,int y){
  auto &d=M5.Display;uint16_t c=0x045F;
  switch(i){
