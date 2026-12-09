@@ -6,7 +6,7 @@
 #include "AudioTools.h"
 #include "AudioTools/Communication/AudioHttp.h"
 #include "AudioTools/AudioCodecs/CodecAACHelix.h"
-#include "AudioTools/Communication/A2DPStream.h"
+#include "PcmOutput.h"
 
 // URLStream uses Client::connect(host, port); bound that actual socket attempt.
 class BoundedWiFiClient : public WiFiClient {
@@ -31,7 +31,7 @@ static URLStream* urlPtr=nullptr;
 static BufferedStream* bufferedPtr=nullptr;
 static AACDecoderHelix* aacPtr=nullptr;
 static EncodedAudioStream* decoderPtr=nullptr;
-static A2DPStream* a2dpPtr=nullptr;
+static PcmOutput* a2dpPtr=nullptr;
 static int volumePercent=100;
 static int heldButton=-1;
 static uint32_t holdStart=0,lastVolumeStep=0,lastTouchPoll=0;
@@ -120,6 +120,7 @@ static void mem(const char* stage){
 
 }
 static bool openStream(){
+ a2dpPtr->clear();
  deadSocketPending=false;
  deadSocketSinceMs=0;
  streamActive=false;
@@ -150,7 +151,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8 - AAC-LC 128kbps - PCM diagnostics");
+ Serial.println("AudioTools AAC experiment 02.9 - AAC-LC 128kbps - PSRAM PCM");
 
  mem("setup entry");
  Preferences p;
@@ -167,13 +168,11 @@ void setup(){
  WiFi.setSleep(true);
  mem("WiFi connected (modem sleep enabled)");
  mem("before A2DP constructor");
- static A2DPStream a2dp;
+ static PcmOutput a2dp;
+ if(!a2dp.allocate()){Serial.println("[PCM] PSRAM allocation failed");return;}
+ Serial.println("[PCM] PSRAM verified: 262144 bytes, prefill=196608");
  mem("after A2DP constructor");
- auto cfg=a2dp.defaultConfig(TX_MODE);
- cfg.name="VAPPEBY Portable";
- cfg.wait_for_connection=true;
- cfg.auto_reconnect=true;
- cfg.tx_write_timeout_ms=1000;
+ a2dp.source().set_auto_reconnect(true);
  mem("before URLStream constructor");
  static BoundedWiFiClient httpClient;
  httpClientPtr=&httpClient;
@@ -192,7 +191,7 @@ void setup(){
  url.setPowerSave(true);
  a2dp.source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
  mem("before A2DP begin");
- if(!a2dp.begin(cfg)){Serial.println("[A2DP] begin failed");return;}
+ a2dp.start(true);
  mem("after A2DP begin");
  WiFi.setSleep(true);
  Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
@@ -221,6 +220,7 @@ void loop(){
    btWasConnected=btConnected;
    Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
    if(!btConnected){
+     a2dpPtr->clear();
      ++btLosses;btDownSince=millis();btRestartAttempted=false;
      deadSocketPending=false;
      streamActive=false;
@@ -245,10 +245,8 @@ void loop(){
    a2dpPtr->clear();
    source.set_reset_ble(false);
    source.set_auto_reconnect(peer);
-   auto cfg=a2dpPtr->defaultConfig(TX_MODE);
-   cfg.name="VAPPEBY Portable";cfg.wait_for_connection=false;cfg.auto_reconnect=true;cfg.tx_write_timeout_ms=1000;
-   bool ok=a2dpPtr->begin(cfg);
-   Serial.printf("[BT RECOVERY] begin returned=%d\n",ok);
+   a2dpPtr->start(false);
+   Serial.println("[BT RECOVERY] start requested");
    mem("after BT restart");
  }
  if(btConnected && streamActive){
@@ -256,7 +254,7 @@ void loop(){
    size_t n=copier->copy();
    uint32_t copyMs=millis()-copyStart;
    if(copyMs>maxCopyMs)maxCopyMs=copyMs;
-   if(copyMs>=200 && readMedia().state==ESP_A2D_AUDIO_STATE_STARTED){
+   if(copyMs>=80 && readMedia().state==ESP_A2D_AUDIO_STATE_STARTED){
      ++microStalls;
      Serial.printf("[STALL] copy_ms=%u bytes=%u RSSI=%d uptime=%u\n",(unsigned)copyMs,(unsigned)n,WiFi.RSSI(),(unsigned)millis());
    }
@@ -308,8 +306,8 @@ void loop(){
  if(now-lastLogMs>=5000){
    Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState),(unsigned)recoveries,(unsigned)now);
    Serial.printf("[BT STAT] losses=%u restarts=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)btRestarts,(unsigned)maxCopyMs,(unsigned)microStalls);
-   auto pcm=audio_tools::awc_pcm_snapshot();
-   Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",(unsigned)a2dpPtr->buffer().available(),(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
+   auto pcm=a2dpPtr->snapshot();
+   Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u prefill_calls=%u\n",(unsigned)a2dpPtr->fill(),(unsigned)PcmOutput::capacity,pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped,(unsigned)pcm.prefill_calls);
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;mem("runtime");
  }
  delay(btConnected?1:100);
