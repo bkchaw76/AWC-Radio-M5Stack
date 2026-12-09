@@ -26,9 +26,9 @@ static bool btRestartAttempted=false;
 static constexpr uint32_t DEAD_SOCKET_DEBOUNCE_MS=500;
 static uint32_t deadSocketSinceMs=0;
 static bool deadSocketPending=false;
-static StreamCopy* copier=nullptr;
+
 static URLStream* urlPtr=nullptr;
-static BufferedStream* bufferedPtr=nullptr;
+
 static AACDecoderHelix* aacPtr=nullptr;
 static EncodedAudioStream* decoderPtr=nullptr;
 static PcmOutput* a2dpPtr=nullptr;
@@ -119,39 +119,59 @@ static void mem(const char* stage){
  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
 
 }
-static bool openStream(){
- a2dpPtr->clear();
- deadSocketPending=false;
- deadSocketSinceMs=0;
- streamActive=false;
- urlPtr->end();
- bufferedPtr->clear();
- if(codecStarted){aacPtr->end();codecStarted=false;}
- WiFi.setSleep(true);
- urlPtr->setPowerSave(true);
- urlPtr->setConnectionClose(true);
- uint32_t attempt=millis();
- bool opened=urlPtr->begin(STREAM_URL,"*/*");
- Serial.printf("[STREAM] Open took %u ms\n",(unsigned)(millis()-attempt));
- if(!opened){
-   Serial.println("[STREAM] URL begin failed");
-   urlPtr->end();
-   return false;
+// HTTP task exclusively owns URLStream and socket. Consumer owns decoder.
+static constexpr uint32_t NET_CAP=262144;
+static uint8_t* netData=nullptr;
+static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0};
+static std::atomic<bool> netWanted{false},netOnline{false},netBoundary{false};
+static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std::memory_order_relaxed);}
+static void networkTask(void*){
+ uint8_t chunk[1024];
+ bool opened=false;
+ uint32_t last=0,window=0,received=0,retry=0;
+ for(;;){
+   uint32_t now=millis();
+   if(!netWanted.load()){
+     if(opened){urlPtr->end();opened=false;netOnline=false;netBoundary=true;}
+     delay(20);continue;
+   }
+   if(!opened){
+     if(netBoundary.load() || now-retry<500){delay(10);continue;}
+     if(WiFi.status()!=WL_CONNECTED){WiFi.reconnect();retry=now;delay(100);continue;}
+     opened=urlPtr->begin(STREAM_URL,"*/*");
+     netOnline=opened;last=window=millis();received=0;retry=last;
+     Serial.printf("[NET] open=%d\n",opened);
+     if(!opened){urlPtr->end();delay(500);}
+     continue;
+   }
+   uint32_t h=nh.load(std::memory_order_relaxed),free=NET_CAP-(h-nt.load(std::memory_order_acquire));
+   if(free<sizeof(chunk)){last=window=now;received=0;delay(5);continue;}
+   int avail=urlPtr->available();
+   size_t n=avail>0?urlPtr->readBytes(chunk,min((size_t)avail,sizeof(chunk))):0;
+   now=millis();
+   if(n){
+     uint32_t pos=h&(NET_CAP-1),first=min((uint32_t)n,NET_CAP-pos);
+     memcpy(netData+pos,chunk,first);memcpy(netData,chunk+first,n-first);
+     nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);received+=n;last=now;
+   }
+   bool slow=now-window>=5000 && received<40000;
+   bool dead=!n && !httpClientPtr->connected();
+   if(dead || now-last>=2500 || slow || WiFi.status()!=WL_CONNECTED){
+     Serial.printf("[NET RECOVERY] dead=%d slow=%d bytes=%u fill=%u\n",dead,slow,(unsigned)received,(unsigned)netFill());
+     urlPtr->end();opened=false;netOnline=false;netRecoveries.fetch_add(1);netBoundary=true;retry=millis();
+   }else if(now-window>=5000){window=now;received=0;}
+   delay(n?1:5);
  }
- // Initialize the wrapper once; later restart only its codec.
- bool ok=wrapperStarted ? aacPtr->begin() : decoderPtr->begin();
- if(!ok){Serial.println("[STREAM] Decoder begin failed");urlPtr->end();aacPtr->end();return false;}
- wrapperStarted=true;
- codecStarted=true;
- streamActive=true;
- lastAudioMs=millis();
- Serial.println("[STREAM] Active");
- return true;
+}
+static bool resetCodec(){
+ if(codecStarted){aacPtr->end();codecStarted=false;}
+ bool ok=wrapperStarted?aacPtr->begin():decoderPtr->begin();
+ wrapperStarted=wrapperStarted||ok;codecStarted=ok;return ok;
 }
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.9 - AAC-LC 128kbps - PSRAM PCM");
+ Serial.println("AudioTools AAC experiment 02.10 - AAC-LC 128kbps - independent HTTP reader");
 
  mem("setup entry");
  Preferences p;
@@ -170,7 +190,7 @@ void setup(){
  mem("before A2DP constructor");
  static PcmOutput a2dp;
  if(!a2dp.allocate()){Serial.println("[PCM] PSRAM allocation failed");return;}
- Serial.println("[PCM] PSRAM verified: 262144 bytes, prefill=196608");
+ Serial.println("[PCM] PSRAM verified: 262144 bytes, prefill=65536");
  mem("after A2DP constructor");
  a2dp.source().set_auto_reconnect(true);
  mem("before URLStream constructor");
@@ -184,11 +204,11 @@ void setup(){
  mem("after Helix constructor");
  static EncodedAudioStream decoder(&a2dp,&aac);
  mem("after decoder constructor");
- static BufferedStream buffered(65536,url);
- mem("after 64KiB buffer constructor");
- static StreamCopy copy(decoder,buffered);
- mem("after copier constructor");
+ netData=(uint8_t*)heap_caps_malloc(NET_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+ if(!netData || !esp_ptr_external_ram(netData)){Serial.println("[NET] PSRAM allocation failed");return;}
+ Serial.println("[NET] PSRAM verified: 262144 bytes");
  url.setPowerSave(true);
+ url.setConnectionClose(true);
  a2dp.source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
  mem("before A2DP begin");
  a2dp.start(true);
@@ -196,7 +216,6 @@ void setup(){
  WiFi.setSleep(true);
  Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
  urlPtr=&url;
- bufferedPtr=&buffered;
  aacPtr=&aac;
  decoderPtr=&decoder;
  a2dpPtr=&a2dp;
@@ -204,15 +223,14 @@ void setup(){
  Wire.begin(21,22,100000);
  Wire.setTimeOut(20);
  Serial.println("[VOLUME] 100% - hold A/C to adjust");
- copier=&copy;
- sampleMedia();
- if(a2dpPtr->isConnected())openStream();
- sampleMedia();
- lastRetryMs=lastLogMs=millis();
- mem("after stream begin");
+ if(!resetCodec()){Serial.println("[AAC] decoder init failed");return;}
+ if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){Serial.println("[NET] task creation failed");return;}
+ netWanted=true;
+ lastLogMs=millis();
+ mem("after network task");
 }
 void loop(){
- if(!a2dpPtr || !copier){delay(100);return;}
+ if(!a2dpPtr || !codecStarted){delay(100);return;}
  serviceVolume();
  sampleMedia();
  bool btConnected=a2dpPtr->isConnected();
@@ -222,15 +240,10 @@ void loop(){
    if(!btConnected){
      a2dpPtr->clear();
      ++btLosses;btDownSince=millis();btRestartAttempted=false;
-     deadSocketPending=false;
-     streamActive=false;
-     urlPtr->end();
-     bufferedPtr->clear();
-     if(codecStarted){aacPtr->end();codecStarted=false;}
+     netWanted=false;
    }else{
      btRestartAttempted=false;
-     lastAudioMs=millis();
-     lastRetryMs=millis()-3000;
+     netWanted=true;
    }
  }
  if(!btConnected && !btRestartAttempted && millis()-btDownSince>=30000){
@@ -249,62 +262,34 @@ void loop(){
    Serial.println("[BT RECOVERY] start requested");
    mem("after BT restart");
  }
- if(btConnected && streamActive){
-   uint32_t copyStart=millis();
-   size_t n=copier->copy();
-   uint32_t copyMs=millis()-copyStart;
-   if(copyMs>maxCopyMs)maxCopyMs=copyMs;
-   if(copyMs>=80 && readMedia().state==ESP_A2D_AUDIO_STATE_STARTED){
-     ++microStalls;
-     Serial.printf("[STALL] copy_ms=%u bytes=%u RSSI=%d uptime=%u\n",(unsigned)copyMs,(unsigned)n,WiFi.RSSI(),(unsigned)millis());
-   }
-   serviceVolume();
-   sampleMedia();
-   uint32_t now=millis();
-   if(n){bytesCopied+=n;lastAudioMs=now;deadSocketPending=false;}
-   auto wifi=WiFi.status();
-   const char* reason=nullptr;
-   int tcp=-1,avail=-1;
-   uint32_t deadMs=0;
-   if(wifi!=WL_CONNECTED){
-     reason="wifi_down";
-   }else if(!n){
-     tcp=httpClientPtr->connected();
-     avail=bufferedPtr->available();
-     if(!tcp && avail==0){
-       if(!deadSocketPending){deadSocketPending=true;deadSocketSinceMs=now;}
-       deadMs=now-deadSocketSinceMs;
-       if(deadMs>=DEAD_SOCKET_DEBOUNCE_MS)reason="dead_socket";
-     }else{
-       deadSocketPending=false;
-     }
-     if(!reason && !deadSocketPending && now-lastAudioMs>=5000)reason="copy_timeout";
-   }
-   if(reason){
-     if(tcp<0)tcp=httpClientPtr->connected();
-     if(avail<0)avail=bufferedPtr->available();
-     Serial.printf("[RECOVERY] reason=%s wifi=%d tcp=%d avail=%d idle_ms=%u dead_ms=%u media=%s count=%u uptime=%u\n",
-       reason,(int)wifi,tcp,avail,(unsigned)(now-lastAudioMs),(unsigned)deadMs,
-       mediaName(readMedia().state),(unsigned)++recoveries,(unsigned)now);
-     streamActive=false;
-     deadSocketPending=false;
-     urlPtr->end();
-     lastRetryMs=now-3000;
-   }
- }else if(btConnected && millis()-lastRetryMs>=3000){
-   if(WiFi.status()!=WL_CONNECTED){
-     Serial.println("[RECOVERY] Reconnecting WiFi");
-     WiFi.reconnect();
-   }else{
-     Serial.println("[RECOVERY] Reopening AAC stream");
-     openStream();
-   }
-   lastRetryMs=millis();
+ // Drain old compressed bytes before acknowledging a connection boundary.
+ if(!btConnected && netBoundary.load()){
+   nt.store(nh.load(std::memory_order_acquire),std::memory_order_release);
+   resetCodec();netBoundary=false;
  }
+ if(btConnected){
+   uint32_t available=netFill();
+   if(available && a2dpPtr->fill()<=PcmOutput::capacity-65536){
+     uint8_t chunk[512];
+     uint32_t t=nt.load(std::memory_order_relaxed),n=min(available,(uint32_t)sizeof(chunk));
+     uint32_t pos=t&(NET_CAP-1),first=min(n,NET_CAP-pos);
+     memcpy(chunk,netData+pos,first);memcpy(chunk+first,netData,n-first);
+     uint32_t start=millis();
+     decoderPtr->write(chunk,n);
+     nt.store(t+n,std::memory_order_release);bytesCopied+=n;
+     uint32_t elapsed=millis()-start;
+     if(elapsed>maxCopyMs)maxCopyMs=elapsed;
+     if(elapsed>=80)++microStalls;
+   }
+   if(netBoundary.load() && netFill()==0){resetCodec();netBoundary=false;}
+ }
+ streamActive=netOnline.load();
+ recoveries=netRecoveries.load();
  auto mediaState=sampleMedia();
  uint32_t now=millis();
  if(now-lastLogMs>=5000){
    Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState),(unsigned)recoveries,(unsigned)now);
+   Serial.printf("[NET] rx=%u B/s fill=%u/%u boundary=%d\n",(unsigned)((uint64_t)netBytes.exchange(0)*1000/(now-lastLogMs)),(unsigned)netFill(),(unsigned)NET_CAP,(int)netBoundary.load());
    Serial.printf("[BT STAT] losses=%u restarts=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)btRestarts,(unsigned)maxCopyMs,(unsigned)microStalls);
    auto pcm=a2dpPtr->snapshot();
    Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u prefill_calls=%u\n",(unsigned)a2dpPtr->fill(),(unsigned)PcmOutput::capacity,pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped,(unsigned)pcm.prefill_calls);
