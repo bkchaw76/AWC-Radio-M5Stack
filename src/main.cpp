@@ -13,19 +13,26 @@
 // URLStream uses Client::connect(host, port); bound that actual socket attempt.
 class BoundedWiFiClient : public WiFiClient {
  public:
-  int connect(const char* host,uint16_t port) override { return connect(host,port,1500); }
-  int connect(IPAddress ip,uint16_t port) override { return connect(ip,port,1500); }
+  int connect(const char* host,uint16_t port) override { Serial.println("[TCP] host/2"); return connect(host,port,1500); }
+  int connect(IPAddress ip,uint16_t port) override { Serial.println("[TCP] ip/2"); return connect(ip,port,1500); }
   int connect(const char* host,uint16_t port,int32_t timeout) override {
     stop();
     int32_t t=(timeout>0 && timeout<1500)?timeout:1500;
     IPAddress ip;
-    if(ip.fromString(host)) return WiFiClient::connect(ip,port,t);
-    return WiFiClient::connect(host,port,t);
+    Serial.printf("[TCP] host/3 timeout=%ld\n",(long)t);
+    uint32_t started=millis();
+    int result=ip.fromString(host)?WiFiClient::connect(ip,port,t):WiFiClient::connect(host,port,t);
+    Serial.printf("[TCP] host/3 duration_ms=%u result=%d\n",(unsigned)(millis()-started),result);
+    return result;
   }
   int connect(IPAddress ip,uint16_t port,int32_t timeout) override {
     stop();
     int32_t t=(timeout>0 && timeout<1500)?timeout:1500;
-    return WiFiClient::connect(ip,port,t);
+    Serial.printf("[TCP] ip/3 timeout=%ld\n",(long)t);
+    uint32_t started=millis();
+    int result=WiFiClient::connect(ip,port,t);
+    Serial.printf("[TCP] ip/3 duration_ms=%u result=%d\n",(unsigned)(millis()-started),result);
+    return result;
   }
 };
 static BoundedWiFiClient* httpClientPtr=nullptr;
@@ -139,6 +146,7 @@ static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
  uint32_t last=0,deadSince=0,retry=0,attempts=0,consecFails=0;
+ uint32_t lastWifiReconnect=millis()-10000;
  for(;;){
    uint32_t now=millis();
    if(!netWanted.load()){
@@ -151,7 +159,14 @@ static void networkTask(void*){
    }
    if(!opened){
      if(now-retry<500){delay(10);continue;}
-     if(WiFi.status()!=WL_CONNECTED){WiFi.reconnect();retry=now;delay(100);continue;}
+     if(WiFi.status()!=WL_CONNECTED){
+       if(now-lastWifiReconnect>=10000){
+         Serial.println("[NET] WiFi reconnect (10s cooldown)");
+         WiFi.reconnect();
+         lastWifiReconnect=millis();
+       }
+       delay(200);continue;
+     }
      uint32_t started=millis();
      Serial.printf("[NET] attempt=%u start=%u\n",(unsigned)++attempts,(unsigned)started);
      mem("before HTTP open");
@@ -170,6 +185,7 @@ static void networkTask(void*){
          WiFi.disconnect(false);
          delay(200);
          WiFi.reconnect();
+         lastWifiReconnect=millis();
          consecFails=0;
        }
        delay(3000);
@@ -208,7 +224,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.4 - AAC-LC 128kbps - HTTP recovery WiFi fallback");
+ Serial.println("AudioTools AAC experiment 02.8.5 - AAC-LC 128kbps - WiFi cooldown TCP diagnostics");
 
  mem("setup entry");
  Preferences p;
