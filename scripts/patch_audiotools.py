@@ -91,3 +91,10 @@ s = replace_once(s, "size_t result = a2dp_buffer.writeArray(data, len);", """siz
             }""")
 p.write_text(s)
 print("AWC: PCM callback diagnostics applied")
+
+# ESP32 Arduino WiFiClient::setTimeout uses seconds, HTTP headers use ms.
+p = list(root.glob("*/src/AudioTools/Communication/HTTP/HttpRequest.h"))[0]
+s = p.read_text()
+s = replace_once(s, "client_ptr->setTimeout(timeout);", "client_ptr->setTimeout((timeout + 999) / 1000);")
+p.write_text(s)
+print("AWC: ESP32 socket timeout units corrected")
