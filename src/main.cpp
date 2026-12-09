@@ -150,7 +150,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.7 - AAC-LC 128kbps - Bluetooth recovery diagnostics");
+ Serial.println("AudioTools AAC experiment 02.8 - AAC-LC 128kbps - PCM diagnostics");
 
  mem("setup entry");
  Preferences p;
@@ -308,6 +308,8 @@ void loop(){
  if(now-lastLogMs>=5000){
    Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState),(unsigned)recoveries,(unsigned)now);
    Serial.printf("[BT STAT] losses=%u restarts=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)btRestarts,(unsigned)maxCopyMs,(unsigned)microStalls);
+   auto pcm=audio_tools::awc_pcm_snapshot();
+   Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",(unsigned)a2dpPtr->buffer().available(),(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;mem("runtime");
  }
  delay(btConnected?1:100);
