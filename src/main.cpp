@@ -7,6 +7,17 @@
 #include "AudioTools/AudioCodecs/CodecAACHelix.h"
 #include "AudioTools/Communication/A2DPStream.h"
 
+// URLStream uses Client::connect(host, port); bound that actual socket attempt.
+class BoundedWiFiClient : public WiFiClient {
+ public:
+  using WiFiClient::connect;
+  int connect(const char* host,uint16_t port) override {
+    return WiFiClient::connect(host,port,1500);
+  }
+  int connect(IPAddress ip,uint16_t port) override {
+    return WiFiClient::connect(ip,port,1500);
+  }
+};
 static StreamCopy* copier=nullptr;
 static URLStream* urlPtr=nullptr;
 static BufferedStream* bufferedPtr=nullptr;
@@ -79,8 +90,8 @@ void setup(){
  cfg.auto_reconnect=true;
  cfg.tx_write_timeout_ms=1000;
  mem("before URLStream constructor");
- static WiFiClient httpClient;
- httpClient.setTimeout(3000);
+ static BoundedWiFiClient httpClient;
+ httpClient.setTimeout(3);
  static URLStream url(httpClient);
  url.setTimeout(3000);
  mem("after URLStream constructor");
