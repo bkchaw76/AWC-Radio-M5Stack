@@ -21,6 +21,8 @@ class BoundedWiFiClient : public WiFiClient {
 };
 static BoundedWiFiClient* httpClientPtr=nullptr;
 static uint32_t recoveries=0;
+static uint32_t btLosses=0,btRestarts=0,btDownSince=0,maxCopyMs=0,microStalls=0;
+static bool btRestartAttempted=false;
 static constexpr uint32_t DEAD_SOCKET_DEBOUNCE_MS=500;
 static uint32_t deadSocketSinceMs=0;
 static bool deadSocketPending=false;
@@ -148,7 +150,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.6 - AAC-LC 128kbps - Fast dead socket recovery");
+ Serial.println("AudioTools AAC experiment 02.7 - AAC-LC 128kbps - Bluetooth recovery diagnostics");
 
  mem("setup entry");
  Preferences p;
@@ -219,18 +221,45 @@ void loop(){
    btWasConnected=btConnected;
    Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
    if(!btConnected){
+     ++btLosses;btDownSince=millis();btRestartAttempted=false;
      deadSocketPending=false;
      streamActive=false;
      urlPtr->end();
      bufferedPtr->clear();
      if(codecStarted){aacPtr->end();codecStarted=false;}
    }else{
+     btRestartAttempted=false;
      lastAudioMs=millis();
      lastRetryMs=millis()-3000;
    }
  }
+ if(!btConnected && !btRestartAttempted && millis()-btDownSince>=30000){
+   btRestartAttempted=true;
+   ++btRestarts;
+   Serial.printf("[BT RECOVERY] profile/controller restart attempt=%u\n",(unsigned)btRestarts);
+   mem("before BT restart");
+   auto &source=a2dpPtr->source();
+   esp_bd_addr_t peer;
+   memcpy(peer,*source.get_last_peer_address(),sizeof(peer));
+   source.end(false);
+   a2dpPtr->clear();
+   source.set_reset_ble(false);
+   source.set_auto_reconnect(peer);
+   auto cfg=a2dpPtr->defaultConfig(TX_MODE);
+   cfg.name="VAPPEBY Portable";cfg.wait_for_connection=false;cfg.auto_reconnect=true;cfg.tx_write_timeout_ms=1000;
+   bool ok=a2dpPtr->begin(cfg);
+   Serial.printf("[BT RECOVERY] begin returned=%d\n",ok);
+   mem("after BT restart");
+ }
  if(btConnected && streamActive){
+   uint32_t copyStart=millis();
    size_t n=copier->copy();
+   uint32_t copyMs=millis()-copyStart;
+   if(copyMs>maxCopyMs)maxCopyMs=copyMs;
+   if(copyMs>=200 && readMedia().state==ESP_A2D_AUDIO_STATE_STARTED){
+     ++microStalls;
+     Serial.printf("[STALL] copy_ms=%u bytes=%u RSSI=%d uptime=%u\n",(unsigned)copyMs,(unsigned)n,WiFi.RSSI(),(unsigned)millis());
+   }
    serviceVolume();
    sampleMedia();
    uint32_t now=millis();
@@ -278,7 +307,8 @@ void loop(){
  uint32_t now=millis();
  if(now-lastLogMs>=5000){
    Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState),(unsigned)recoveries,(unsigned)now);
-   lastLogMs=now;bytesCopied=0;mem("runtime");
+   Serial.printf("[BT STAT] losses=%u restarts=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)btRestarts,(unsigned)maxCopyMs,(unsigned)microStalls);
+   maxCopyMs=0;lastLogMs=now;bytesCopied=0;mem("runtime");
  }
  delay(btConnected?1:100);
 }
