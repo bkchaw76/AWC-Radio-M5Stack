@@ -145,7 +145,7 @@ static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std:
 static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
- uint32_t last=0,deadSince=0,retry=0,attempts=0,consecFails=0;
+ uint32_t last=0,deadSince=0,retry=0,attempts=0;
  uint32_t lastWifiReconnect=millis()-10000;
  for(;;){
    uint32_t now=millis();
@@ -176,18 +176,9 @@ static void networkTask(void*){
      mem("after HTTP open");
      netOnline=opened;last=retry=millis();deadPending=false;
      Serial.printf("[NET] open=%d\n",opened);
-     if(opened){consecFails=0;}
-     else {
+     if(!opened){
        urlPtr->end();httpClientPtr->stop();
        mem("after HTTP cleanup");
-       if(++consecFails>=3){
-         Serial.println("[NET] 3x open failed - cycling WiFi");
-         WiFi.disconnect(false);
-         delay(200);
-         WiFi.reconnect();
-         lastWifiReconnect=millis();
-         consecFails=0;
-       }
        delay(3000);
      }
      continue;
@@ -224,7 +215,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.6 - AAC-LC 128kbps - URLStream client binding fix");
+ Serial.println("AudioTools AAC experiment 02.8.7 - AAC-LC 128kbps - no forced WiFi cycling");
 
  mem("setup entry");
  Preferences p;
