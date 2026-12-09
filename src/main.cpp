@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <atomic>
+#include <algorithm>
+#include <cstring>
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
@@ -35,20 +37,31 @@ BluetoothA2DPSource a2dp_source;
 
 // The supported audio codec in ESP32 A2DP is SBC. SBC audio stream is encoded
 // from PCM data normally formatted as 44.1kHz sampling rate, two-channel 16-bit sample data
-static constexpr uint32_t ringSize=8192;
+static constexpr uint32_t ringSize=131072;
+static constexpr uint32_t PREFILL=32768;
 static Frame* pcmRing=nullptr;
-static std::atomic<uint32_t> wr{0},rd{0},btCallbacks{0},btFrames{0},underruns{0};
+static std::atomic<uint32_t> wr{0},rd{0},btCallbacks{0},btFrames{0},underruns{0},silentFrames{0};
 static std::atomic<int> btAudioState{-1};
 static std::atomic<bool> prefilled{false};
 void audioStateChanged(esp_a2d_audio_state_t state,void*){btAudioState.store((int)state);}
 int32_t get_data_frames(Frame* frame,int32_t count){
- uint32_t r=rd.load(std::memory_order_relaxed),w=wr.load(std::memory_order_acquire);
- if(!prefilled.load()&&w-r>=4096)prefilled=true;
- for(int32_t i=0;i<count;i++){
-  if(prefilled.load()&&r!=w){frame[i]=pcmRing[r&(ringSize-1)];++r;}
-  else{frame[i].channel1=frame[i].channel2=0;underruns.fetch_add(1,std::memory_order_relaxed);prefilled=false;}
+ if(count<=0 || !frame)return 0;
+ uint32_t r=rd.load(std::memory_order_relaxed);
+ uint32_t avail=wr.load(std::memory_order_acquire)-r;
+ bool play=prefilled.load(std::memory_order_relaxed);
+ if(!play && avail>=PREFILL){play=true;prefilled.store(true,std::memory_order_relaxed);}
+ uint32_t n=play?std::min<uint32_t>(avail,(uint32_t)count):0;
+ if(n){
+  uint32_t i0=r&(ringSize-1),first=std::min<uint32_t>(n,ringSize-i0);
+  memcpy(frame,pcmRing+i0,first*sizeof(Frame));
+  if(n>first)memcpy(frame+first,pcmRing,(n-first)*sizeof(Frame));
  }
- rd.store(r,std::memory_order_release);
+ if(n<(uint32_t)count){
+  memset(frame+n,0,((uint32_t)count-n)*sizeof(Frame));
+  silentFrames.fetch_add((uint32_t)count-n,std::memory_order_relaxed);
+  if(play){underruns.fetch_add(1,std::memory_order_relaxed);prefilled.store(false,std::memory_order_relaxed);}
+ }
+ rd.store(r+n,std::memory_order_release);
  btCallbacks.fetch_add(1);btFrames.fetch_add(count);return count;
 }
 class RadioPcmOutput:public AudioOutput{
@@ -79,7 +92,7 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.12.2 - VAPPEBY - Emotion - volume 100");
+  Serial.println("BT test 0.13 - VAPPEBY - Emotion - volume 100 - 512KiB PCM");
 
   pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!pcmRing){Serial.println("PCM allocation failed");return;}
@@ -147,6 +160,6 @@ void loop() {
   }
   // to prevent watchdog in release > 1.0.6
   static uint32_t last=0;
-  if(millis()-last>=1000){last=millis();Serial.printf("PCM fill=%u silence/s=%u internal=%u\n",(unsigned)(wr.load()-rd.load()),(unsigned)underruns.exchange(0),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));Serial.printf("Audio state=%d callbacks/s=%lu frames/s=%lu\n",btAudioState.load(),(unsigned long)btCallbacks.exchange(0),(unsigned long)btFrames.exchange(0));}
+  if(millis()-last>=1000){last=millis();Serial.printf("PCM fill=%u silence/s=%u underruns/s=%u internal=%u\n",(unsigned)(wr.load()-rd.load()),(unsigned)silentFrames.exchange(0),(unsigned)underruns.exchange(0),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));Serial.printf("Audio state=%d callbacks/s=%lu frames/s=%lu\n",btAudioState.load(),(unsigned long)btCallbacks.exchange(0),(unsigned long)btFrames.exchange(0));}
   delay(10);
 }
