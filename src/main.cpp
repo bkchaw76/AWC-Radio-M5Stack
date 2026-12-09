@@ -142,11 +142,12 @@ static uint8_t* netData=nullptr;
 static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
 static std::atomic<bool> netWanted{false},netOnline{false},boundary{false};
 static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std::memory_order_acquire);}
-static void networkTask(void*){
+static static String savedSsid, savedPass;
+void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
  uint32_t last=0,deadSince=0,retry=0,attempts=0;
- uint32_t lastWifiReconnect=millis()-10000;
+ uint32_t lastWifiCycleMs=millis()-15000,consecFails=0;
  for(;;){
    uint32_t now=millis();
    if(!netWanted.load()){
@@ -160,10 +161,11 @@ static void networkTask(void*){
    if(!opened){
      if(now-retry<500){delay(10);continue;}
      if(WiFi.status()!=WL_CONNECTED){
-       if(now-lastWifiReconnect>=10000){
-         Serial.println("[NET] WiFi reconnect (10s cooldown)");
-         WiFi.reconnect();
-         lastWifiReconnect=millis();
+       if(now-lastWifiCycleMs>=15000){
+         lastWifiCycleMs=now;
+         Serial.println("[WIFI] Re-associating (15s cooldown)");
+         WiFi.begin(savedSsid.c_str(),savedPass.c_str());
+         WiFi.setSleep(true);
        }
        delay(200);continue;
      }
@@ -179,8 +181,16 @@ static void networkTask(void*){
      if(!opened){
        urlPtr->end();httpClientPtr->stop();
        mem("after HTTP cleanup");
+       if(++consecFails>=3 && millis()-lastWifiCycleMs>=15000){
+         consecFails=0;lastWifiCycleMs=millis();
+         Serial.println("[WIFI] 3x open failed - cycling STA");
+         WiFi.disconnect(false,false);
+         delay(250);
+         WiFi.begin(savedSsid.c_str(),savedPass.c_str());
+         WiFi.setSleep(true);
+       }
        delay(3000);
-     }
+     }else{consecFails=0;}
      continue;
    }
    // Wait for decoder reset before publishing bytes of the next session.
@@ -215,13 +225,14 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.7 - AAC-LC 128kbps - no forced WiFi cycling");
+ Serial.println("AudioTools AAC experiment 02.8.8 - AAC-LC 128kbps - gated STA recovery / HTTP core 1");
 
  mem("setup entry");
  Preferences p;
  p.begin("awc-radio",true);
  String ssid=p.getString("ssid",""),password=p.getString("password","");
  p.end();
+ savedSsid=ssid;savedPass=password;
  if(ssid.isEmpty()){Serial.println("No saved WiFi");return;}
  mem("before WiFi");
  WiFi.mode(WIFI_STA);
@@ -270,7 +281,7 @@ void setup(){
  Wire.setTimeOut(20);
  Serial.println("[VOLUME] 100% - hold A/C to adjust");
  if(!resetCodec()){Serial.println("[AAC] decoder init failed");return;}
- if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){Serial.println("[NET] task creation failed");return;}
+ if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,1)!=pdPASS){Serial.println("[NET] task creation failed");return;}
  ready=true;netWanted=true;
  lastLogMs=millis();
  mem("after network task");
