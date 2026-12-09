@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <Preferences.h>
 #include "AudioTools.h"
+#include "AudioTools/Communication/AudioHttp.h"
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 #include "AudioTools/Communication/A2DPStream.h"
 
@@ -15,7 +16,7 @@ bool ready=false;
 void setup(){
  Serial.begin(115200);
  delay(1500);
- Serial.println("AudioTools StreamCopy experiment 02");
+ Serial.println("AudioTools StreamCopy experiment 03");
  Preferences p;
  p.begin("awc-radio",true);
  String ssid=p.getString("ssid",""), password=p.getString("password","");
