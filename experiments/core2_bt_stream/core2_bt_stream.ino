@@ -250,7 +250,13 @@ static void startA2dpOnce() {
   Serial.println("[bt] configuring A2DP");
   a2dp.set_auto_reconnect(false);                       // library reconnects to last peer
   Serial.println("[bt] starting A2DP");
-  a2dp.start(g_spkName.c_str(), a2dpCb);               // name from NVS
+  a2dp.set_local_name("GTA VI Radio");
+  a2dp.set_data_callback_in_frames(a2dpCb);
+  a2dp.set_ssid_callback([](const char* name, esp_bd_addr_t, int) -> bool {
+    Serial.printf("[bt] discovered: %s\n", name ? name : "(unknown)");
+    return name && g_spkName.equalsIgnoreCase(name);
+  });
+  a2dp.start();
   Serial.println("[bt] A2DP start returned");
   a2dp.set_volume(80);
   g_a2dpStarted = true;
@@ -259,6 +265,11 @@ static void startA2dpOnce() {
 // ---------- Arduino entry points ----------
 void setup() {
   Serial.begin(115200);
+  delay(300);
+  Serial.printf("\nAWC Radio v1.0.0-beta.26-exp.8 | build %s %s | ESP32-A2DP 1.8.7\n", __DATE__, __TIME__);
+#ifdef AWC_GIT_SHA
+  Serial.println("Git: " AWC_GIT_SHA);
+#endif
 
   Preferences old; old.begin("awc-radio", true);
   WIFI_SSID=old.getString("ssid",""); WIFI_PASS=old.getString("password",""); old.end();
