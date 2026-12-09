@@ -3,7 +3,7 @@
 #include <Preferences.h>
 #include "AudioTools.h"
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
-#include "AudioTools/AudioLibs/A2DPStream.h"
+#include "AudioTools/Communication/A2DPStream.h"
 
 URLStream url;
 A2DPStream a2dp;
@@ -15,7 +15,7 @@ bool ready=false;
 void setup(){
  Serial.begin(115200);
  delay(1500);
- Serial.println("AudioTools StreamCopy experiment 01");
+ Serial.println("AudioTools StreamCopy experiment 02");
  Preferences p;
  p.begin("awc-radio",true);
  String ssid=p.getString("ssid",""), password=p.getString("password","");
@@ -29,9 +29,6 @@ void setup(){
  Serial.println("WiFi connected");
  auto cfg=a2dp.defaultConfig(TX_MODE);
  cfg.name="VAPPEBY Portable";
- cfg.sample_rate=44100;
- cfg.channels=2;
- cfg.bits_per_sample=16;
  a2dp.begin(cfg);
  url.begin("http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128","audio/mpeg");
  decoder.begin();
