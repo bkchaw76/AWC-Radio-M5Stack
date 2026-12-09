@@ -13,6 +13,8 @@ jobs:
           python-version: '3.11'
       - run: pip install platformio
       - run: pio run -d experiments/core2_bt_stream
+        env:
+          PLATFORMIO_BUILD_FLAGS: '-DCORE_DEBUG_LEVEL=0 -mtext-section-literals -DAWC_GIT_SHA=\"${{ github.sha }}\"'
       - name: Inspect IRAM map
         if: always()
         run: |
