@@ -158,6 +158,8 @@ static void networkTask(void*){
      delay(20);continue;
    }
    if(!opened){
+     // Wait for the consumer to drain and reset the previous codec session.
+     if(boundary.load(std::memory_order_acquire)){delay(5);continue;}
      if(now-retry<500){delay(10);continue;}
      if(WiFi.status()!=WL_CONNECTED){
        if(now-lastWifiReconnect>=10000){
@@ -170,6 +172,10 @@ static void networkTask(void*){
      uint32_t started=millis();
      Serial.printf("[NET] attempt=%u start=%u\n",(unsigned)++attempts,(unsigned)started);
      mem("before HTTP open");
+     urlPtr->end();httpClientPtr->stop();
+     WiFi.setSleep(true);
+     urlPtr->setPowerSave(true);
+     urlPtr->setConnectionClose(true);
      opened=urlPtr->begin(STREAM_URL,"*/*");
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
      Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
@@ -183,8 +189,7 @@ static void networkTask(void*){
      }
      continue;
    }
-   // Wait for decoder reset before publishing bytes of the next session.
-   // Opening the connection itself overlaps draining the old session.
+   // Do not publish bytes across a codec session boundary.
    uint32_t h=nh.load(std::memory_order_relaxed),free=NET_CAP-(h-nt.load(std::memory_order_acquire));
    if(boundary.load() || free<sizeof(chunk)){last=now;deadPending=false;delay(5);continue;}
    int avail=urlPtr->available();
@@ -215,7 +220,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.7 - AAC-LC 128kbps - no forced WiFi cycling");
+ Serial.println("AudioTools AAC experiment 02.8.9 - AAC-LC 128kbps - sequential stream recovery");
 
  mem("setup entry");
  Preferences p;
@@ -312,7 +317,12 @@ void loop(){
  }
  if(boundary.load() && (!btConnected || nt.load()==boundaryAt.load())){
    if(!btConnected)nt.store(boundaryAt.load(),std::memory_order_release);
-   if(resetCodec())boundary=false;
+   if(codecStarted){aacPtr->end();codecStarted=false;}
+   Serial.println("[RECOVERY] old codec stopped");
+   boundary.store(false,std::memory_order_release);
+ }
+ if(btConnected && !codecStarted && netOnline.load() && !boundary.load()){
+   if(resetCodec())Serial.println("[RECOVERY] codec restarted");
  }
  if(btConnected && codecStarted){
    uint32_t t=nt.load(std::memory_order_relaxed);
