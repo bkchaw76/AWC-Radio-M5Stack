@@ -15,9 +15,13 @@ class BoundedWiFiClient : public WiFiClient {
  public:
   using WiFiClient::connect;
   int connect(const char* host,uint16_t port) override {
+    stop();
+    IPAddress ip;
+    if(ip.fromString(host)) return WiFiClient::connect(ip,port,1500);
     return WiFiClient::connect(host,port,1500);
   }
   int connect(IPAddress ip,uint16_t port) override {
+    stop();
     return WiFiClient::connect(ip,port,1500);
   }
 };
@@ -131,12 +135,12 @@ static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std:
 static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
- uint32_t last=0,deadSince=0,retry=0;
+ uint32_t last=0,deadSince=0,retry=0,attempts=0;
  for(;;){
    uint32_t now=millis();
    if(!netWanted.load()){
      if(opened){
-       urlPtr->end();opened=false;netOnline=false;
+       urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;
        // If an earlier boundary is pending, no new data has been published.
        if(!boundary.load()){boundaryAt=nh.load();boundary=true;}
      }
@@ -145,10 +149,16 @@ static void networkTask(void*){
    if(!opened){
      if(now-retry<500){delay(10);continue;}
      if(WiFi.status()!=WL_CONNECTED){WiFi.reconnect();retry=now;delay(100);continue;}
+     urlPtr->end();
+     httpClientPtr->stop();
+     uint32_t started=millis();
+     Serial.printf("[NET] attempt=%u start=%u\n",(unsigned)++attempts,(unsigned)started);
      opened=urlPtr->begin(STREAM_URL,"*/*");
+     stackFree=uxTaskGetStackHighWaterMark(nullptr);
+     Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
      netOnline=opened;last=retry=millis();deadPending=false;
      Serial.printf("[NET] open=%d\n",opened);
-     if(!opened){urlPtr->end();delay(500);}
+     if(!opened){urlPtr->end();httpClientPtr->stop();delay(500);}
      continue;
    }
    // Wait for decoder reset before publishing bytes of the next session.
@@ -168,7 +178,7 @@ static void networkTask(void*){
    else deadPending=false;
    if((deadPending && now-deadSince>=500)||now-last>=5000||WiFi.status()!=WL_CONNECTED){
      Serial.printf("[NET RECOVERY] dead=%d idle=%u fill=%u\n",dead,(unsigned)(now-last),(unsigned)netFill());
-     urlPtr->end();opened=false;netOnline=false;netRecoveries.fetch_add(1);
+     urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;netRecoveries.fetch_add(1);
      boundaryAt=nh.load();boundary=true;retry=millis()-500;
    }
    stackFree=uxTaskGetStackHighWaterMark(nullptr);
@@ -183,7 +193,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.2 - AAC-LC 128kbps - HTTP task original A2DP");
+ Serial.println("AudioTools AAC experiment 02.8.3 - AAC-LC 128kbps - HTTP recovery");
 
  mem("setup entry");
  Preferences p;
