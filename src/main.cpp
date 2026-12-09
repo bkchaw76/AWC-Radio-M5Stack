@@ -13,6 +13,7 @@ static BufferedStream* bufferedPtr=nullptr;
 static AACDecoderHelix* aacPtr=nullptr;
 static EncodedAudioStream* decoderPtr=nullptr;
 static A2DPStream* a2dpPtr=nullptr;
+static bool btWasConnected=true;
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
 static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
 static const char* STREAM_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
@@ -32,7 +33,10 @@ static bool openStream(){
  WiFi.setSleep(true);
  urlPtr->setPowerSave(true);
  urlPtr->setConnectionClose(true);
- if(!urlPtr->begin(STREAM_URL,"*/*")){
+ uint32_t attempt=millis();
+ bool opened=urlPtr->begin(STREAM_URL,"*/*");
+ Serial.printf("[STREAM] Open took %u ms\n",(unsigned)(millis()-attempt));
+ if(!opened){
    Serial.println("[STREAM] URL begin failed");
    urlPtr->end();
    return false;
@@ -50,7 +54,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02 - AAC-LC 128kbps - Recovery");
+ Serial.println("AudioTools AAC experiment 02.1 - AAC-LC 128kbps - Recovery");
 
  mem("setup entry");
  Preferences p;
@@ -72,6 +76,7 @@ void setup(){
  auto cfg=a2dp.defaultConfig(TX_MODE);
  cfg.name="VAPPEBY Portable";
  cfg.wait_for_connection=true;
+ cfg.auto_reconnect=true;
  cfg.tx_write_timeout_ms=1000;
  mem("before URLStream constructor");
  static WiFiClient httpClient;
@@ -105,12 +110,21 @@ void setup(){
 }
 void loop(){
  if(!a2dpPtr || !copier){delay(100);return;}
- if(!a2dpPtr->isConnected()){
-   if(streamActive){streamActive=false;urlPtr->end();bufferedPtr->clear();}
-   delay(50);
-   return;
+ bool btConnected=a2dpPtr->isConnected();
+ if(btConnected!=btWasConnected){
+   btWasConnected=btConnected;
+   Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
+   if(!btConnected){
+     streamActive=false;
+     urlPtr->end();
+     bufferedPtr->clear();
+     if(codecStarted){aacPtr->end();codecStarted=false;}
+   }else{
+     lastAudioMs=millis();
+     lastRetryMs=millis()-3000;
+   }
  }
- if(streamActive){
+ if(btConnected && streamActive){
    size_t n=copier->copy();
    uint32_t now=millis();
    if(n){bytesCopied+=n;lastAudioMs=now;}
@@ -120,7 +134,7 @@ void loop(){
      urlPtr->end();
      lastRetryMs=now-3000;
    }
- }else if(millis()-lastRetryMs>=3000){
+ }else if(btConnected && millis()-lastRetryMs>=3000){
    if(WiFi.status()!=WL_CONNECTED){
      Serial.println("[RECOVERY] Reconnecting WiFi");
      WiFi.reconnect();
@@ -132,8 +146,8 @@ void loop(){
  }
  uint32_t now=millis();
  if(now-lastLogMs>=5000){
-   Serial.printf("[STAT] %u B/s RSSI=%d active=%d\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive);
+   Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected);
    lastLogMs=now;bytesCopied=0;mem("runtime");
  }
- delay(1);
+ delay(btConnected?1:100);
 }
