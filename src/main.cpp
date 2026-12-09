@@ -8,19 +8,50 @@
 #include "AudioTools/Communication/A2DPStream.h"
 
 static StreamCopy* copier=nullptr;
+static URLStream* urlPtr=nullptr;
+static BufferedStream* bufferedPtr=nullptr;
+static AACDecoderHelix* aacPtr=nullptr;
+static EncodedAudioStream* decoderPtr=nullptr;
+static A2DPStream* a2dpPtr=nullptr;
+static bool streamActive=false, codecStarted=false, wrapperStarted=false;
+static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
+static const char* STREAM_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
 static void mem(const char* stage){
  Serial.printf("[%s] internal free=%u largest=%u PSRAM free=%u largest=%u\n",stage,
  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
- Serial.flush();
+
+}
+static bool openStream(){
+ streamActive=false;
+ urlPtr->end();
+ bufferedPtr->clear();
+ if(codecStarted){aacPtr->end();codecStarted=false;}
+ WiFi.setSleep(true);
+ urlPtr->setPowerSave(true);
+ urlPtr->setConnectionClose(true);
+ if(!urlPtr->begin(STREAM_URL,"*/*")){
+   Serial.println("[STREAM] URL begin failed");
+   urlPtr->end();
+   return false;
+ }
+ // Initialize the wrapper once; later restart only its codec.
+ bool ok=wrapperStarted ? aacPtr->begin() : decoderPtr->begin();
+ if(!ok){Serial.println("[STREAM] Decoder begin failed");urlPtr->end();aacPtr->end();return false;}
+ wrapperStarted=true;
+ codecStarted=true;
+ streamActive=true;
+ lastAudioMs=millis();
+ Serial.println("[STREAM] Active");
+ return true;
 }
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 01 - AAC-LC 128kbps");
- Serial.flush();
+ Serial.println("AudioTools AAC experiment 02 - AAC-LC 128kbps - Recovery");
+
  mem("setup entry");
  Preferences p;
  p.begin("awc-radio",true);
@@ -41,11 +72,12 @@ void setup(){
  auto cfg=a2dp.defaultConfig(TX_MODE);
  cfg.name="VAPPEBY Portable";
  cfg.wait_for_connection=true;
+ cfg.tx_write_timeout_ms=1000;
  mem("before URLStream constructor");
  static WiFiClient httpClient;
- httpClient.setTimeout(5000);
+ httpClient.setTimeout(3000);
  static URLStream url(httpClient);
- url.setTimeout(5000);
+ url.setTimeout(3000);
  mem("after URLStream constructor");
  static AACDecoderHelix aac;
  mem("after Helix constructor");
@@ -57,60 +89,51 @@ void setup(){
  mem("after copier constructor");
  url.setPowerSave(true);
  mem("before A2DP begin");
- a2dp.begin(cfg);
+ if(!a2dp.begin(cfg)){Serial.println("[A2DP] begin failed");return;}
  mem("after A2DP begin");
  WiFi.setSleep(true);
  Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
- Serial.println("[TCP] probing 192.168.8.8:8088"); Serial.flush();
- WiFiClient probe;
- bool reachable=probe.connect(IPAddress(192,168,8,8),8088,4000);
- Serial.printf("[TCP] connected=%d\n",reachable); Serial.flush();
- if(!reachable){probe.stop();return;}
- probe.print("GET /api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128 HTTP/1.1\r\n"
-             "Host: 192.168.8.8:8088\r\n"
-             "User-Agent: curl/8.0\r\n"
-             "Accept: */*\r\n"
-             "Connection: close\r\n\r\n");
- Serial.println("[RAW HTTP] response:");
- uint32_t deadline=millis()+8000;
- String headers;
- headers.reserve(2048);
- while((int32_t)(millis()-deadline)<0 && headers.length()<4096){
-   if(probe.available()){
-     headers+=(char)probe.read();
-     if(headers.endsWith("\r\n\r\n"))break;
-   }else{if(!probe.connected())break;delay(5);}
- }
- Serial.print(headers);
- if(!headers.startsWith("HTTP/1.1 200") && !headers.startsWith("HTTP/1.0 200")){
-   unsigned count=0; uint32_t t=millis();
-   while(millis()-t<2000 && count<1024){
-     if(probe.available()){Serial.write(probe.read());count++;}
-     else{if(!probe.connected())break;delay(5);}
-   }
- }
- Serial.println("\n[RAW HTTP] end");
- probe.stop();
- delay(500);
- mem("before URL begin (WiFi power save enabled)");
- url.setConnectionClose(true);
- Serial.println("[URLStream] applying curl-style request headers");
- bool opened=url.begin("http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128","*/*");
- Serial.printf("URL begin result=%d\n",opened);
- if(!opened)return;
- mem("after URL begin");
- decoder.begin();
- mem("after decoder begin");
+ urlPtr=&url;
+ bufferedPtr=&buffered;
+ aacPtr=&aac;
+ decoderPtr=&decoder;
+ a2dpPtr=&a2dp;
  copier=&copy;
+ openStream();
+ lastRetryMs=lastLogMs=millis();
+ mem("after stream begin");
 }
 void loop(){
- static uint32_t last=0,bytes=0;
- if(copier)bytes+=copier->copy();
- if(millis()-last>=1000){
- last=millis();
- Serial.printf("Copied bytes/s=%u RSSI=%d\n",bytes,WiFi.RSSI());
- mem("runtime");
- bytes=0;
+ if(!a2dpPtr || !copier){delay(100);return;}
+ if(!a2dpPtr->isConnected()){
+   if(streamActive){streamActive=false;urlPtr->end();bufferedPtr->clear();}
+   delay(50);
+   return;
+ }
+ if(streamActive){
+   size_t n=copier->copy();
+   uint32_t now=millis();
+   if(n){bytesCopied+=n;lastAudioMs=now;}
+   if(WiFi.status()!=WL_CONNECTED || now-lastAudioMs>=5000){
+     Serial.println("[RECOVERY] Stream stalled or WiFi down");
+     streamActive=false;
+     urlPtr->end();
+     lastRetryMs=now-3000;
+   }
+ }else if(millis()-lastRetryMs>=3000){
+   if(WiFi.status()!=WL_CONNECTED){
+     Serial.println("[RECOVERY] Reconnecting WiFi");
+     WiFi.reconnect();
+   }else{
+     Serial.println("[RECOVERY] Reopening AAC stream");
+     openStream();
+   }
+   lastRetryMs=millis();
+ }
+ uint32_t now=millis();
+ if(now-lastLogMs>=5000){
+   Serial.printf("[STAT] %u B/s RSSI=%d active=%d\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive);
+   lastLogMs=now;bytesCopied=0;mem("runtime");
  }
  delay(1);
 }
