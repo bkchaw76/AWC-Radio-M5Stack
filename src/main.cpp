@@ -18,7 +18,7 @@ static void mem(const char* stage){
 }
 void setup(){
  Serial.begin(115200);
- Serial.println("AudioTools StreamCopy experiment 06");
+ Serial.println("AudioTools StreamCopy experiment 07");
  Serial.flush();
  mem("setup entry");
  Preferences p;
@@ -26,22 +26,20 @@ void setup(){
  String ssid=p.getString("ssid",""),password=p.getString("password","");
  p.end();
  if(ssid.isEmpty()){Serial.println("No saved WiFi");return;}
- mem("before A2DP constructor");
- static A2DPStream a2dp;
- mem("after A2DP constructor");
- auto cfg=a2dp.defaultConfig(TX_MODE);
- cfg.name="VAPPEBY Portable";
- cfg.wait_for_connection=true;
- mem("before A2DP begin");
- a2dp.begin(cfg);
- mem("after A2DP begin");
  mem("before WiFi");
  WiFi.mode(WIFI_STA);
  WiFi.begin(ssid.c_str(),password.c_str());
  uint32_t start=millis();
  while(WiFi.status()!=WL_CONNECTED && millis()-start<20000)delay(200);
  if(WiFi.status()!=WL_CONNECTED){Serial.println("WiFi failed");return;}
- mem("WiFi connected");
+ WiFi.setSleep(true);
+ mem("WiFi connected (modem sleep enabled)");
+ mem("before A2DP constructor");
+ static A2DPStream a2dp;
+ mem("after A2DP constructor");
+ auto cfg=a2dp.defaultConfig(TX_MODE);
+ cfg.name="VAPPEBY Portable";
+ cfg.wait_for_connection=true;
  mem("before URLStream constructor");
  static WiFiClient httpClient;
  httpClient.setTimeout(5000);
@@ -52,11 +50,14 @@ void setup(){
  mem("after Helix constructor");
  static EncodedAudioStream decoder(&a2dp,&mp3);
  mem("after decoder constructor");
- static BufferedStream buffered(8192,url);
- mem("after 8KiB buffer constructor");
+ static BufferedStream buffered(65536,url);
+ mem("after 64KiB buffer constructor");
  static StreamCopy copy(decoder,buffered);
  mem("after copier constructor");
  url.setPowerSave(true);
+ mem("before A2DP begin");
+ a2dp.begin(cfg);
+ mem("after A2DP begin");
  WiFi.setSleep(true);
  Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
  Serial.println("[TCP] probing 192.168.8.8:8088"); Serial.flush();
