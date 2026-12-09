@@ -18,7 +18,7 @@ static void mem(const char* stage){
 }
 void setup(){
  Serial.begin(115200);
- Serial.println("AudioTools StreamCopy experiment 05");
+ Serial.println("AudioTools StreamCopy experiment 06");
  Serial.flush();
  mem("setup entry");
  Preferences p;
@@ -43,7 +43,10 @@ void setup(){
  if(WiFi.status()!=WL_CONNECTED){Serial.println("WiFi failed");return;}
  mem("WiFi connected");
  mem("before URLStream constructor");
- static URLStream url;
+ static WiFiClient httpClient;
+ httpClient.setTimeout(5000);
+ static URLStream url(httpClient);
+ url.setTimeout(5000);
  mem("after URLStream constructor");
  static MP3DecoderHelix mp3;
  mem("after Helix constructor");
@@ -55,8 +58,17 @@ void setup(){
  mem("after copier constructor");
  url.setPowerSave(true);
  WiFi.setSleep(true);
+ Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
+ Serial.println("[TCP] probing 192.168.8.8:8088"); Serial.flush();
+ WiFiClient probe;
+ bool reachable=probe.connect(IPAddress(192,168,8,8),8088,4000);
+ Serial.printf("[TCP] connected=%d\n",reachable); Serial.flush();
+ probe.stop();
+ if(!reachable)return;
  mem("before URL begin (WiFi power save enabled)");
- url.begin("http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128","audio/mpeg");
+ bool opened=url.begin("http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128","audio/mpeg");
+ Serial.printf("URL begin result=%d\n",opened);
+ if(!opened)return;
  mem("after URL begin");
  decoder.begin();
  mem("after decoder begin");
