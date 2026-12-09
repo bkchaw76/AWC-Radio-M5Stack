@@ -79,7 +79,7 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.12 - VAPPEBY - PSRAM MP3 decoder");
+  Serial.println("BT test 0.12.1 - VAPPEBY - volume 100 - PSRAM MP3 decoder");
 
   pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!pcmRing){Serial.println("PCM allocation failed");return;}
@@ -88,7 +88,7 @@ void setup() {
   a2dp_source.set_ssid_callback(isValid);
   a2dp_source.set_auto_reconnect(false);
   a2dp_source.set_data_callback_in_frames(get_data_frames);
-  a2dp_source.set_volume(45);
+  a2dp_source.set_volume(100);
   a2dp_source.start();  
 
 }
