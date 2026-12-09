@@ -105,3 +105,25 @@ if new not in s:
         raise RuntimeError("URLStream getClient patch target changed")
     p.write_text(s.replace(old, new))
 print("AWC: URLStream external client binding fixed")
+
+# TX callback must never wait for PCM during an HTTP outage.
+paths = list(root.glob("*/src/AudioTools/Communication/A2DPStream.h"))
+if len(paths) != 1:
+    raise RuntimeError("Expected one A2DPStream.h for nonblocking PCM")
+p = paths[0]
+s = p.read_text()
+s = replace_once(s, "            switch (cfg.mode){\n                case TX_MODE:", """            a2dp_buffer.setReadMaxWait(cfg.mode == TX_MODE ? 0 : portMAX_DELAY);
+            switch (cfg.mode){
+                case TX_MODE:""")
+s = replace_once(s, """                // provide silence data
+                if (config.silence_on_nodata && result_len == 0){
+                    memset(data,0, len);
+                    result_len = len;
+                }""", """                // Preserve real underrun counters above, then pad the missing PCM.
+                if (result_len < len) {
+                    if (result_len < 0) result_len = 0;
+                    memset(data + result_len, 0, len - result_len);
+                    result_len = len;
+                }""")
+p.write_text(s)
+print("AWC: nonblocking TX PCM callback with silence padding applied")
