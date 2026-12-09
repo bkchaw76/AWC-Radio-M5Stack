@@ -224,7 +224,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.5 - AAC-LC 128kbps - WiFi cooldown TCP diagnostics");
+ Serial.println("AudioTools AAC experiment 02.8.6 - AAC-LC 128kbps - URLStream client binding fix");
 
  mem("setup entry");
  Preferences p;
