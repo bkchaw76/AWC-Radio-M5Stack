@@ -3,6 +3,8 @@
 #include <soc/soc_memory_layout.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include "AudioTools.h"
@@ -52,6 +54,57 @@ static int volumePercent=100;
 static int heldButton=-1;
 static uint32_t holdStart=0,lastVolumeStep=0,lastTouchPoll=0;
 static bool touchGesture=false;
+static constexpr unsigned MAX_STATIONS=128;
+static char (*stationUrls)[512]=nullptr;
+static unsigned stationCount=0;
+static std::atomic<unsigned> requestedStation{0};
+static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
+static void loadStationCatalog(){
+ stationUrls=(char (*)[512])heap_caps_malloc(MAX_STATIONS*512,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+ if(!stationUrls)return;
+ HTTPClient http;
+ http.setConnectTimeout(1500);http.setTimeout(3500);
+ if(http.begin("http://192.168.8.8:8088/api/stations") && http.GET()==200){
+   JsonDocument doc;
+   if(!deserializeJson(doc,http.getString())){
+     for(JsonObject item:doc.as<JsonArray>()){
+       const char* name=item["name"];
+       if(!name || !*name || stationCount>=MAX_STATIONS)continue;
+       String url="http://192.168.8.8:8088/api/stations/";
+       for(const unsigned char* p=(const unsigned char*)name;*p;++p){
+         unsigned char c=*p;
+         if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'||c=='~')url+=(char)c;
+         else {char hex[4];snprintf(hex,sizeof(hex),"%%%02X",(unsigned)c);url+=hex;}
+       }
+       url+="/stream?codec=aac&bitrate=128";
+       if(url.length()>=512)continue;
+       if(strcmp(name,"Emotion 98.3")==0)requestedStation=stationCount;
+       strlcpy(stationUrls[stationCount++],url.c_str(),512);
+     }
+   }
+ }
+ http.end();
+ Serial.printf("[STATIONS] loaded=%u\n",stationCount);
+}
+static void changeStation(int delta){
+ if(stationCount<2){Serial.println("[STATIONS] catalog unavailable");return;}
+ unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
+ requestedStation.store(next);
+ Serial.printf("[STATION] %u/%u %s\n",next+1,stationCount,stationUrls[next]);
+}
+static int readPmic(uint8_t reg){
+ Wire.beginTransmission(0x34);Wire.write(reg);
+ if(Wire.endTransmission(false)!=0 || Wire.requestFrom((uint8_t)0x34,(uint8_t)1)!=1)return -1;
+ return Wire.read();
+}
+static void screenOff(){
+ // Original Core2 AXP192: LDO2 powers the LCD backlight. Preserve other rails.
+ if(readPmic(0x03)!=0x03){Serial.println("[LCD] unsupported PMIC; backlight unchanged");return;}
+ int value=readPmic(0x12);
+ if(value<0)return;
+ Wire.beginTransmission(0x34);Wire.write(0x12);Wire.write((uint8_t)(value & ~0x04));
+ Serial.printf("[LCD] backlight off result=%d\n",Wire.endTransmission());
+}
 // Core2 FT6336U: internal I2C, raw touch coordinates including bottom buttons.
 static int readVolumeButton(){
  Wire.beginTransmission(0x38);
@@ -71,7 +124,7 @@ static void serviceVolume(){
  if(now-lastTouchPoll<20) return;
  lastTouchPoll=now;
  int button=readVolumeButton();
- if(button==-1){touchGesture=false;heldButton=-1;return;}
+ if(button==-1){if(touchGesture && (heldButton==1 || heldButton==3) && now-holdStart>=30 && now-holdStart<500)changeStation(heldButton==1?-1:1);touchGesture=false;heldButton=-1;return;}
  if(button==-2){heldButton=-1;return;}
  if(!touchGesture){
    touchGesture=true;heldButton=button;holdStart=now;lastVolumeStep=now;
@@ -108,7 +161,7 @@ static MediaSnapshot readMedia(){
 static bool btWasConnected=true;
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
 static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
-static const char* STREAM_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
+
 static const char* mediaName(esp_a2d_audio_state_t state){
  switch(state){
  case ESP_A2D_AUDIO_STATE_STARTED: return "STARTED";
@@ -142,13 +195,14 @@ static constexpr uint32_t RECOVERY_PREFILL=32768;
 static bool recoveryPrefill=false; // decoder task only
 static uint8_t* netData=nullptr;
 static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
-static std::atomic<bool> netWanted{false},netOnline{false},boundary{false};
+static std::atomic<bool> netWanted{false},netOnline{false},boundary{false},stationBoundary{false};
 static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std::memory_order_acquire);}
 static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
  uint32_t last=0,deadSince=0,retry=0,attempts=0;
  uint32_t lastWifiReconnect=millis()-10000;
+ unsigned currentStation=requestedStation.load();
  for(;;){
    uint32_t now=millis();
    if(!netWanted.load()){
@@ -158,6 +212,11 @@ static void networkTask(void*){
        if(!boundary.load()){boundaryAt=nh.load();boundary=true;}
      }
      delay(20);continue;
+   }
+   if(currentStation!=requestedStation.load() && !boundary.load()){
+     if(opened){urlPtr->end();httpClientPtr->stop();}
+     opened=false;netOnline=false;currentStation=requestedStation.load();
+     boundaryAt=nh.load();stationBoundary=true;boundary.store(true,std::memory_order_release);retry=millis()-500;
    }
    if(!opened){
      if(now-retry<500){delay(10);continue;}
@@ -172,7 +231,7 @@ static void networkTask(void*){
      uint32_t started=millis();
      Serial.printf("[NET] attempt=%u start=%u\n",(unsigned)++attempts,(unsigned)started);
      mem("before HTTP open");
-     opened=urlPtr->begin(STREAM_URL,"*/*");
+     opened=urlPtr->begin(stationCount?stationUrls[currentStation]:DEFAULT_URL,"*/*");
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
      Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
      mem("after HTTP open");
@@ -217,7 +276,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.11 - AAC-LC 128kbps - recovery prebuffer");
+ Serial.println("AudioTools AAC experiment 02.8.12 - AAC-LC 128kbps - screen off and station controls");
 
  mem("setup entry");
  Preferences p;
@@ -233,6 +292,7 @@ void setup(){
  if(WiFi.status()!=WL_CONNECTED){Serial.println("WiFi failed");return;}
  WiFi.setSleep(true);
  mem("WiFi connected (modem sleep enabled)");
+ loadStationCatalog();
  mem("before A2DP constructor");
  static A2DPStream a2dp;
  mem("after A2DP constructor");
@@ -270,6 +330,7 @@ void setup(){
  a2dpPtr->setVolume(volumePercent/100.0f);
  Wire.begin(21,22,100000);
  Wire.setTimeOut(20);
+ screenOff();
  Serial.println("[VOLUME] 100% - hold A/C to adjust");
  if(!resetCodec()){Serial.println("[AAC] decoder init failed");return;}
  if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){Serial.println("[NET] task creation failed");return;}
@@ -312,9 +373,11 @@ void loop(){
    Serial.printf("[BT RECOVERY] begin returned=%d\n",ok);
    mem("after BT restart");
  }
- if(boundary.load() && (!btConnected || nt.load()==boundaryAt.load())){
+ if(boundary.load() && (!btConnected || stationBoundary.load() || nt.load()==boundaryAt.load())){
+   if(stationBoundary.load()){nt.store(boundaryAt.load(),std::memory_order_release);a2dpPtr->clear();}
    if(!btConnected)nt.store(boundaryAt.load(),std::memory_order_release);
    if(resetCodec()){
+     stationBoundary=false;
      recoveryPrefill=true;
      Serial.println("[BUFFER] Waiting for 32768 bytes after recovery");
      boundary.store(false,std::memory_order_release);
