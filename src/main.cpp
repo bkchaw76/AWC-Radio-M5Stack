@@ -150,7 +150,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8 - AAC-LC 128kbps - PCM diagnostics");
+ Serial.println("AudioTools AAC experiment 02.8.1 - AAC-LC 128kbps - 32KiB PCM");
 
  mem("setup entry");
  Preferences p;
@@ -173,7 +173,7 @@ void setup(){
  cfg.name="VAPPEBY Portable";
  cfg.wait_for_connection=true;
  cfg.auto_reconnect=true;
- cfg.tx_write_timeout_ms=1000;
+ cfg.tx_write_timeout_ms=1000; cfg.buffer_size=32768;
  mem("before URLStream constructor");
  static BoundedWiFiClient httpClient;
  httpClientPtr=&httpClient;
@@ -246,7 +246,7 @@ void loop(){
    source.set_reset_ble(false);
    source.set_auto_reconnect(peer);
    auto cfg=a2dpPtr->defaultConfig(TX_MODE);
-   cfg.name="VAPPEBY Portable";cfg.wait_for_connection=false;cfg.auto_reconnect=true;cfg.tx_write_timeout_ms=1000;
+   cfg.name="VAPPEBY Portable";cfg.wait_for_connection=false;cfg.auto_reconnect=true;cfg.tx_write_timeout_ms=1000; cfg.buffer_size=32768;
    bool ok=a2dpPtr->begin(cfg);
    Serial.printf("[BT RECOVERY] begin returned=%d\n",ok);
    mem("after BT restart");
