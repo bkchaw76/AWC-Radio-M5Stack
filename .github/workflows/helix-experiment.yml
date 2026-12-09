@@ -13,6 +13,26 @@ jobs:
           python-version: '3.11'
       - run: pip install platformio
       - run: pio run -d experiments/core2_bt_stream
+      - name: Inspect IRAM map
+        if: always()
+        run: |
+          python - <<'PY'
+          import pathlib, re
+          for p in pathlib.Path('experiments/core2_bt_stream/.pio/build').rglob('*.map'):
+              print(p)
+              s = p.read_text(errors='replace')
+              start = re.search(r'^\.iram0\.text\s', s, re.M)
+              if start:
+                  end = re.search(r'^\.[^\s]+\s', s[start.end():], re.M)
+                  section = s[start.start():start.end()+end.start()] if end else s[start.start():]
+                  print(section[:100000])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: helix-linker-map
+          path: experiments/core2_bt_stream/.pio/build/**/*.map
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: core2-helix-experimental
