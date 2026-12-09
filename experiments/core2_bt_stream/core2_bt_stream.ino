@@ -9,7 +9,7 @@
 //
 // Stream must be 44.1 kHz stereo MP3 (CBR 128k recommended), plain HTTP.
 
-#include <M5Unified.h>
+#include <Arduino.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
@@ -142,21 +142,7 @@ static int32_t a2dpCb(Frame* f, int32_t n) {           // VERIFY: signature in y
   return n;
 }
 
-static void spkTask(void*) {
-  static int16_t bufs[3][1024 * 2];                    // 1 playing + 1 queued + 1 free
-  int idx = 0;
-  for (;;) {
-    if (g_route.load() != ROUTE_INTERNAL) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
-    size_t got = popFrames(bufs[idx], 1024, pdMS_TO_TICKS(10));
-    if (!got) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
-    // playRaw returns false while the channel's queue is full
-    while (!M5.Speaker.playRaw(bufs[idx], got * 2, 44100, true, 1, 0)) {
-      if (g_route.load() != ROUTE_INTERNAL) break;
-      vTaskDelay(pdMS_TO_TICKS(2));
-    }
-    idx = (idx + 1) % 3;
-  }
-}
+// Bluetooth-only diagnostic build: internal speaker temporarily omitted.
 
 // ---------- decoder ----------
 class PcmSink : public Print {
@@ -253,36 +239,16 @@ static void startA2dpOnce() {
   g_a2dpStarted = true;
 }
 
-void audioSetRoute(Route r) {                          // call from the GUI task
-  if (r == g_route.load()) return;
-  g_route.store(r);
-  g_primed.store(false);                               // re-prime on the new sink
-  prefs.putUChar("route", r);                          // flash write: only on change
-  if (r == ROUTE_INTERNAL) {
-    if (g_a2dpStarted) {
-      a2dp.set_auto_reconnect(false);                  // otherwise it reconnects itself
-      a2dp.disconnect();                               // VERIFY: exists in your version
-    }
-  } else {
-    M5.Speaker.stop();
-    if (!g_a2dpStarted) startA2dpOnce();
-    else { a2dp.set_auto_reconnect(true); a2dp.reconnect(); }   // VERIFY
-  }
-}
-
 // ---------- Arduino entry points ----------
 void setup() {
-  auto cfg = M5.config();
-  M5.begin(cfg);
   Serial.begin(115200);
 
   prefs.begin("audio", false);
   g_spkName = prefs.getString("spk", "VAPPEBY");
-  g_route.store(prefs.getUChar("route", ROUTE_BT));
+  g_route.store(ROUTE_BT);
 
   if (!g_mp3.begin(MP3_RING) || !g_pcm.begin(PCM_RING, true)) {
     Serial.println("PSRAM alloc failed");
-    M5.Display.println("PSRAM alloc failed");
     while (true) delay(1000);
   }
   g_popMx = xSemaphoreCreateMutex();
@@ -297,17 +263,18 @@ void setup() {
   if (g_route.load() == ROUTE_BT) startA2dpOnce();     // internal-only boots skip Bluedroid entirely
 
   if (xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 2, nullptr, 1) != pdPASS ||
-      xTaskCreatePinnedToCore(decTask, "dec", 16384, nullptr, 1, nullptr, 1) != pdPASS ||
-      xTaskCreatePinnedToCore(spkTask, "spk", 4096, nullptr, 2, nullptr, 1) != pdPASS) {
+      xTaskCreatePinnedToCore(decTask, "dec", 16384, nullptr, 1, nullptr, 1) != pdPASS) {
     Serial.println("Audio task allocation failed");
     while (true) delay(1000);
   }
 }
 
 void loop() {                                          // GUI task (core 1, priority 1)
-  M5.update();
-  if (M5.BtnA.wasPressed())
-    audioSetRoute(g_route.load() == ROUTE_BT ? ROUTE_INTERNAL : ROUTE_BT);
+  static uint32_t last = 0;
+  if (millis() - last >= 5000) {
+    last = millis();
+    Serial.printf("internal free=%u MP3=%u PCM=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)g_mp3.used(), (unsigned)g_pcm.used());
+  }
 
   Snap s;
   if (xQueueReceive(g_snapQ, &s, 0) == pdTRUE) {
