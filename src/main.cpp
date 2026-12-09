@@ -142,8 +142,8 @@ static uint8_t* netData=nullptr;
 static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
 static std::atomic<bool> netWanted{false},netOnline{false},boundary{false};
 static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std::memory_order_acquire);}
-static static String savedSsid, savedPass;
-void networkTask(void*){
+static String savedSsid, savedPass;
+static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
  uint32_t last=0,deadSince=0,retry=0,attempts=0;
