@@ -93,7 +93,7 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.15 - VAPPEBY - Emotion - volume 100 - 1MiB PCM");
+  Serial.println("BT test 0.15.1 - VAPPEBY - 96kbps - Emotion - volume 100 - 1MiB PCM");
 
   pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!pcmRing){Serial.println("PCM allocation failed");return;}
@@ -142,7 +142,7 @@ class RingSource: public AudioFileSource {
 static void decodeTask(void*){
  for(;;){
   if(!session.load(std::memory_order_acquire)){vTaskDelay(1);continue;}
-  while(availableMP3()<32768 && !ended.load())vTaskDelay(1);
+  while(availableMP3()<65536 && !ended.load())vTaskDelay(1);
   RingSource source;
   RadioPcmOutput output;
   AudioGeneratorMP3 decoder(codec,29192);
@@ -197,7 +197,7 @@ void wifiTest(void*) {
   http.useHTTP10(true);
   http.setConnectTimeout(4000);
   http.setTimeout(5000);
-  const char* url="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128";
+  const char* url="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=96";
   int status=http.begin(client,url)?http.GET():-1;
   Serial.printf("[http] status=%d\n",status);
   if(status==200){
@@ -247,9 +247,9 @@ void loop() {
   if(millis()-last>=1000){last=millis();Serial.printf("PCM fill=%u silence/s=%u underruns/s=%u internal=%u\n",(unsigned)(wr.load()-rd.load()),(unsigned)silentFrames.exchange(0),(unsigned)underruns.exchange(0),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));Serial.printf("Audio state=%d callbacks/s=%lu frames/s=%lu\n",btAudioState.load(),(unsigned long)btCallbacks.exchange(0),(unsigned long)btFrames.exchange(0));}
   static uint32_t diag=0;
   if(millis()-diag>=1000){diag=millis();Serial.printf("Net fill=%u retries=%u worker stack=%u RSSI=%d\n",(unsigned)availableMP3(),(unsigned)retries.load(),(unsigned)workerStack.load(),WiFi.status()==WL_CONNECTED?WiFi.RSSI():0);}
-  static uint32_t rxLast=0;
-  if(millis()-rxLast>=1000){rxLast=millis();Serial.printf("HTTP bytes/s=%u net stack=%u session=%d ended=%d\n",(unsigned)rxBytes.exchange(0),(unsigned)netStack.load(),(int)session.load(),(int)ended.load());}
+  static uint32_t rxLast=0,rxHistory[10]={},rxIndex=0,rxCount=0;
+  if(millis()-rxLast>=1000){uint32_t now=millis(),rate=(uint64_t)rxBytes.exchange(0)*1000/(now-rxLast);rxLast=now;rxHistory[rxIndex++%10]=rate;rxCount=std::min<uint32_t>(10,rxCount+1);uint32_t sum=0;for(uint32_t i=0;i<rxCount;i++)sum+=rxHistory[i];Serial.printf("HTTP bytes/s=%u avg10=%u net stack=%u session=%d ended=%d\n",(unsigned)rate,(unsigned)(sum/rxCount),(unsigned)netStack.load(),(int)session.load(),(int)ended.load());}
   static uint32_t timing=0;
-  if(millis()-timing>=1000){timing=millis();uint32_t tick=workerTick.load();Serial.printf("Decoder loop max us=%u last progress age ms=%u\n",(unsigned)loopMaxUs.exchange(0),tick?(unsigned)(millis()-tick):0);}
+  if(millis()-timing>=1000){timing=millis();uint32_t tick=workerTick.load();Serial.printf("Decoder loop max us=%u loop entry/exit age ms=%u\n",(unsigned)loopMaxUs.exchange(0),tick?(unsigned)(millis()-tick):0);}
   delay(10);
 }
