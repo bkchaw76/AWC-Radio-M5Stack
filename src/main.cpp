@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <Wire.h>
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include "AudioTools.h"
@@ -24,6 +25,44 @@ static BufferedStream* bufferedPtr=nullptr;
 static AACDecoderHelix* aacPtr=nullptr;
 static EncodedAudioStream* decoderPtr=nullptr;
 static A2DPStream* a2dpPtr=nullptr;
+static int volumePercent=100;
+static int heldButton=-1;
+static uint32_t holdStart=0,lastVolumeStep=0,lastTouchPoll=0;
+static bool touchGesture=false;
+// Core2 FT6336U: internal I2C, raw touch coordinates including bottom buttons.
+static int readVolumeButton(){
+ Wire.beginTransmission(0x38);
+ Wire.write(0x02);
+ if(Wire.endTransmission(false)!=0) return -2;
+ if(Wire.requestFrom((uint8_t)0x38,(uint8_t)5)!=5) return -2;
+ int count=Wire.read()&0x0f;
+ int xh=Wire.read(),xl=Wire.read(),yh=Wire.read(),yl=Wire.read();
+ if(count==0) return -1;
+ if(count!=1) return 0;
+ int x=((xh&15)<<8)|xl, y=((yh&15)<<8)|yl;
+ if(y<240 || y>=280 || x>=320) return 0;
+ return x<107?1:(x>=214?3:0);
+}
+static void serviceVolume(){
+ uint32_t now=millis();
+ if(now-lastTouchPoll<20) return;
+ lastTouchPoll=now;
+ int button=readVolumeButton();
+ if(button==-1){touchGesture=false;heldButton=-1;return;}
+ if(button==-2){heldButton=-1;return;}
+ if(!touchGesture){
+   touchGesture=true;heldButton=button;holdStart=now;lastVolumeStep=now;
+ }
+ if(button!=heldButton){heldButton=-1;return;}
+ if((button!=1 && button!=3)||now-holdStart<500||now-lastVolumeStep<200) return;
+ lastVolumeStep=now;
+ int next=constrain(volumePercent+(button==1?-5:5),0,100);
+ if(next!=volumePercent){
+   volumePercent=next;
+   a2dpPtr->setVolume(volumePercent/100.0f);
+   Serial.printf("[VOLUME] %d%%\n",volumePercent);
+ }
+}
 static bool btWasConnected=true;
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
 static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
@@ -82,7 +121,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.2 - AAC-LC 128kbps - Media diagnostics");
+ Serial.println("AudioTools AAC experiment 02.3 - AAC-LC 128kbps - Touch volume");
 
  mem("setup entry");
  Preferences p;
@@ -131,6 +170,10 @@ void setup(){
  aacPtr=&aac;
  decoderPtr=&decoder;
  a2dpPtr=&a2dp;
+ a2dpPtr->setVolume(volumePercent/100.0f);
+ Wire.begin(21,22,100000);
+ Wire.setTimeOut(20);
+ Serial.println("[VOLUME] 100% - hold A/C to adjust");
  copier=&copy;
  sampleMedia();
  openStream();
@@ -140,6 +183,7 @@ void setup(){
 }
 void loop(){
  if(!a2dpPtr || !copier){delay(100);return;}
+ serviceVolume();
  sampleMedia();
  bool btConnected=a2dpPtr->isConnected();
  if(btConnected!=btWasConnected){
@@ -157,6 +201,7 @@ void loop(){
  }
  if(btConnected && streamActive){
    size_t n=copier->copy();
+   serviceVolume();
    sampleMedia();
    uint32_t now=millis();
    if(n){bytesCopied+=n;lastAudioMs=now;}
