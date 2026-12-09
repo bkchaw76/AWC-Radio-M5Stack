@@ -21,6 +21,9 @@ class BoundedWiFiClient : public WiFiClient {
 };
 static BoundedWiFiClient* httpClientPtr=nullptr;
 static uint32_t recoveries=0;
+static constexpr uint32_t DEAD_SOCKET_DEBOUNCE_MS=500;
+static uint32_t deadSocketSinceMs=0;
+static bool deadSocketPending=false;
 static StreamCopy* copier=nullptr;
 static URLStream* urlPtr=nullptr;
 static BufferedStream* bufferedPtr=nullptr;
@@ -115,6 +118,8 @@ static void mem(const char* stage){
 
 }
 static bool openStream(){
+ deadSocketPending=false;
+ deadSocketSinceMs=0;
  streamActive=false;
  urlPtr->end();
  bufferedPtr->clear();
@@ -143,7 +148,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.5 - AAC-LC 128kbps - Stall diagnostics");
+ Serial.println("AudioTools AAC experiment 02.6 - AAC-LC 128kbps - Fast dead socket recovery");
 
  mem("setup entry");
  Preferences p;
@@ -214,6 +219,7 @@ void loop(){
    btWasConnected=btConnected;
    Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
    if(!btConnected){
+     deadSocketPending=false;
      streamActive=false;
      urlPtr->end();
      bufferedPtr->clear();
@@ -228,15 +234,33 @@ void loop(){
    serviceVolume();
    sampleMedia();
    uint32_t now=millis();
-   if(n){bytesCopied+=n;lastAudioMs=now;}
-   if(WiFi.status()!=WL_CONNECTED || now-lastAudioMs>=5000){
-     auto wifi=WiFi.status();
-     int tcp=httpClientPtr->connected();
-     int avail=bufferedPtr->available();
-     Serial.printf("[RECOVERY] reason=%s wifi=%d tcp=%d avail=%d idle_ms=%u media=%s count=%u uptime=%u\n",
-       wifi!=WL_CONNECTED?"wifi_down":"copy_timeout",(int)wifi,tcp,avail,(unsigned)(now-lastAudioMs),
+   if(n){bytesCopied+=n;lastAudioMs=now;deadSocketPending=false;}
+   auto wifi=WiFi.status();
+   const char* reason=nullptr;
+   int tcp=-1,avail=-1;
+   uint32_t deadMs=0;
+   if(wifi!=WL_CONNECTED){
+     reason="wifi_down";
+   }else if(!n){
+     tcp=httpClientPtr->connected();
+     avail=bufferedPtr->available();
+     if(!tcp && avail==0){
+       if(!deadSocketPending){deadSocketPending=true;deadSocketSinceMs=now;}
+       deadMs=now-deadSocketSinceMs;
+       if(deadMs>=DEAD_SOCKET_DEBOUNCE_MS)reason="dead_socket";
+     }else{
+       deadSocketPending=false;
+     }
+     if(!reason && !deadSocketPending && now-lastAudioMs>=5000)reason="copy_timeout";
+   }
+   if(reason){
+     if(tcp<0)tcp=httpClientPtr->connected();
+     if(avail<0)avail=bufferedPtr->available();
+     Serial.printf("[RECOVERY] reason=%s wifi=%d tcp=%d avail=%d idle_ms=%u dead_ms=%u media=%s count=%u uptime=%u\n",
+       reason,(int)wifi,tcp,avail,(unsigned)(now-lastAudioMs),(unsigned)deadMs,
        mediaName(readMedia().state),(unsigned)++recoveries,(unsigned)now);
      streamActive=false;
+     deadSocketPending=false;
      urlPtr->end();
      lastRetryMs=now-3000;
    }
