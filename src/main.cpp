@@ -18,8 +18,8 @@ static void mem(const char* stage){
 }
 void setup(){
  Serial.begin(115200);
- AudioLogger::instance().begin(Serial, AudioLogger::Debug);
- Serial.println("AudioTools StreamCopy experiment 09");
+ AudioLogger::instance().begin(Serial, AudioLogger::Warning);
+ Serial.println("AudioTools StreamCopy experiment 10");
  Serial.flush();
  mem("setup entry");
  Preferences p;
@@ -93,12 +93,7 @@ void setup(){
  probe.stop();
  delay(500);
  mem("before URL begin (WiFi power save enabled)");
- url.setOnConnectCallback([](HttpRequest&, Url&, HttpRequestHeader& header){
-   header.put("User-Agent","curl/8.0");
-   header.put("Accept","*/*");
-   header.put("Host","192.168.8.8:8088");
-   header.put("Connection","close");
- });
+ url.setConnectionClose(true);
  Serial.println("[URLStream] applying curl-style request headers");
  bool opened=url.begin("http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128","*/*");
  Serial.printf("URL begin result=%d\n",opened);
