@@ -37,6 +37,7 @@ jobs:
         with:
           name: core2-helix-experimental
           path: |
+            experiments/core2_bt_stream/.pio/build/core2-helix/firmware.elf
             experiments/core2_bt_stream/.pio/build/core2-helix/firmware.bin
             experiments/core2_bt_stream/.pio/build/core2-helix/bootloader.bin
             experiments/core2_bt_stream/.pio/build/core2-helix/partitions.bin
