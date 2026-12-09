@@ -95,6 +95,7 @@ static std::atomic<uint8_t> g_route{ROUTE_BT};
 static std::atomic<bool> g_resync{false};
 static std::atomic<bool> g_primed{false};
 static bool g_a2dpStarted = false;
+static TaskHandle_t netHandle=nullptr, decHandle=nullptr;
 static std::atomic<bool> btConnected{false};
 static std::atomic<bool> btAudioReady{false};
 static SemaphoreHandle_t g_popMx;
@@ -277,7 +278,7 @@ static void startA2dpOnce() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.printf("\nAWC Radio v1.0.0-beta.26-exp.16 | build %s %s | ESP32-A2DP 1.8.7\n", __DATE__, __TIME__);
+  Serial.printf("\nAWC Radio v1.0.0-beta.26-exp.17 | build %s %s | ESP32-A2DP 1.8.7\n", __DATE__, __TIME__);
 #ifdef AWC_GIT_SHA
   Serial.println("Git: " AWC_GIT_SHA);
 #endif
@@ -308,8 +309,8 @@ void setup() {
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID.c_str(), WIFI_PASS.c_str());
 
-  if (xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 2, nullptr, 1) != pdPASS ||
-      xTaskCreatePinnedToCore(decTask, "dec", 16384, nullptr, 1, nullptr, 1) != pdPASS) {
+  if (xTaskCreatePinnedToCore(netTask, "net", 6144, nullptr, 2, &netHandle, 1) != pdPASS ||
+      xTaskCreatePinnedToCore(decTask, "dec", 12288, nullptr, 1, &decHandle, 1) != pdPASS) {
     Serial.println("Audio task allocation failed");
     while (true) delay(1000);
   }
@@ -319,6 +320,7 @@ void loop() {                                          // GUI task (core 1, prio
   static uint32_t last = 0;
   if (millis() - last >= 5000) {
     last = millis();
+    Serial.printf("stack remaining net=%u dec=%u largest=%u\n",(unsigned)(netHandle?uxTaskGetStackHighWaterMark(netHandle):0),(unsigned)(decHandle?uxTaskGetStackHighWaterMark(decHandle):0),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
     Serial.printf("internal free=%u MP3=%u PCM=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)g_mp3.used(), (unsigned)g_pcm.used());
   }
 
