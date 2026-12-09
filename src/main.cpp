@@ -215,7 +215,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.7 - AAC-LC 128kbps - no forced WiFi cycling");
+ Serial.println("AudioTools AAC experiment 02.8.10 - AAC-LC 128kbps - nonblocking PCM callback");
 
  mem("setup entry");
  Preferences p;
