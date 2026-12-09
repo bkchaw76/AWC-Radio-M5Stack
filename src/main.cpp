@@ -6,8 +6,7 @@
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
-#include <AudioFileSourceHTTPStream.h>
-#include <AudioFileSourceBuffer.h>
+#include <AudioFileSource.h>
 #include <AudioGeneratorMP3.h>
 #include <AudioOutput.h>
 #include <esp_heap_caps.h>
@@ -40,7 +39,7 @@ BluetoothA2DPSource a2dp_source;
 static constexpr uint32_t ringSize=262144;
 static constexpr uint32_t PREFILL=131072;
 static Frame* pcmRing=nullptr;
-static std::atomic<uint32_t> flushRequest{0},flushAck{0},loopMaxUs{0},workerTick{0};
+static std::atomic<uint32_t> loopMaxUs{0},workerTick{0};
 static constexpr uint32_t NET_SIZE=262144;
 static std::atomic<uint32_t> wr{0},rd{0},btCallbacks{0},btFrames{0},underruns{0},silentFrames{0};
 static std::atomic<int> btAudioState{-1};
@@ -48,12 +47,6 @@ static std::atomic<bool> prefilled{false};
 void audioStateChanged(esp_a2d_audio_state_t state,void*){btAudioState.store((int)state);}
 int32_t get_data_frames(Frame* frame,int32_t count){
  if(count<=0 || !frame)return 0;
- uint32_t req=flushRequest.load(std::memory_order_acquire);
- if(req!=flushAck.load(std::memory_order_relaxed)){
-  rd.store(wr.load(std::memory_order_acquire),std::memory_order_release);
-  prefilled.store(false,std::memory_order_relaxed);
-  flushAck.store(req,std::memory_order_release);
- }
  uint32_t r=rd.load(std::memory_order_relaxed);
  uint32_t avail=wr.load(std::memory_order_acquire)-r;
  bool play=prefilled.load(std::memory_order_relaxed);
@@ -100,7 +93,7 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.14.1 - VAPPEBY - Emotion - volume 100 - 1MiB PCM");
+  Serial.println("BT test 0.15 - VAPPEBY - Emotion - volume 100 - 1MiB PCM");
 
   pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!pcmRing){Serial.println("PCM allocation failed");return;}
@@ -115,101 +108,147 @@ void setup() {
 }
 
 static std::atomic<uint32_t> retries{0}, netFill{0}, workerStack{0};
+
+static uint8_t* compressed=nullptr;
+static void* codec=nullptr;
+static std::atomic<uint32_t> nw{0},nr{0},rxBytes{0},netStack{0};
+static std::atomic<bool> session{false},ended{false},drained{true};
+static uint32_t availableMP3(){return nw.load(std::memory_order_acquire)-nr.load(std::memory_order_acquire);}
+class RingSource: public AudioFileSource {
+ uint32_t pos=0;
+ bool opened=true;
+ public:
+ uint32_t read(void* data,uint32_t len) override {
+  if(!len)return 0;
+  uint32_t total=0;
+  while(total<len && opened){
+   uint32_t r=nr.load(std::memory_order_relaxed);
+   uint32_t n=std::min<uint32_t>(len-total,nw.load(std::memory_order_acquire)-r);
+   if(n){
+    uint32_t offset=r&(NET_SIZE-1), first=std::min<uint32_t>(n,NET_SIZE-offset);
+    memcpy((uint8_t*)data+total,compressed+offset,first);
+    if(n>first)memcpy((uint8_t*)data+total+first,compressed,n-first);
+    nr.store(r+n,std::memory_order_release);total+=n;pos+=n;
+   }else if(ended.load(std::memory_order_acquire))break;
+   else vTaskDelay(1);
+  }
+  return total;
+ }
+ bool isOpen() override{return opened;}
+ bool close() override{opened=false;return true;}
+ uint32_t getSize() override{return 0;}
+ uint32_t getPos() override{return pos;}
+};
+static void decodeTask(void*){
+ for(;;){
+  if(!session.load(std::memory_order_acquire)){vTaskDelay(1);continue;}
+  while(availableMP3()<32768 && !ended.load())vTaskDelay(1);
+  RingSource source;
+  RadioPcmOutput output;
+  AudioGeneratorMP3 decoder(codec,29192);
+  if(availableMP3() && decoder.begin(&source,&output)){
+   while(decoder.isRunning()){
+    workerTick.store(millis());
+    uint32_t t=micros();
+    bool ok=decoder.loop();
+    uint32_t elapsed=micros()-t,old=loopMaxUs.load();
+    while(elapsed>old&&!loopMaxUs.compare_exchange_weak(old,elapsed)){}
+    workerTick.store(millis());
+    workerStack.store(uxTaskGetStackHighWaterMark(nullptr));
+    if(!ok)break;
+    vTaskDelay(1);
+   }
+   decoder.stop();
+  }
+  // Signal network owner to close this session even on decoder failure.
+  drained.store(true,std::memory_order_release);
+  while(session.load(std::memory_order_acquire))vTaskDelay(1);
+ }
+}
 static void retryDelay(uint32_t &backoff){
  retries.fetch_add(1);
- netFill.store(0);
- workerStack.store(uxTaskGetStackHighWaterMark(nullptr));
  Serial.printf("[radio] retry in %u ms\n",(unsigned)backoff);
  vTaskDelay(pdMS_TO_TICKS(backoff));
- backoff=std::min<uint32_t>(10000,backoff*2);
+ backoff=std::min<uint32_t>(5000,backoff*2);
 }
 void wifiTest(void*) {
-  Preferences p;
-  String ssid, password;
-  if(p.begin("awc-radio",true)){
-    ssid=p.getString("ssid","");
-    password=p.getString("password","");
-    p.end();
+ Preferences p;
+ String ssid,password;
+ if(p.begin("awc-radio",true)){ssid=p.getString("ssid","");password=p.getString("password","");p.end();}
+ if(ssid.isEmpty()){Serial.println("WiFi: no saved credentials");vTaskDelete(nullptr);return;}
+ compressed=(uint8_t*)heap_caps_malloc(NET_SIZE,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+ codec=heap_caps_malloc(29192,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+ if(!compressed||!codec){free(compressed);free(codec);Serial.println("Allocation failed");vTaskDelete(nullptr);return;}
+ if(xTaskCreatePinnedToCore(decodeTask,"mp3-decode",6144,nullptr,2,nullptr,1)!=pdPASS){
+  free(compressed);free(codec);Serial.println("Decoder task creation failed");vTaskDelete(nullptr);return;
+ }
+ WiFi.mode(WIFI_STA);
+ uint32_t backoff=500;
+ for(;;){
+  if(WiFi.status()!=WL_CONNECTED){
+   WiFi.begin(ssid.c_str(),password.c_str());
+   uint32_t start=millis();
+   while(WiFi.status()!=WL_CONNECTED && millis()-start<20000)vTaskDelay(pdMS_TO_TICKS(250));
+   if(WiFi.status()!=WL_CONNECTED){retryDelay(backoff);continue;}
+   Serial.println("[wifi] connected");
   }
-  if(ssid.isEmpty()){Serial.println("WiFi: no saved radio credentials");vTaskDelete(nullptr);return;}
-  void* net=heap_caps_malloc(NET_SIZE,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-  void* codec=heap_caps_malloc(29192,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-  if(!net||!codec){free(net);free(codec);Serial.println("Radio allocation failed");vTaskDelete(nullptr);return;}
-  WiFi.mode(WIFI_STA);
-  uint32_t backoff=500;
-  String station;
-  for(;;){
-   if(WiFi.status()!=WL_CONNECTED){
-    WiFi.begin(ssid.c_str(),password.c_str());
-    uint32_t start=millis();
-    while(WiFi.status()!=WL_CONNECTED && millis()-start<20000)vTaskDelay(pdMS_TO_TICKS(250));
-    if(WiFi.status()!=WL_CONNECTED){Serial.println("[wifi] connection timeout");retryDelay(backoff);continue;}
-    Serial.println("[wifi] connected");
-   }
-   if(station.isEmpty()){
-    HTTPClient http;http.setTimeout(5000);
-    if(http.begin("http://192.168.8.8:8088/api/stations")&&http.GET()==200){
-     JsonDocument doc;
-     if(!deserializeJson(doc,http.getString())){
-      for(JsonObject item:doc.as<JsonArray>()){
-       String name=item["name"].as<String>();String lower=name;lower.toLowerCase();
-       if(lower.indexOf("emotion")>=0){station=name;break;}
-      }
+  WiFiClient client;
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setConnectTimeout(4000);
+  http.setTimeout(5000);
+  const char* url="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128";
+  int status=http.begin(client,url)?http.GET():-1;
+  Serial.printf("[http] status=%d\n",status);
+  if(status==200){
+   nw.store(0);nr.store(0);ended.store(false);drained.store(false);
+   session.store(true,std::memory_order_release);
+   auto* stream=http.getStreamPtr();
+   uint32_t lastRx=millis(),started=lastRx;
+   int remaining=http.getSize();
+   while(stream && !drained.load() && WiFi.status()==WL_CONNECTED){
+    netStack.store(uxTaskGetStackHighWaterMark(nullptr));
+    uint32_t w=nw.load(std::memory_order_relaxed),freeBytes=NET_SIZE-(w-nr.load(std::memory_order_acquire));
+    if(!freeBytes){lastRx=millis();vTaskDelay(1);continue;}
+    int ready=stream->available();
+    if(ready>0){
+     uint32_t offset=w&(NET_SIZE-1);
+     uint32_t n=std::min<uint32_t>(4096,std::min<uint32_t>(ready,std::min<uint32_t>(freeBytes,NET_SIZE-offset)));
+     if(remaining>=0)n=std::min<uint32_t>(n,remaining);
+     if(!n)break;
+     int got=stream->read(compressed+offset,n);
+     if(got>0){
+      nw.store(w+got,std::memory_order_release);rxBytes.fetch_add(got);
+      lastRx=millis();if(remaining>=0)remaining-=got;
+      if(millis()-started>10000)backoff=500;
      }
-    }
-    http.end();
-    if(station.isEmpty()){Serial.println("[radio] station lookup failed");retryDelay(backoff);continue;}
+    }else if(!stream->connected() || remaining==0){Serial.println("[http] EOF");break;}
+    if(millis()-lastRx>12000){Serial.println("[http] no data for 12s");break;}
+    vTaskDelay(1);
    }
-   String encoded;const char* hex="0123456789ABCDEF";
-   for(unsigned i=0;i<station.length();i++){unsigned char c=station[i];if(isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~')encoded+=(char)c;else{encoded+='%';encoded+=hex[c>>4];encoded+=hex[c&15];}}
-   Serial.printf("Radio station: %s\n",station.c_str());
-   uint32_t req=flushRequest.fetch_add(1)+1;
-   while(flushAck.load(std::memory_order_acquire)!=req)vTaskDelay(pdMS_TO_TICKS(20));
-   {
-    AudioFileSourceHTTPStream source;source.useHTTP10();
-    String url="http://192.168.8.8:8088/api/stations/"+encoded+"/stream?codec=mp3&bitrate=128";
-    if(source.open(url.c_str())){
-     AudioFileSourceBuffer buffered(&source,net,NET_SIZE);
-     uint8_t dummy=0;buffered.read(&dummy,0);
-     uint32_t start=millis();
-     while(buffered.getFillLevel()<131072&&millis()-start<10000&&WiFi.status()==WL_CONNECTED){buffered.loop();vTaskDelay(1);}
-     RadioPcmOutput output;AudioGeneratorMP3 decoder(codec,29192);
-     if(decoder.begin(&buffered,&output)){
-      uint32_t lastProgress=millis(),lastWrite=wr.load(),started=millis(),lastStats=0;
-      while(decoder.isRunning()&&WiFi.status()==WL_CONNECTED){
-       workerTick.store(millis());
-       uint32_t t=micros();
-       bool ok=decoder.loop();
-       uint32_t elapsed=micros()-t,old=loopMaxUs.load();
-       while(elapsed>old&&!loopMaxUs.compare_exchange_weak(old,elapsed)){}
-       workerTick.store(millis());
-       if(!ok){Serial.println("[radio] decoder loop ended");break;}
-       uint32_t now=millis(),w=wr.load();
-       if(w!=lastWrite || w-rd.load(std::memory_order_acquire)>=ringSize-128){lastProgress=now;lastWrite=w;}
-       if(now-lastProgress>4000){Serial.println("[radio] decoder stalled");break;}
-       if(now-started>10000)backoff=500;
-       if(now-lastStats>=1000){lastStats=now;netFill.store(buffered.getFillLevel());workerStack.store(uxTaskGetStackHighWaterMark(nullptr));}
-       vTaskDelay(1);
-      }
-      decoder.stop();
-     }
-     buffered.close();
-    }else Serial.println("[radio] stream open failed");
-   }
-   retryDelay(backoff);
-  }
+   ended.store(true,std::memory_order_release);
+   http.end();
+   while(!drained.load(std::memory_order_acquire))vTaskDelay(1);
+   session.store(false,std::memory_order_release);
+   // Give decoder time to observe the session boundary before next open.
+   vTaskDelay(pdMS_TO_TICKS(50));
+  }else http.end();
+  retryDelay(backoff);
+ }
 }
 void loop() {
   static bool wifiStarted=false;
   if(pcmRing && !wifiStarted && btAudioState.load()==2){
     wifiStarted=true;
-    if(xTaskCreatePinnedToCore(wifiTest,"wifi-test",8192,nullptr,1,nullptr,1)!=pdPASS){wifiStarted=false;Serial.println("WiFi task creation failed");delay(1000);}
+    if(xTaskCreatePinnedToCore(wifiTest,"wifi-test",6144,nullptr,1,nullptr,1)!=pdPASS){wifiStarted=false;Serial.println("WiFi task creation failed");delay(1000);}
   }
   // to prevent watchdog in release > 1.0.6
   static uint32_t last=0;
   if(millis()-last>=1000){last=millis();Serial.printf("PCM fill=%u silence/s=%u underruns/s=%u internal=%u\n",(unsigned)(wr.load()-rd.load()),(unsigned)silentFrames.exchange(0),(unsigned)underruns.exchange(0),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));Serial.printf("Audio state=%d callbacks/s=%lu frames/s=%lu\n",btAudioState.load(),(unsigned long)btCallbacks.exchange(0),(unsigned long)btFrames.exchange(0));}
   static uint32_t diag=0;
-  if(millis()-diag>=1000){diag=millis();Serial.printf("Net fill=%u retries=%u worker stack=%u RSSI=%d\n",(unsigned)netFill.load(),(unsigned)retries.load(),(unsigned)workerStack.load(),WiFi.status()==WL_CONNECTED?WiFi.RSSI():0);}
+  if(millis()-diag>=1000){diag=millis();Serial.printf("Net fill=%u retries=%u worker stack=%u RSSI=%d\n",(unsigned)availableMP3(),(unsigned)retries.load(),(unsigned)workerStack.load(),WiFi.status()==WL_CONNECTED?WiFi.RSSI():0);}
+  static uint32_t rxLast=0;
+  if(millis()-rxLast>=1000){rxLast=millis();Serial.printf("HTTP bytes/s=%u net stack=%u session=%d ended=%d\n",(unsigned)rxBytes.exchange(0),(unsigned)netStack.load(),(int)session.load(),(int)ended.load());}
   static uint32_t timing=0;
   if(millis()-timing>=1000){timing=millis();uint32_t tick=workerTick.load();Serial.printf("Decoder loop max us=%u last progress age ms=%u\n",(unsigned)loopMaxUs.exchange(0),tick?(unsigned)(millis()-tick):0);}
   delay(10);
