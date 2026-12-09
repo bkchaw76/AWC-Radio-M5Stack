@@ -91,3 +91,17 @@ s = replace_once(s, "size_t result = a2dp_buffer.writeArray(data, len);", """siz
             }""")
 p.write_text(s)
 print("AWC: PCM callback diagnostics applied")
+
+# Honor the externally supplied Client instead of allocating a default WiFiClient.
+paths = list(root.glob("*/src/AudioTools/Communication/HTTP/URLStream.h"))
+if len(paths) != 1:
+    raise RuntimeError(f"Expected one URLStream.h, found {paths}")
+p = paths[0]
+s = p.read_text()
+old = "Client& getClient(bool isSecure) {"
+new = old + "\n    if (client != nullptr) return *client;"
+if new not in s:
+    if s.count(old) != 1:
+        raise RuntimeError("URLStream getClient patch target changed")
+    p.write_text(s.replace(old, new))
+print("AWC: URLStream external client binding fixed")
