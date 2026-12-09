@@ -7,7 +7,7 @@
 
 class PcmOutput : public Print {
  public:
- static constexpr uint32_t capacity=262144, prefill=196608;
+ static constexpr uint32_t capacity=262144, prefill=65536;
  struct Stats { uint32_t calls=0, underruns=0, missing=0, min_fill=UINT32_MAX, max_gap=0,last_call=0,max_read=0,short_writes=0,dropped=0,prefill_calls=0; };
  private:
  uint8_t* data=nullptr;
