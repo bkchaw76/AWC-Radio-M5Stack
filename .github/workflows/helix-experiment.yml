@@ -15,6 +15,10 @@ jobs:
       - run: pio run -d experiments/core2_bt_stream
         env:
           PLATFORMIO_BUILD_FLAGS: '-DCORE_DEBUG_LEVEL=0 -mtext-section-literals -DAWC_GIT_SHA=\"${{ github.sha }}\"'
+      - name: Decode exp8 crash addresses
+        if: success()
+        run: |
+          ~/.platformio/packages/toolchain-xtensa-esp32/bin/xtensa-esp32-elf-addr2line -a -f -C -i -e experiments/core2_bt_stream/.pio/build/core2-helix/firmware.elf 0x401c4878 0x401c4697 0x4010bf47 0x400de94a 0x400da50f 0x400da0f7 0x400d1645 0x400d199f 0x400dfa06
       - name: Inspect IRAM map
         if: always()
         run: |
