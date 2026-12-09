@@ -18,7 +18,8 @@ static void mem(const char* stage){
 }
 void setup(){
  Serial.begin(115200);
- Serial.println("AudioTools StreamCopy experiment 07");
+ AudioLogger::instance().begin(Serial, AudioLogger::Debug);
+ Serial.println("AudioTools StreamCopy experiment 08");
  Serial.flush();
  mem("setup entry");
  Preferences p;
@@ -64,8 +65,33 @@ void setup(){
  WiFiClient probe;
  bool reachable=probe.connect(IPAddress(192,168,8,8),8088,4000);
  Serial.printf("[TCP] connected=%d\n",reachable); Serial.flush();
+ if(!reachable){probe.stop();return;}
+ probe.print("GET /api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128 HTTP/1.1\r\n"
+             "Host: 192.168.8.8:8088\r\n"
+             "User-Agent: curl/8.0\r\n"
+             "Accept: */*\r\n"
+             "Connection: close\r\n\r\n");
+ Serial.println("[RAW HTTP] response:");
+ uint32_t deadline=millis()+8000;
+ String headers;
+ headers.reserve(2048);
+ while((int32_t)(millis()-deadline)<0 && headers.length()<4096){
+   if(probe.available()){
+     headers+=(char)probe.read();
+     if(headers.endsWith("\r\n\r\n"))break;
+   }else{if(!probe.connected())break;delay(5);}
+ }
+ Serial.print(headers);
+ if(!headers.startsWith("HTTP/1.1 200") && !headers.startsWith("HTTP/1.0 200")){
+   unsigned count=0; uint32_t t=millis();
+   while(millis()-t<2000 && count<1024){
+     if(probe.available()){Serial.write(probe.read());count++;}
+     else{if(!probe.connected())break;delay(5);}
+   }
+ }
+ Serial.println("\n[RAW HTTP] end");
  probe.stop();
- if(!reachable)return;
+ delay(500);
  mem("before URL begin (WiFi power save enabled)");
  bool opened=url.begin("http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128","audio/mpeg");
  Serial.printf("URL begin result=%d\n",opened);
