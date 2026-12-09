@@ -267,7 +267,7 @@ static void startA2dpOnce() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.printf("\nAWC Radio v1.0.0-beta.26-exp.9 | build %s %s | ESP32-A2DP 1.8.7\n", __DATE__, __TIME__);
+  Serial.printf("\nAWC Radio v1.0.0-beta.26-exp.15 | build %s %s | ESP32-A2DP 1.8.7\n", __DATE__, __TIME__);
 #ifdef AWC_GIT_SHA
   Serial.println("Git: " AWC_GIT_SHA);
 #endif
@@ -291,7 +291,7 @@ void setup() {
   delay(500);
   Serial.println("[net] starting WiFi after Bluetooth");
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
+  WiFi.setSleep(true);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID.c_str(), WIFI_PASS.c_str());
 
