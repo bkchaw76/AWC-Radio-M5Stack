@@ -3,6 +3,7 @@
 #include <Preferences.h>
 #include "AudioTools.h"
 #include "AudioTools/Communication/AudioHttp.h"
+#include "AudioTools/Communication/AudioHttp.h"
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 #include "AudioTools/Communication/A2DPStream.h"
 
