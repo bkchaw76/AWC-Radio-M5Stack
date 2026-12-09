@@ -41,3 +41,53 @@ s = p.read_text()
 s = replace_once(s, "      connection_state = a2d->conn_stat.state;", '      if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) ESP_LOGW(BT_AV_TAG, "AWC disconnect reason=%d", (int)a2d->conn_stat.disc_rsn);\n      connection_state = a2d->conn_stat.state;')
 p.write_text(s)
 print("AWC: restartable Bluetooth shutdown and reason logging applied")
+
+# PCM diagnostics: counters only, no logging or allocation in audio callback.
+matches = list(root.glob("*/src/AudioTools/Communication/A2DPStream.h"))
+if len(matches) != 1:
+    raise RuntimeError("Expected one A2DPStream.h")
+p = matches[0]
+s = p.read_text()
+s = replace_once(s, "static bool is_a2dp_active = false;", """static bool is_a2dp_active = false;
+struct AwcPcmStats {
+    uint32_t calls=0, underruns=0, missing=0, min_fill=UINT32_MAX;
+    uint32_t max_gap=0, last_call=0, max_read=0, short_writes=0, dropped=0;
+};
+static portMUX_TYPE awc_pcm_mux=portMUX_INITIALIZER_UNLOCKED;
+static AwcPcmStats awc_pcm;
+static AwcPcmStats awc_pcm_snapshot() {
+    portENTER_CRITICAL(&awc_pcm_mux);
+    AwcPcmStats result=awc_pcm;
+    uint32_t last=awc_pcm.last_call;
+    awc_pcm=AwcPcmStats{};
+    awc_pcm.last_call=last;
+    portEXIT_CRITICAL(&awc_pcm_mux);
+    return result;
+}""")
+s = replace_once(s, "                result_len = a2dp_buffer.readArray((uint8_t*)data, len);", """                uint32_t started=millis();
+                uint32_t fill=a2dp_buffer.available();
+                result_len = a2dp_buffer.readArray((uint8_t*)data, len);
+                uint32_t elapsed=millis()-started;
+                portENTER_CRITICAL(&awc_pcm_mux);
+                ++awc_pcm.calls;
+                if(fill<awc_pcm.min_fill) awc_pcm.min_fill=fill;
+                if(awc_pcm.last_call && started-awc_pcm.last_call>awc_pcm.max_gap)
+                    awc_pcm.max_gap=started-awc_pcm.last_call;
+                awc_pcm.last_call=started;
+                if(elapsed>awc_pcm.max_read) awc_pcm.max_read=elapsed;
+                if(result_len<len) { ++awc_pcm.underruns; awc_pcm.missing+=len-(result_len>0?result_len:0); }
+                portEXIT_CRITICAL(&awc_pcm_mux);""")
+s = replace_once(s, "if (timeout <= 0) return 0;", """if (timeout <= 0) {
+                           portENTER_CRITICAL(&awc_pcm_mux);
+                           ++awc_pcm.short_writes; awc_pcm.dropped+=len;
+                           portEXIT_CRITICAL(&awc_pcm_mux);
+                           return 0;
+                       }""")
+s = replace_once(s, "size_t result = a2dp_buffer.writeArray(data, len);", """size_t result = a2dp_buffer.writeArray(data, len);
+            if(result<len) {
+                portENTER_CRITICAL(&awc_pcm_mux);
+                ++awc_pcm.short_writes; awc_pcm.dropped+=len-result;
+                portEXIT_CRITICAL(&awc_pcm_mux);
+            }""")
+p.write_text(s)
+print("AWC: PCM callback diagnostics applied")
