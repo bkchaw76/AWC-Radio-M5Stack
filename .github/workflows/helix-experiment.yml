@@ -1,0 +1,23 @@
+name: Core2 Helix experiment
+on:
+  push:
+    branches: [experimental/beta26-helix]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install platformio
+      - run: pio run -d experiments/core2_bt_stream
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core2-helix-experimental
+          path: |
+            experiments/core2_bt_stream/.pio/build/core2-helix/firmware.bin
+            experiments/core2_bt_stream/.pio/build/core2-helix/bootloader.bin
+            experiments/core2_bt_stream/.pio/build/core2-helix/partitions.bin
+          if-no-files-found: error
