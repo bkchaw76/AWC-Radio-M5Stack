@@ -95,6 +95,8 @@ static std::atomic<uint8_t> g_route{ROUTE_BT};
 static std::atomic<bool> g_resync{false};
 static std::atomic<bool> g_primed{false};
 static bool g_a2dpStarted = false;
+static std::atomic<bool> btConnected{false};
+static std::atomic<bool> btAudioReady{false};
 static SemaphoreHandle_t g_popMx;
 static QueueHandle_t g_snapQ;
 
@@ -251,6 +253,14 @@ static void startA2dpOnce() {
   a2dp.set_auto_reconnect(false);                       // library reconnects to last peer
   Serial.printf("[bt] before start: heap=%u internal=%u largest=%u stack=%u\n", (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
   Serial.println("[bt] starting A2DP"); Serial.flush();
+  a2dp.set_on_connection_state_changed([](esp_a2d_connection_state_t state, void*) {
+    btConnected.store(state == ESP_A2D_CONNECTION_STATE_CONNECTED);
+    Serial.printf("[bt] connection state=%d internal=%u\n",(int)state,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+  },nullptr);
+  a2dp.set_on_audio_state_changed([](esp_a2d_audio_state_t state, void*) {
+    btAudioReady.store(state == ESP_A2D_AUDIO_STATE_STARTED);
+    Serial.printf("[bt] audio state=%d\n",(int)state);
+  },nullptr);
   a2dp.set_local_name("GTA VI Radio");
   a2dp.set_data_callback_in_frames(a2dpCb);
   a2dp.set_ssid_callback([](const char* name, esp_bd_addr_t, int) -> bool {
@@ -267,7 +277,7 @@ static void startA2dpOnce() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.printf("\nAWC Radio v1.0.0-beta.26-exp.15 | build %s %s | ESP32-A2DP 1.8.7\n", __DATE__, __TIME__);
+  Serial.printf("\nAWC Radio v1.0.0-beta.26-exp.16 | build %s %s | ESP32-A2DP 1.8.7\n", __DATE__, __TIME__);
 #ifdef AWC_GIT_SHA
   Serial.println("Git: " AWC_GIT_SHA);
 #endif
@@ -288,7 +298,10 @@ void setup() {
 
   if (!g_popMx || !g_snapQ) { Serial.println("RTOS allocation failed"); while (true) delay(1000); }
   if (g_route.load() == ROUTE_BT) startA2dpOnce();
-  delay(500);
+  Serial.println("[bt] waiting for speaker connection before WiFi and decoder");
+  while (!btConnected.load()) { delay(1000); }
+  delay(1000);
+  Serial.printf("[bt] connected; internal=%u largest=%u\n",(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
   Serial.println("[net] starting WiFi after Bluetooth");
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(true);
