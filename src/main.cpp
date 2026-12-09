@@ -73,13 +73,13 @@ void connectionState(esp_a2d_connection_state_t state, void*) {
 bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
    Serial.print("available SSID: ");
    Serial.println(ssid);
-   return ssid && strcmp(ssid, "Mi True Wireless Earphones") == 0;
+   return ssid && strcmp(ssid, "VAPPEBY Portable") == 0;
 }
 
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.12 - PSRAM MP3 decoder");
+  Serial.println("BT test 0.12 - VAPPEBY - PSRAM MP3 decoder");
 
   pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!pcmRing){Serial.println("PCM allocation failed");return;}
