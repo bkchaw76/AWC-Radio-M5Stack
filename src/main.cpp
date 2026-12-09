@@ -92,7 +92,7 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.13 - VAPPEBY - Emotion - volume 100 - 512KiB PCM");
+  Serial.println("BT test 0.14 - VAPPEBY - Emotion - volume 100 - 512KiB PCM");
 
   pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!pcmRing){Serial.println("PCM allocation failed");return;}
@@ -106,6 +106,15 @@ void setup() {
 
 }
 
+static std::atomic<uint32_t> retries{0}, netFill{0}, workerStack{0};
+static void retryDelay(uint32_t &backoff){
+ retries.fetch_add(1);
+ netFill.store(0);
+ workerStack.store(uxTaskGetStackHighWaterMark(nullptr));
+ Serial.printf("[radio] retry in %u ms\n",(unsigned)backoff);
+ vTaskDelay(pdMS_TO_TICKS(backoff));
+ backoff=std::min<uint32_t>(10000,backoff*2);
+}
 void wifiTest(void*) {
   Preferences p;
   String ssid, password;
@@ -115,51 +124,75 @@ void wifiTest(void*) {
     p.end();
   }
   if(ssid.isEmpty()){Serial.println("WiFi: no saved radio credentials");vTaskDelete(nullptr);return;}
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid.c_str(),password.c_str());
-  while(WiFi.status()!=WL_CONNECTED){Serial.printf("WiFi status=%d\n",(int)WiFi.status());vTaskDelay(pdMS_TO_TICKS(1000));}
-  String station;
-  {HTTPClient http;http.setTimeout(5000);
-   if(http.begin("http://192.168.8.8:8088/api/stations")&&http.GET()==200){
-    JsonDocument doc;if(!deserializeJson(doc,http.getString())){
-     for(JsonObject item:doc.as<JsonArray>()){
-      String name=item["name"].as<String>(); String lower=name; lower.toLowerCase();
-      if(lower.indexOf("emotion")>=0){station=name;break;}
-     }
-   }
-   }http.end();}
-  if(station.isEmpty()){Serial.println("No station found");vTaskDelete(nullptr);return;}
-  String encoded;const char* hex="0123456789ABCDEF";
-  for(unsigned i=0;i<station.length();i++){unsigned char c=station[i];if(isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~')encoded+=(char)c;else{encoded+='%';encoded+=hex[c>>4];encoded+=hex[c&15];}}
-  Serial.printf("Radio station: %s\n",station.c_str());
   void* net=heap_caps_malloc(131072,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   void* codec=heap_caps_malloc(29192,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-  Serial.printf("Radio memory: net=%p codec=%p internal=%u largest=%u\n",net,codec,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
-  if(net&&codec){
-   AudioFileSourceHTTPStream source;source.useHTTP10();
-   String url="http://192.168.8.8:8088/api/stations/"+encoded+"/stream?codec=mp3&bitrate=128";
-   if(source.open(url.c_str())){
-    AudioFileSourceBuffer buffered(&source,net,131072);
-    uint8_t dummy=0;buffered.read(&dummy,0);
-    uint32_t start=millis();while(buffered.getFillLevel()<65536&&millis()-start<5000){buffered.loop();vTaskDelay(1);}
-    RadioPcmOutput output;AudioGeneratorMP3 decoder(codec,29192);
-    if(decoder.begin(&buffered,&output)){
-     while(decoder.isRunning()){if(!decoder.loop())break;vTaskDelay(1);}
-     decoder.stop();
+  if(!net||!codec){free(net);free(codec);Serial.println("Radio allocation failed");vTaskDelete(nullptr);return;}
+  WiFi.mode(WIFI_STA);
+  uint32_t backoff=500;
+  String station;
+  for(;;){
+   if(WiFi.status()!=WL_CONNECTED){
+    WiFi.begin(ssid.c_str(),password.c_str());
+    uint32_t start=millis();
+    while(WiFi.status()!=WL_CONNECTED && millis()-start<20000)vTaskDelay(pdMS_TO_TICKS(250));
+    if(WiFi.status()!=WL_CONNECTED){Serial.println("[wifi] connection timeout");retryDelay(backoff);continue;}
+    Serial.println("[wifi] connected");
+   }
+   if(station.isEmpty()){
+    HTTPClient http;http.setTimeout(5000);
+    if(http.begin("http://192.168.8.8:8088/api/stations")&&http.GET()==200){
+     JsonDocument doc;
+     if(!deserializeJson(doc,http.getString())){
+      for(JsonObject item:doc.as<JsonArray>()){
+       String name=item["name"].as<String>();String lower=name;lower.toLowerCase();
+       if(lower.indexOf("emotion")>=0){station=name;break;}
+      }
+     }
     }
-    buffered.close();
-   }else Serial.println("Stream open failed");
+    http.end();
+    if(station.isEmpty()){Serial.println("[radio] station lookup failed");retryDelay(backoff);continue;}
+   }
+   String encoded;const char* hex="0123456789ABCDEF";
+   for(unsigned i=0;i<station.length();i++){unsigned char c=station[i];if(isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~')encoded+=(char)c;else{encoded+='%';encoded+=hex[c>>4];encoded+=hex[c&15];}}
+   Serial.printf("Radio station: %s\n",station.c_str());
+   {
+    AudioFileSourceHTTPStream source;source.useHTTP10();
+    String url="http://192.168.8.8:8088/api/stations/"+encoded+"/stream?codec=mp3&bitrate=128";
+    if(source.open(url.c_str())){
+     AudioFileSourceBuffer buffered(&source,net,131072);
+     uint8_t dummy=0;buffered.read(&dummy,0);
+     uint32_t start=millis();
+     while(buffered.getFillLevel()<65536&&millis()-start<5000&&WiFi.status()==WL_CONNECTED){buffered.loop();vTaskDelay(1);}
+     RadioPcmOutput output;AudioGeneratorMP3 decoder(codec,29192);
+     if(decoder.begin(&buffered,&output)){
+      uint32_t lastProgress=millis(),lastWrite=wr.load(),started=millis(),lastStats=0;
+      while(decoder.isRunning()&&WiFi.status()==WL_CONNECTED){
+       if(!decoder.loop())break;
+       uint32_t now=millis(),w=wr.load();
+       if(w!=lastWrite || w-rd.load(std::memory_order_acquire)>=ringSize-128){lastProgress=now;lastWrite=w;}
+       if(now-lastProgress>4000){Serial.println("[radio] decoder stalled");break;}
+       if(now-started>10000)backoff=500;
+       if(now-lastStats>=1000){lastStats=now;netFill.store(buffered.getFillLevel());workerStack.store(uxTaskGetStackHighWaterMark(nullptr));}
+       vTaskDelay(1);
+      }
+      decoder.stop();
+     }
+     buffered.close();
+    }else Serial.println("[radio] stream open failed");
+   }
+   retryDelay(backoff);
   }
-  free(net);free(codec);Serial.println("Radio worker ended");vTaskDelete(nullptr);
 }
 void loop() {
   static bool wifiStarted=false;
   if(pcmRing && !wifiStarted && btAudioState.load()==2){
     wifiStarted=true;
-    if(xTaskCreatePinnedToCore(wifiTest,"wifi-test",8192,nullptr,1,nullptr,1)!=pdPASS)Serial.println("WiFi task creation failed");
+    if(xTaskCreatePinnedToCore(wifiTest,"wifi-test",8192,nullptr,1,nullptr,1)!=pdPASS){wifiStarted=false;Serial.println("WiFi task creation failed");delay(1000);}
   }
   // to prevent watchdog in release > 1.0.6
   static uint32_t last=0;
   if(millis()-last>=1000){last=millis();Serial.printf("PCM fill=%u silence/s=%u underruns/s=%u internal=%u\n",(unsigned)(wr.load()-rd.load()),(unsigned)silentFrames.exchange(0),(unsigned)underruns.exchange(0),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));Serial.printf("Audio state=%d callbacks/s=%lu frames/s=%lu\n",btAudioState.load(),(unsigned long)btCallbacks.exchange(0),(unsigned long)btFrames.exchange(0));}
+  static uint32_t diag=0;
+  if(millis()-diag>=1000){diag=millis();Serial.printf("Net fill=%u retries=%u worker stack=%u RSSI=%d\n",(unsigned)netFill.load(),(unsigned)retries.load(),(unsigned)workerStack.load(),WiFi.status()==WL_CONNECTED?WiFi.RSSI():0);}
   delay(10);
 }
