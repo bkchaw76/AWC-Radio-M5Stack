@@ -92,19 +92,6 @@ static void changeStation(int delta){
  requestedStation.store(next);
  Serial.printf("[STATION] %u/%u %s\n",next+1,stationCount,stationUrls[next]);
 }
-static int readPmic(uint8_t reg){
- Wire.beginTransmission(0x34);Wire.write(reg);
- if(Wire.endTransmission(false)!=0 || Wire.requestFrom((uint8_t)0x34,(uint8_t)1)!=1)return -1;
- return Wire.read();
-}
-static void screenOff(){
- // Original Core2 AXP192: LDO2 powers the LCD backlight. Preserve other rails.
- if(readPmic(0x03)!=0x03){Serial.println("[LCD] unsupported PMIC; backlight unchanged");return;}
- int value=readPmic(0x12);
- if(value<0)return;
- Wire.beginTransmission(0x34);Wire.write(0x12);Wire.write((uint8_t)(value & ~0x04));
- Serial.printf("[LCD] backlight off result=%d\n",Wire.endTransmission());
-}
 // Core2 FT6336U: internal I2C, raw touch coordinates including bottom buttons.
 static int readVolumeButton(){
  Wire.beginTransmission(0x38);
@@ -276,7 +263,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.12 - AAC-LC 128kbps - screen off and station controls");
+ Serial.println("AudioTools AAC experiment 02.8.12.2 - AAC-LC 128kbps - station controls only");
 
  mem("setup entry");
  Preferences p;
@@ -330,7 +317,6 @@ void setup(){
  a2dpPtr->setVolume(volumePercent/100.0f);
  Wire.begin(21,22,100000);
  Wire.setTimeOut(20);
- screenOff();
  Serial.println("[VOLUME] 100% - hold A/C to adjust");
  if(!resetCodec()){Serial.println("[AAC] decoder init failed");return;}
  if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){Serial.println("[NET] task creation failed");return;}
