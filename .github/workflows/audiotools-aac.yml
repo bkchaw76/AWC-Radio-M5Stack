@@ -1,7 +1,7 @@
 name: AudioTools AAC experiment
 on:
   push:
-    branches: [experimental/audiotools-aac-025]
+    branches: [experimental/audiotools-aac-026]
   workflow_dispatch:
 jobs:
   build:
@@ -15,7 +15,7 @@ jobs:
       - run: pio run
       - uses: actions/upload-artifact@v4
         with:
-          name: audiotools-aac-025
+          name: audiotools-aac-026
           path: |
             .pio/build/*/firmware.bin
             .pio/build/*/bootloader.bin
