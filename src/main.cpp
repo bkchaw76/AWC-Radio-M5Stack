@@ -5,7 +5,7 @@
 #include <esp_heap_caps.h>
 #include "AudioTools.h"
 #include "AudioTools/Communication/AudioHttp.h"
-#include "AudioTools/AudioCodecs/CodecAACHelix.h"
+#include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 #include "AudioTools/Communication/A2DPStream.h"
 
 // URLStream uses Client::connect(host, port); bound that actual socket attempt.
@@ -27,7 +27,7 @@ static bool deadSocketPending=false;
 static StreamCopy* copier=nullptr;
 static URLStream* urlPtr=nullptr;
 static BufferedStream* bufferedPtr=nullptr;
-static AACDecoderHelix* aacPtr=nullptr;
+static MP3DecoderHelix* mp3Ptr=nullptr;
 static EncodedAudioStream* decoderPtr=nullptr;
 static A2DPStream* a2dpPtr=nullptr;
 static int volumePercent=100;
@@ -90,7 +90,7 @@ static MediaSnapshot readMedia(){
 static bool btWasConnected=true;
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
 static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
-static const char* STREAM_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
+static const char* STREAM_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128";
 static const char* mediaName(esp_a2d_audio_state_t state){
  switch(state){
  case ESP_A2D_AUDIO_STATE_STARTED: return "STARTED";
@@ -123,7 +123,7 @@ static bool openStream(){
  streamActive=false;
  urlPtr->end();
  bufferedPtr->clear();
- if(codecStarted){aacPtr->end();codecStarted=false;}
+ if(codecStarted){mp3Ptr->end();codecStarted=false;}
  WiFi.setSleep(true);
  urlPtr->setPowerSave(true);
  urlPtr->setConnectionClose(true);
@@ -136,8 +136,8 @@ static bool openStream(){
    return false;
  }
  // Initialize the wrapper once; later restart only its codec.
- bool ok=wrapperStarted ? aacPtr->begin() : decoderPtr->begin();
- if(!ok){Serial.println("[STREAM] Decoder begin failed");urlPtr->end();aacPtr->end();return false;}
+ bool ok=wrapperStarted ? mp3Ptr->begin() : decoderPtr->begin();
+ if(!ok){Serial.println("[STREAM] Decoder begin failed");urlPtr->end();mp3Ptr->end();return false;}
  wrapperStarted=true;
  codecStarted=true;
  streamActive=true;
@@ -148,7 +148,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.6 - AAC-LC 128kbps - Fast dead socket recovery");
+ Serial.println("AudioTools MP3 experiment 02.6 - MP3 128kbps - Fast dead socket recovery");
 
  mem("setup entry");
  Preferences p;
@@ -179,9 +179,9 @@ void setup(){
  static URLStream url(httpClient);
  url.setTimeout(3000);
  mem("after URLStream constructor");
- static AACDecoderHelix aac;
+ static MP3DecoderHelix mp3;
  mem("after Helix constructor");
- static EncodedAudioStream decoder(&a2dp,&aac);
+ static EncodedAudioStream decoder(&a2dp,&mp3);
  mem("after decoder constructor");
  static BufferedStream buffered(65536,url);
  mem("after 64KiB buffer constructor");
@@ -196,7 +196,7 @@ void setup(){
  Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
  urlPtr=&url;
  bufferedPtr=&buffered;
- aacPtr=&aac;
+ mp3Ptr=&mp3;
  decoderPtr=&decoder;
  a2dpPtr=&a2dp;
  a2dpPtr->setVolume(volumePercent/100.0f);
@@ -223,7 +223,7 @@ void loop(){
      streamActive=false;
      urlPtr->end();
      bufferedPtr->clear();
-     if(codecStarted){aacPtr->end();codecStarted=false;}
+     if(codecStarted){mp3Ptr->end();codecStarted=false;}
    }else{
      lastAudioMs=millis();
      lastRetryMs=millis()-3000;
@@ -269,7 +269,7 @@ void loop(){
      Serial.println("[RECOVERY] Reconnecting WiFi");
      WiFi.reconnect();
    }else{
-     Serial.println("[RECOVERY] Reopening AAC stream");
+     Serial.println("[RECOVERY] Reopening MP3 stream");
      openStream();
    }
    lastRetryMs=millis();
