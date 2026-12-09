@@ -138,6 +138,8 @@ static void mem(const char* stage){
 // Single producer HTTP task, single consumer decoder. One pending session
 // boundary at a time; reconnect can open before old compressed data drains.
 static constexpr uint32_t NET_CAP=65536;
+static constexpr uint32_t RECOVERY_PREFILL=32768;
+static bool recoveryPrefill=false; // decoder task only
 static uint8_t* netData=nullptr;
 static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
 static std::atomic<bool> netWanted{false},netOnline{false},boundary{false};
@@ -215,7 +217,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.10 - AAC-LC 128kbps - nonblocking PCM callback");
+ Serial.println("AudioTools AAC experiment 02.8.11 - AAC-LC 128kbps - recovery prebuffer");
 
  mem("setup entry");
  Preferences p;
@@ -312,9 +314,18 @@ void loop(){
  }
  if(boundary.load() && (!btConnected || nt.load()==boundaryAt.load())){
    if(!btConnected)nt.store(boundaryAt.load(),std::memory_order_release);
-   if(resetCodec())boundary=false;
+   if(resetCodec()){
+     recoveryPrefill=true;
+     Serial.println("[BUFFER] Waiting for 32768 bytes after recovery");
+     boundary.store(false,std::memory_order_release);
+   }
  }
- if(btConnected && codecStarted){
+ // Drain an old session even if it ended before reaching the prefill target.
+ if(recoveryPrefill && !boundary.load() && netOnline.load() && netFill()>=RECOVERY_PREFILL){
+   recoveryPrefill=false;
+   Serial.printf("[BUFFER] Ready: %u bytes\n",(unsigned)netFill());
+ }
+ if(btConnected && codecStarted && (!recoveryPrefill || boundary.load())){
    uint32_t t=nt.load(std::memory_order_relaxed);
    uint32_t available=nh.load(std::memory_order_acquire)-t;
    if(available){
