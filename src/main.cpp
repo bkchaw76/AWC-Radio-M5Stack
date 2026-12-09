@@ -3,7 +3,6 @@
 #include <soc/soc_memory_layout.h>
 #include <WiFi.h>
 #include <Wire.h>
-#include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <esp_heap_caps.h>
@@ -62,11 +61,12 @@ static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%209
 static void loadStationCatalog(){
  stationUrls=(char (*)[512])heap_caps_malloc(MAX_STATIONS*512,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
  if(!stationUrls)return;
- HTTPClient http;
- http.setConnectTimeout(1500);http.setTimeout(3500);
- if(http.begin("http://192.168.8.8:8088/api/stations") && http.GET()==200){
+ BoundedWiFiClient client;
+ URLStream catalog(client);
+ catalog.setPowerSave(true);catalog.setConnectionClose(true);catalog.setTimeout(3000);
+ if(catalog.begin("http://192.168.8.8:8088/api/stations","application/json")){
    JsonDocument doc;
-   if(!deserializeJson(doc,http.getString())){
+   if(!deserializeJson(doc,catalog)){
      for(JsonObject item:doc.as<JsonArray>()){
        const char* name=item["name"];
        if(!name || !*name || stationCount>=MAX_STATIONS)continue;
@@ -83,7 +83,7 @@ static void loadStationCatalog(){
      }
    }
  }
- http.end();
+ catalog.end();client.stop();
  Serial.printf("[STATIONS] loaded=%u\n",stationCount);
 }
 static void changeStation(int delta){
