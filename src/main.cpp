@@ -63,7 +63,27 @@ static void serviceVolume(){
    Serial.printf("[VOLUME] %d%%\n",volumePercent);
  }
 }
-static bool btWasConnected=true;
+struct MediaSnapshot {
+ esp_a2d_audio_state_t state;
+ uint32_t tsMs;
+ uint32_t sequence;
+};
+static portMUX_TYPE mediaMux=portMUX_INITIALIZER_UNLOCKED;
+static MediaSnapshot media={ESP_A2D_AUDIO_STATE_STOPPED,0,0};
+static void onA2dpAudioState(esp_a2d_audio_state_t state,void*){
+ uint32_t now=millis();
+ portENTER_CRITICAL(&mediaMux);
+ media.state=state;media.tsMs=now;++media.sequence;
+ portEXIT_CRITICAL(&mediaMux);
+}
+static MediaSnapshot readMedia(){
+ portENTER_CRITICAL(&mediaMux);
+ MediaSnapshot snap=media;
+ portEXIT_CRITICAL(&mediaMux);
+ return snap;
+}
+static bool btWasConnected=true, waitingMedia=false;
+static uint32_t btReconnectMs=0, disconnectSequence=0;
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
 static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
 static const char* STREAM_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
@@ -76,13 +96,13 @@ static const char* mediaName(esp_a2d_audio_state_t state){
  }
 }
 static esp_a2d_audio_state_t sampleMedia(){
- auto state=a2dpPtr->source().get_audio_state();
- static int previous=-1;
- if(previous!=static_cast<int>(state)){
-   previous=static_cast<int>(state);
-   Serial.printf("[%u] [A2DP] media=%s\n",(unsigned)millis(),mediaName(state));
+ auto snap=readMedia();
+ static uint32_t previous=UINT32_MAX;
+ if(previous!=snap.sequence){
+   previous=snap.sequence;
+   Serial.printf("[%u] [A2DP] media=%s event=%u observed=%u\n",(unsigned)snap.tsMs,mediaName(snap.state),(unsigned)snap.sequence,(unsigned)millis());
  }
- return state;
+ return snap.state;
 }
 static void mem(const char* stage){
  Serial.printf("[%s] internal free=%u largest=%u PSRAM free=%u largest=%u\n",stage,
@@ -121,7 +141,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.3 - AAC-LC 128kbps - Touch volume");
+ Serial.println("AudioTools AAC experiment 02.4 - AAC-LC 128kbps - Media readiness");
 
  mem("setup entry");
  Preferences p;
@@ -160,6 +180,7 @@ void setup(){
  static StreamCopy copy(decoder,buffered);
  mem("after copier constructor");
  url.setPowerSave(true);
+ a2dp.source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
  mem("before A2DP begin");
  if(!a2dp.begin(cfg)){Serial.println("[A2DP] begin failed");return;}
  mem("after A2DP begin");
@@ -175,8 +196,14 @@ void setup(){
  Wire.setTimeOut(20);
  Serial.println("[VOLUME] 100% - hold A/C to adjust");
  copier=&copy;
+ uint32_t waitStart=millis();
+ while(a2dpPtr->isConnected() && readMedia().state!=ESP_A2D_AUDIO_STATE_STARTED && millis()-waitStart<3000){
+   serviceVolume();sampleMedia();delay(20);
+ }
+ auto snap=readMedia();
+ Serial.printf("[A2DP] post-wait media=%s waited=%u ms last_change=%u\n",mediaName(snap.state),(unsigned)(millis()-waitStart),(unsigned)snap.tsMs);
  sampleMedia();
- openStream();
+ if(a2dpPtr->isConnected())openStream();
  sampleMedia();
  lastRetryMs=lastLogMs=millis();
  mem("after stream begin");
@@ -190,13 +217,24 @@ void loop(){
    btWasConnected=btConnected;
    Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
    if(!btConnected){
+     waitingMedia=false;
+     disconnectSequence=readMedia().sequence;
      streamActive=false;
      urlPtr->end();
      bufferedPtr->clear();
      if(codecStarted){aacPtr->end();codecStarted=false;}
    }else{
-     lastAudioMs=millis();
-     lastRetryMs=millis()-3000;
+     btReconnectMs=millis();
+     waitingMedia=true;
+     lastAudioMs=btReconnectMs;
+     lastRetryMs=btReconnectMs-3000;
+   }
+ }
+ if(btConnected && waitingMedia){
+   auto snap=readMedia();
+   if((snap.state==ESP_A2D_AUDIO_STATE_STARTED && snap.sequence!=disconnectSequence) || millis()-btReconnectMs>=3000){
+     waitingMedia=false;
+     Serial.printf("[A2DP] reconnect wait media=%s waited=%u ms last_change=%u\n",mediaName(snap.state),(unsigned)(millis()-btReconnectMs),(unsigned)snap.tsMs);
    }
  }
  if(btConnected && streamActive){
@@ -211,7 +249,7 @@ void loop(){
      urlPtr->end();
      lastRetryMs=now-3000;
    }
- }else if(btConnected && millis()-lastRetryMs>=3000){
+ }else if(btConnected && !waitingMedia && millis()-lastRetryMs>=3000){
    if(WiFi.status()!=WL_CONNECTED){
      Serial.println("[RECOVERY] Reconnecting WiFi");
      WiFi.reconnect();
