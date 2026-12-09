@@ -53,6 +53,7 @@ static int volumePercent=100;
 static int heldButton=-1;
 static uint32_t holdStart=0,lastVolumeStep=0,lastTouchPoll=0;
 static bool touchGesture=false;
+static uint32_t touchRetryAt=0;
 static constexpr unsigned MAX_STATIONS=128;
 static char (*stationUrls)[512]=nullptr;
 static unsigned stationCount=0;
@@ -98,11 +99,11 @@ static int readPmic(uint8_t reg){
  return Wire.read();
 }
 static void screenOff(){
- // Original Core2 AXP192: LDO2 powers the LCD backlight. Preserve other rails.
+ // Original Core2 AXP192: LDO3 powers the LCD backlight. Preserve other rails.
  if(readPmic(0x03)!=0x03){Serial.println("[LCD] unsupported PMIC; backlight unchanged");return;}
  int value=readPmic(0x12);
  if(value<0)return;
- Wire.beginTransmission(0x34);Wire.write(0x12);Wire.write((uint8_t)(value & ~0x04));
+ Wire.beginTransmission(0x34);Wire.write(0x12);Wire.write((uint8_t)(value & ~0x08));
  Serial.printf("[LCD] backlight off result=%d\n",Wire.endTransmission());
 }
 // Core2 FT6336U: internal I2C, raw touch coordinates including bottom buttons.
@@ -121,11 +122,11 @@ static int readVolumeButton(){
 }
 static void serviceVolume(){
  uint32_t now=millis();
- if(now-lastTouchPoll<20) return;
+ if((int32_t)(now-touchRetryAt)<0 || now-lastTouchPoll<20) return;
  lastTouchPoll=now;
  int button=readVolumeButton();
  if(button==-1){if(touchGesture && (heldButton==1 || heldButton==3) && now-holdStart>=30 && now-holdStart<500)changeStation(heldButton==1?-1:1);touchGesture=false;heldButton=-1;return;}
- if(button==-2){heldButton=-1;return;}
+ if(button==-2){heldButton=-1;touchGesture=false;touchRetryAt=now+1000;return;}
  if(!touchGesture){
    touchGesture=true;heldButton=button;holdStart=now;lastVolumeStep=now;
  }
@@ -276,7 +277,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.12 - AAC-LC 128kbps - screen off and station controls");
+ Serial.println("AudioTools AAC experiment 02.8.12.1 - AAC-LC 128kbps - screen off and station controls");
 
  mem("setup entry");
  Preferences p;
