@@ -93,18 +93,18 @@ static void changeStation(int delta){
  Serial.printf("[STATION] %u/%u %s\n",next+1,stationCount,stationUrls[next]);
 }
 // Core2 FT6336U: internal I2C, raw touch coordinates including bottom buttons.
-static int readVolumeButton(){
- Wire.beginTransmission(0x38);
- Wire.write(0x02);
- if(Wire.endTransmission(false)!=0) return -2;
- if(Wire.requestFrom((uint8_t)0x38,(uint8_t)5)!=5) return -2;
- int count=Wire.read()&0x0f;
- int xh=Wire.read(),xl=Wire.read(),yh=Wire.read(),yl=Wire.read();
- if(count==0) return -1;
- if(count!=1) return 0;
- int x=((xh&15)<<8)|xl, y=((yh&15)<<8)|yl;
- if(y<240 || y>=280 || x>=320) return 0;
- return x<107?1:(x>=214?3:0);
+static int readVolumeButton() {
+  Wire.beginTransmission(0x38);
+  Wire.write(0x02);
+  if (Wire.endTransmission(true) != 0) return -2;
+  if (Wire.requestFrom((uint8_t)0x38, (uint8_t)5, (uint8_t)true) != 5) return -2;
+ int count = Wire.read() & 0x0f;
+  int xh = Wire.read(), xl = Wire.read(), yh = Wire.read(), yl = Wire.read();
+ if (count == 0) return -1;
+  if (count != 1) return 0;
+  int x = ((xh & 15) << 8) | xl, y = ((yh & 15) << 8) | yl;
+  if (y < 240 || y >= 280 || x >= 320) return 0;
+  return x < 107 ? 1 : (x >= 214 ? 3 : 0);
 }
 static void serviceVolume(){
  uint32_t now=millis();
