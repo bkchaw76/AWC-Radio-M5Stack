@@ -249,7 +249,8 @@ static void startA2dpOnce() {
   // Let the A2DP library manage controller memory release.
   Serial.println("[bt] configuring A2DP");
   a2dp.set_auto_reconnect(false);                       // library reconnects to last peer
-  Serial.println("[bt] starting A2DP");
+  Serial.printf("[bt] before start: heap=%u internal=%u largest=%u stack=%u\n", (unsigned)ESP.getFreeHeap(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT), (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  Serial.println("[bt] starting A2DP"); Serial.flush();
   a2dp.set_local_name("GTA VI Radio");
   a2dp.set_data_callback_in_frames(a2dpCb);
   a2dp.set_ssid_callback([](const char* name, esp_bd_addr_t, int) -> bool {
@@ -266,7 +267,7 @@ static void startA2dpOnce() {
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.printf("\nAWC Radio v1.0.0-beta.26-exp.8 | build %s %s | ESP32-A2DP 1.8.7\n", __DATE__, __TIME__);
+  Serial.printf("\nAWC Radio v1.0.0-beta.26-exp.9 | build %s %s | ESP32-A2DP 1.8.7\n", __DATE__, __TIME__);
 #ifdef AWC_GIT_SHA
   Serial.println("Git: " AWC_GIT_SHA);
 #endif
@@ -286,12 +287,13 @@ void setup() {
   g_snapQ = xQueueCreate(1, sizeof(Snap));
 
   if (!g_popMx || !g_snapQ) { Serial.println("RTOS allocation failed"); while (true) delay(1000); }
+  if (g_route.load() == ROUTE_BT) startA2dpOnce();
+  delay(500);
+  Serial.println("[net] starting WiFi after Bluetooth");
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID.c_str(), WIFI_PASS.c_str());
-
-  if (g_route.load() == ROUTE_BT) startA2dpOnce();     // internal-only boots skip Bluedroid entirely
 
   if (xTaskCreatePinnedToCore(netTask, "net", 8192, nullptr, 2, nullptr, 1) != pdPASS ||
       xTaskCreatePinnedToCore(decTask, "dec", 16384, nullptr, 1, nullptr, 1) != pdPASS) {
