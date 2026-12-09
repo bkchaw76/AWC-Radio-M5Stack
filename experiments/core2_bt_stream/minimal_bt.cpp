@@ -1,0 +1,19 @@
+#include <Arduino.h>
+#include <BluetoothA2DPSource.h>
+#include <esp_heap_caps.h>
+#include <esp_bt.h>
+static BluetoothA2DPSource a2dp;
+static int32_t silence(Frame* frames,int32_t n) { memset(frames,0,n*sizeof(Frame)); return n; }
+void setup() {
+ Serial.begin(115200); delay(500);
+ Serial.println("AWC Radio v1.0.0-beta.26-exp.10-minimal");
+#ifdef AWC_GIT_SHA
+ Serial.println("Git: " AWC_GIT_SHA);
+#endif
+ Serial.printf("IDF=%s heap=%u internal=%u largest=%u controller=%d\n",ESP.getSdkVersion(),(unsigned)ESP.getFreeHeap(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(int)esp_bt_controller_get_status());
+ a2dp.set_auto_reconnect(false);
+ Serial.println("[bt] starting minimal A2DP"); Serial.flush();
+ a2dp.start("VAPPEBY Portable",silence);
+ Serial.println("[bt] start returned");
+}
+void loop(){delay(1000);}
