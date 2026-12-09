@@ -18,7 +18,7 @@ static void mem(const char* stage){
 }
 void setup(){
  Serial.begin(115200);
- Serial.println("AudioTools StreamCopy experiment 04");
+ Serial.println("AudioTools StreamCopy experiment 05");
  Serial.flush();
  mem("setup entry");
  Preferences p;
@@ -53,7 +53,9 @@ void setup(){
  mem("after 8KiB buffer constructor");
  static StreamCopy copy(decoder,buffered);
  mem("after copier constructor");
- mem("before URL begin");
+ url.setPowerSave(true);
+ WiFi.setSleep(true);
+ mem("before URL begin (WiFi power save enabled)");
  url.begin("http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128","audio/mpeg");
  mem("after URL begin");
  decoder.begin();
