@@ -246,10 +246,13 @@ static void netTask(void*) {
 // ---------- Bluetooth + route switching ----------
 static void startA2dpOnce() {
   if (g_a2dpStarted) return;
-  releaseBleMemory();
-  a2dp.set_auto_reconnect(true);                       // library reconnects to last peer
-  a2dp.set_volume(80);
+  // Let the A2DP library manage controller memory release.
+  Serial.println("[bt] configuring A2DP");
+  a2dp.set_auto_reconnect(false);                       // library reconnects to last peer
+  Serial.println("[bt] starting A2DP");
   a2dp.start(g_spkName.c_str(), a2dpCb);               // name from NVS
+  Serial.println("[bt] A2DP start returned");
+  a2dp.set_volume(80);
   g_a2dpStarted = true;
 }
 
