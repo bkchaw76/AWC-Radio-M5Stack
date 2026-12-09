@@ -79,7 +79,7 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.12.1 - VAPPEBY - volume 100 - PSRAM MP3 decoder");
+  Serial.println("BT test 0.12.2 - VAPPEBY - Emotion - volume 100");
 
   pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!pcmRing){Serial.println("PCM allocation failed");return;}
@@ -108,7 +108,12 @@ void wifiTest(void*) {
   String station;
   {HTTPClient http;http.setTimeout(5000);
    if(http.begin("http://192.168.8.8:8088/api/stations")&&http.GET()==200){
-    JsonDocument doc;if(!deserializeJson(doc,http.getString()))station=doc[0]["name"].as<String>();
+    JsonDocument doc;if(!deserializeJson(doc,http.getString())){
+     for(JsonObject item:doc.as<JsonArray>()){
+      String name=item["name"].as<String>(); String lower=name; lower.toLowerCase();
+      if(lower.indexOf("emotion")>=0){station=name;break;}
+     }
+   }
    }http.end();}
   if(station.isEmpty()){Serial.println("No station found");vTaskDelete(nullptr);return;}
   String encoded;const char* hex="0123456789ABCDEF";
