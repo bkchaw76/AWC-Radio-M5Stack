@@ -93,7 +93,7 @@ bool isValid(const char* ssid, esp_bd_addr_t address, int rssi){
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println("BT test 0.15.1 - VAPPEBY - 96kbps - Emotion - volume 100 - 1MiB PCM");
+  Serial.println("BT test 0.15.2 - VAPPEBY - 128kbps - Emotion - volume 100 - 1MiB PCM");
 
   pcmRing=(Frame*)heap_caps_malloc(ringSize*sizeof(Frame),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
   if(!pcmRing){Serial.println("PCM allocation failed");return;}
@@ -197,7 +197,7 @@ void wifiTest(void*) {
   http.useHTTP10(true);
   http.setConnectTimeout(4000);
   http.setTimeout(5000);
-  const char* url="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=96";
+  const char* url="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128";
   int status=http.begin(client,url)?http.GET():-1;
   Serial.printf("[http] status=%d\n",status);
   if(status==200){
@@ -232,7 +232,23 @@ void wifiTest(void*) {
    session.store(false,std::memory_order_release);
    // Give decoder time to observe the session boundary before next open.
    vTaskDelay(pdMS_TO_TICKS(50));
-  }else http.end();
+   }else {
+   if(status>0){
+    auto* errorStream=http.getStreamPtr();
+    char body[513]; size_t used=0;
+    uint32_t start=millis();
+    while(errorStream && used<512 && millis()-start<1000){
+     if(errorStream->available()>0){
+      int c=errorStream->read();
+      if(c>=0)body[used++]=(char)c;
+     }else if(!errorStream->connected() || (http.getSize()>=0 && used>=(size_t)http.getSize()))break;
+     else vTaskDelay(1);
+    }
+    body[used]=0;
+    Serial.printf("[http] error body: %s\n",body);
+   }
+   http.end();
+  }
   retryDelay(backoff);
  }
 }
