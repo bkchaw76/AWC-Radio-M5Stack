@@ -13,6 +13,7 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <ArduinoJson.h>
 #include <atomic>
 #include <algorithm>
 #include "esp_heap_caps.h"
@@ -22,9 +23,21 @@
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 
 // ---------- config ----------
-static const char*  WIFI_SSID  = "SSID";
-static const char*  WIFI_PASS  = "PASSWORD";
-static const char*  STREAM_URL = "http://192.168.1.50:8000/stream.mp3";
+static String WIFI_SSID, WIFI_PASS;
+static const char* SERVER = "http://192.168.8.8:8088";
+static String streamUrl;
+static bool firstStation() {
+  HTTPClient h; h.setTimeout(3500);
+  if (!h.begin(String(SERVER)+"/api/stations")) return false;
+  if (h.GET()!=200) { h.end(); return false; }
+  JsonDocument doc; auto err=deserializeJson(doc,h.getString()); h.end();
+  if(err) return false;
+  const char* name=doc[0]["name"]; if(!name || !*name) return false;
+  String enc; const char* hex="0123456789ABCDEF";
+  for(const unsigned char* p=(const unsigned char*)name; *p; ++p) { unsigned char c=*p; if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'||c=='~') enc+=(char)c; else { enc+='%'; enc+=hex[c>>4]; enc+=hex[c&15]; } }
+  streamUrl=String(SERVER)+"/api/stations/"+enc+"/stream?codec=mp3&bitrate=128";
+  Serial.printf("[net] first station: %s\n",name); return true;
+}
 static const size_t MP3_RING   = 128 * 1024;          // ~8 s of 128 kbps MP3
 static const size_t PCM_RING   = 64 * 1024;           // ~372 ms stereo PCM
 static const size_t PCM_PRIME  = 32 * 1024;           // ~186 ms prebuffer
@@ -188,18 +201,19 @@ static void netTask(void*) {
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       vTaskDelay(pdMS_TO_TICKS(500));
-      if (++wifiTicks > 20) { WiFi.disconnect(); WiFi.begin(WIFI_SSID, WIFI_PASS); wifiTicks = 0; }
+      if (++wifiTicks > 20) { WiFi.disconnect(); WiFi.begin(WIFI_SSID.c_str(), WIFI_PASS.c_str()); wifiTicks = 0; }
       continue;
     }
     wifiTicks = 0;
 
+    if (!streamUrl.length() && !firstStation()) { delay(2000); continue; }
     WiFiClient client;
     HTTPClient http;
     http.useHTTP10(true);                              // avoids chunked encoding in the stream
     http.setReuse(false);
     http.setConnectTimeout(3000);
     http.setTimeout(3000);
-    if (!http.begin(client, STREAM_URL) || http.GET() != 200) {
+    if (!http.begin(client, streamUrl) || http.GET() != 200) {
       http.end();
       vTaskDelay(pdMS_TO_TICKS(backoff));
       backoff = std::min<uint32_t>(backoff * 2, 10000);
@@ -243,6 +257,9 @@ static void startA2dpOnce() {
 void setup() {
   Serial.begin(115200);
 
+  Preferences old; old.begin("awc-radio", true);
+  WIFI_SSID=old.getString("ssid",""); WIFI_PASS=old.getString("password",""); old.end();
+  if (!WIFI_SSID.length()) { Serial.println("No saved WiFi; restore beta.23 and configure WiFi first"); while(true) delay(1000); }
   prefs.begin("audio", false);
   g_spkName = prefs.getString("spk", "VAPPEBY");
   g_route.store(ROUTE_BT);
@@ -258,7 +275,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(WIFI_SSID.c_str(), WIFI_PASS.c_str());
 
   if (g_route.load() == ROUTE_BT) startA2dpOnce();     // internal-only boots skip Bluedroid entirely
 
