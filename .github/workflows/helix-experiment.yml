@@ -48,3 +48,22 @@ jobs:
             experiments/core2_bt_stream/.pio/build/core2-helix/bootloader.bin
             experiments/core2_bt_stream/.pio/build/core2-helix/partitions.bin
           if-no-files-found: error
+
+  minimal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install platformio
+      - run: pio run -d experiments/core2_bt_stream -e core2-bt-minimal
+        env:
+          PLATFORMIO_BUILD_FLAGS: '-DCORE_DEBUG_LEVEL=0 -mtext-section-literals -DAWC_GIT_SHA=\"${{ github.sha }}\"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core2-bt-minimal
+          path: |
+            experiments/core2_bt_stream/.pio/build/core2-bt-minimal/firmware.bin
+            experiments/core2_bt_stream/.pio/build/core2-bt-minimal/firmware.elf
+          if-no-files-found: error
