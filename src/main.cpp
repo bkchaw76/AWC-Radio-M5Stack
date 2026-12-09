@@ -4,7 +4,7 @@
 #include <esp_heap_caps.h>
 #include "AudioTools.h"
 #include "AudioTools/Communication/AudioHttp.h"
-#include "AudioTools/AudioCodecs/CodecMP3Helix.h"
+#include "AudioTools/AudioCodecs/CodecAACHelix.h"
 #include "AudioTools/Communication/A2DPStream.h"
 
 static StreamCopy* copier=nullptr;
@@ -19,7 +19,7 @@ static void mem(const char* stage){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools StreamCopy experiment 10");
+ Serial.println("AudioTools AAC experiment 01 - AAC-LC 128kbps");
  Serial.flush();
  mem("setup entry");
  Preferences p;
@@ -47,9 +47,9 @@ void setup(){
  static URLStream url(httpClient);
  url.setTimeout(5000);
  mem("after URLStream constructor");
- static MP3DecoderHelix mp3;
+ static AACDecoderHelix aac;
  mem("after Helix constructor");
- static EncodedAudioStream decoder(&a2dp,&mp3);
+ static EncodedAudioStream decoder(&a2dp,&aac);
  mem("after decoder constructor");
  static BufferedStream buffered(65536,url);
  mem("after 64KiB buffer constructor");
@@ -66,7 +66,7 @@ void setup(){
  bool reachable=probe.connect(IPAddress(192,168,8,8),8088,4000);
  Serial.printf("[TCP] connected=%d\n",reachable); Serial.flush();
  if(!reachable){probe.stop();return;}
- probe.print("GET /api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128 HTTP/1.1\r\n"
+ probe.print("GET /api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128 HTTP/1.1\r\n"
              "Host: 192.168.8.8:8088\r\n"
              "User-Agent: curl/8.0\r\n"
              "Accept: */*\r\n"
@@ -95,7 +95,7 @@ void setup(){
  mem("before URL begin (WiFi power save enabled)");
  url.setConnectionClose(true);
  Serial.println("[URLStream] applying curl-style request headers");
- bool opened=url.begin("http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=mp3&bitrate=128","*/*");
+ bool opened=url.begin("http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128","*/*");
  Serial.printf("URL begin result=%d\n",opened);
  if(!opened)return;
  mem("after URL begin");
