@@ -261,7 +261,7 @@ void setup() {
   WIFI_SSID=old.getString("ssid",""); WIFI_PASS=old.getString("password",""); old.end();
   if (!WIFI_SSID.length()) { Serial.println("No saved WiFi; restore beta.23 and configure WiFi first"); while(true) delay(1000); }
   prefs.begin("audio", false);
-  g_spkName = prefs.getString("spk", "VAPPEBY");
+  g_spkName = "VAPPEBY Portable";
   g_route.store(ROUTE_BT);
 
   if (!g_mp3.begin(MP3_RING) || !g_pcm.begin(PCM_RING, true)) {
