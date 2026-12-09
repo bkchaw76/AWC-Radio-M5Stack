@@ -19,6 +19,8 @@ class BoundedWiFiClient : public WiFiClient {
     return WiFiClient::connect(ip,port,1500);
   }
 };
+static BoundedWiFiClient* httpClientPtr=nullptr;
+static uint32_t recoveries=0;
 static StreamCopy* copier=nullptr;
 static URLStream* urlPtr=nullptr;
 static BufferedStream* bufferedPtr=nullptr;
@@ -82,8 +84,7 @@ static MediaSnapshot readMedia(){
  portEXIT_CRITICAL(&mediaMux);
  return snap;
 }
-static bool btWasConnected=true, waitingMedia=false;
-static uint32_t btReconnectMs=0, disconnectSequence=0;
+static bool btWasConnected=true;
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
 static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
 static const char* STREAM_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
@@ -105,8 +106,9 @@ static esp_a2d_audio_state_t sampleMedia(){
  return snap.state;
 }
 static void mem(const char* stage){
- Serial.printf("[%s] internal free=%u largest=%u PSRAM free=%u largest=%u\n",stage,
+ Serial.printf("[%s] internal free=%u int_min=%u largest=%u PSRAM free=%u largest=%u\n",stage,
  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+ (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
@@ -141,7 +143,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.4 - AAC-LC 128kbps - Media readiness");
+ Serial.println("AudioTools AAC experiment 02.5 - AAC-LC 128kbps - Stall diagnostics");
 
  mem("setup entry");
  Preferences p;
@@ -167,6 +169,7 @@ void setup(){
  cfg.tx_write_timeout_ms=1000;
  mem("before URLStream constructor");
  static BoundedWiFiClient httpClient;
+ httpClientPtr=&httpClient;
  httpClient.setTimeout(3);
  static URLStream url(httpClient);
  url.setTimeout(3000);
@@ -196,12 +199,6 @@ void setup(){
  Wire.setTimeOut(20);
  Serial.println("[VOLUME] 100% - hold A/C to adjust");
  copier=&copy;
- uint32_t waitStart=millis();
- while(a2dpPtr->isConnected() && readMedia().state!=ESP_A2D_AUDIO_STATE_STARTED && millis()-waitStart<3000){
-   serviceVolume();sampleMedia();delay(20);
- }
- auto snap=readMedia();
- Serial.printf("[A2DP] post-wait media=%s waited=%u ms last_change=%u\n",mediaName(snap.state),(unsigned)(millis()-waitStart),(unsigned)snap.tsMs);
  sampleMedia();
  if(a2dpPtr->isConnected())openStream();
  sampleMedia();
@@ -217,24 +214,13 @@ void loop(){
    btWasConnected=btConnected;
    Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
    if(!btConnected){
-     waitingMedia=false;
-     disconnectSequence=readMedia().sequence;
      streamActive=false;
      urlPtr->end();
      bufferedPtr->clear();
      if(codecStarted){aacPtr->end();codecStarted=false;}
    }else{
-     btReconnectMs=millis();
-     waitingMedia=true;
-     lastAudioMs=btReconnectMs;
-     lastRetryMs=btReconnectMs-3000;
-   }
- }
- if(btConnected && waitingMedia){
-   auto snap=readMedia();
-   if((snap.state==ESP_A2D_AUDIO_STATE_STARTED && snap.sequence!=disconnectSequence) || millis()-btReconnectMs>=3000){
-     waitingMedia=false;
-     Serial.printf("[A2DP] reconnect wait media=%s waited=%u ms last_change=%u\n",mediaName(snap.state),(unsigned)(millis()-btReconnectMs),(unsigned)snap.tsMs);
+     lastAudioMs=millis();
+     lastRetryMs=millis()-3000;
    }
  }
  if(btConnected && streamActive){
@@ -244,12 +230,17 @@ void loop(){
    uint32_t now=millis();
    if(n){bytesCopied+=n;lastAudioMs=now;}
    if(WiFi.status()!=WL_CONNECTED || now-lastAudioMs>=5000){
-     Serial.println("[RECOVERY] Stream stalled or WiFi down");
+     auto wifi=WiFi.status();
+     int tcp=httpClientPtr->connected();
+     int avail=bufferedPtr->available();
+     Serial.printf("[RECOVERY] reason=%s wifi=%d tcp=%d avail=%d idle_ms=%u media=%s count=%u uptime=%u\n",
+       wifi!=WL_CONNECTED?"wifi_down":"copy_timeout",(int)wifi,tcp,avail,(unsigned)(now-lastAudioMs),
+       mediaName(readMedia().state),(unsigned)++recoveries,(unsigned)now);
      streamActive=false;
      urlPtr->end();
      lastRetryMs=now-3000;
    }
- }else if(btConnected && !waitingMedia && millis()-lastRetryMs>=3000){
+ }else if(btConnected && millis()-lastRetryMs>=3000){
    if(WiFi.status()!=WL_CONNECTED){
      Serial.println("[RECOVERY] Reconnecting WiFi");
      WiFi.reconnect();
@@ -262,7 +253,7 @@ void loop(){
  auto mediaState=sampleMedia();
  uint32_t now=millis();
  if(now-lastLogMs>=5000){
-   Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState));
+   Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState),(unsigned)recoveries,(unsigned)now);
    lastLogMs=now;bytesCopied=0;mem("runtime");
  }
  delay(btConnected?1:100);
