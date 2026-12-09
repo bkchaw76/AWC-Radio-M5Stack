@@ -28,6 +28,23 @@ static bool btWasConnected=true;
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
 static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
 static const char* STREAM_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
+static const char* mediaName(esp_a2d_audio_state_t state){
+ switch(state){
+ case ESP_A2D_AUDIO_STATE_STARTED: return "STARTED";
+ case ESP_A2D_AUDIO_STATE_STOPPED: return "STOPPED";
+ case ESP_A2D_AUDIO_STATE_REMOTE_SUSPEND: return "SUSPEND";
+ default: return "UNKNOWN";
+ }
+}
+static esp_a2d_audio_state_t sampleMedia(){
+ auto state=a2dpPtr->source().get_audio_state();
+ static int previous=-1;
+ if(previous!=static_cast<int>(state)){
+   previous=static_cast<int>(state);
+   Serial.printf("[%u] [A2DP] media=%s\n",(unsigned)millis(),mediaName(state));
+ }
+ return state;
+}
 static void mem(const char* stage){
  Serial.printf("[%s] internal free=%u largest=%u PSRAM free=%u largest=%u\n",stage,
  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
@@ -65,7 +82,7 @@ static bool openStream(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.1 - AAC-LC 128kbps - Recovery");
+ Serial.println("AudioTools AAC experiment 02.2 - AAC-LC 128kbps - Media diagnostics");
 
  mem("setup entry");
  Preferences p;
@@ -115,12 +132,15 @@ void setup(){
  decoderPtr=&decoder;
  a2dpPtr=&a2dp;
  copier=&copy;
+ sampleMedia();
  openStream();
+ sampleMedia();
  lastRetryMs=lastLogMs=millis();
  mem("after stream begin");
 }
 void loop(){
  if(!a2dpPtr || !copier){delay(100);return;}
+ sampleMedia();
  bool btConnected=a2dpPtr->isConnected();
  if(btConnected!=btWasConnected){
    btWasConnected=btConnected;
@@ -137,6 +157,7 @@ void loop(){
  }
  if(btConnected && streamActive){
    size_t n=copier->copy();
+   sampleMedia();
    uint32_t now=millis();
    if(n){bytesCopied+=n;lastAudioMs=now;}
    if(WiFi.status()!=WL_CONNECTED || now-lastAudioMs>=5000){
@@ -155,9 +176,10 @@ void loop(){
    }
    lastRetryMs=millis();
  }
+ auto mediaState=sampleMedia();
  uint32_t now=millis();
  if(now-lastLogMs>=5000){
-   Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected);
+   Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState));
    lastLogMs=now;bytesCopied=0;mem("runtime");
  }
  delay(btConnected?1:100);
