@@ -113,7 +113,7 @@ bool saveCache(const char* path, const uint8_t* data, size_t size) {
 }
 
 size_t download(const char* path, uint8_t* data, size_t limit,
-                    const ArtworkControl& control, uint32_t revision) {
+                    const ArtworkControl& control, uint32_t revision, bool requireThumbnail) {
   if (WiFi.status() != WL_CONNECTED) return 0;
   WiFiClient client;
   const uint32_t started = millis();
@@ -130,7 +130,6 @@ size_t download(const char* path, uint8_t* data, size_t limit,
   char line[512];
   size_t lineUsed = 0, headers = 0, expected = 0, received = 0;
   bool body = false, thumbnail = false;
-  const bool requireThumbnail = strstr(path, artworkQuery) != nullptr;
   while (millis() - started < 3000 && canContinue(control, revision)) {
     int available = client.available();
     if (available <= 0) {
@@ -161,7 +160,7 @@ size_t download(const char* path, uint8_t* data, size_t limit,
     } else if (!lineUsed) {
       if (!expected || (requireThumbnail && !thumbnail)) return 0;
       body = true;
-    } else if (!strcasecmp(line, "X-AWC-Artwork-Size: 240")) {
+    } else if (!strncasecmp(line, "X-AWC-Artwork-Size: 240", sizeof("X-AWC-Artwork-Size: 240"))) {
       thumbnail = true;
     } else if (!strncasecmp(line, "Content-Length:", 15)) {
       char* end = nullptr;
@@ -178,13 +177,13 @@ size_t download(const char* path, uint8_t* data, size_t limit,
 
 
 size_t fetch(const char* path, uint8_t* data, size_t limit,
-             ArtworkControl& control, uint32_t revision) {
+             ArtworkControl& control, uint32_t revision, bool requireThumbnail = false) {
   if (!canContinue(control, revision) || !hasHeadroom()) return 0;
   uint32_t idle = 0;
   if (!control.httpBusy.compare_exchange_strong(idle, 1)) return 0;
   const uint32_t started = millis();
   const size_t count = canContinue(control, revision)
-      ? download(path, data, limit, control, revision) : 0;
+      ? download(path, data, limit, control, revision, requireThumbnail) : 0;
   control.httpBusy.store(0);
   diagnostics(limit == metadataLimit ? "metadata" : "image HTTP", count, started);
   return count;
@@ -302,7 +301,7 @@ ImageResult showImage(const char* route, bool album, bool cacheReady, M5Canvas& 
     if (cacheOnly || !canContinue(control, revision) ||
         millis() - lastDownload < 3000 || !hasHeadroom()) return ImageResult::deferred;
     lastDownload = millis();
-    size = fetch(route, data, imageLimit, control, revision);
+    size = fetch(route, data, imageLimit, control, revision, album);
     if (!canContinue(control, revision)) return ImageResult::deferred;
     if (size && !hasHeadroom()) return ImageResult::deferred;
     bounds = size ? decode(canvas, data, size, album, maxDimension) : 0;
