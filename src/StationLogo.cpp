@@ -1,0 +1,215 @@
+#include "StationLogo.h"
+
+#include <Arduino.h>
+#include <M5Unified.h>
+#include <SD.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <esp_heap_caps.h>
+#include <lwip/sockets.h>
+#include <mbedtls/sha256.h>
+#include <algorithm>
+#include <memory>
+
+namespace {
+constexpr size_t maxLogoBytes = 96 * 1024;
+constexpr uint32_t maxPngSide = 512;
+constexpr int logoSide = 240;
+constexpr int sdCs = 4;
+constexpr char cacheDir[] = "/station-logos";
+constexpr char tempPath[] = "/station-logos/pending.tmp";
+constexpr uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+constexpr char streamPrefix[] = "http://192.168.8.8:8088/api/stations/";
+const IPAddress server(192, 168, 8, 8);
+constexpr uint16_t serverPort = 8088;
+
+bool mountCache() {
+  // Core2 shares these SPI signals with the LCD. This task owns both devices
+  // and finishes each SD operation before starting any LCD transaction.
+  digitalWrite(sdCs, HIGH);
+  pinMode(sdCs, OUTPUT);
+  SPI.begin(18, 38, 23, sdCs);
+  if (!SD.begin(sdCs, SPI, 8000000)) return false;
+  if (!SD.exists(cacheDir) && !SD.mkdir(cacheDir)) return false;
+  if (SD.exists(tempPath)) SD.remove(tempPath);
+  return true;
+}
+
+size_t readCache(const char* path, uint8_t* data) {
+  File file = SD.open(path, FILE_READ);
+  if (!file) return 0;
+  const size_t size = file.size();
+  return size && size <= maxLogoBytes && file.read(data, size) == size ? size : 0;
+}
+
+bool saveCache(const char* path, const uint8_t* data, size_t size) {
+  if (SD.exists(tempPath) && !SD.remove(tempPath)) return false;
+  File file = SD.open(tempPath, FILE_WRITE);
+  if (!file) return false;
+  const size_t written = file.write(data, size);
+  file.flush();
+  file.close();
+  if (written == size && SD.rename(tempPath, path)) return true;
+  SD.remove(tempPath);
+  return false;
+}
+
+size_t downloadLogo(const char* path, uint8_t* data,
+                    const std::atomic<unsigned>& selection, unsigned station) {
+  if (WiFi.status() != WL_CONNECTED) return 0;
+  WiFiClient client;
+  const uint32_t started = millis();
+  if (!client.connect(server, serverPort, 750) || selection.load() != station) return 0;
+  char request[640];
+  const int length = snprintf(request, sizeof(request),
+      "GET %s HTTP/1.0\r\nHost: 192.168.8.8:8088\r\nAccept: image/png\r\n"
+      "Connection: close\r\n\r\n", path);
+  if (length <= 0 || size_t(length) >= sizeof(request) ||
+      ::send(client.fd(), request, length, MSG_DONTWAIT) != length) return 0;
+
+  // Accept the original server's length-delimited response. Bound headers,
+  // payload, and total elapsed time, including slow or interrupted responses.
+  char line[512];
+  size_t lineUsed = 0, headers = 0, expected = 0, received = 0;
+  bool body = false;
+  while (millis() - started < 3000 && selection.load() == station) {
+    int available = client.available();
+    if (available <= 0) {
+      if (!client.connected()) break;
+      delay(1);
+      continue;
+    }
+    if (body) {
+      const size_t chunk = std::min({size_t(available), expected - received, size_t(2048)});
+      const int count = client.read(data + received, chunk);
+      if (count <= 0) return 0;
+      received += count;
+      if (received == expected) return received;
+      delay(1);
+      continue;
+    }
+    const int byte = client.read();
+    if (byte < 0 || ++headers > 2048 || lineUsed >= sizeof(line) - 1) return 0;
+    if (byte != '\n') {
+      line[lineUsed++] = char(byte);
+      continue;
+    }
+    if (!lineUsed || line[lineUsed - 1] != '\r') return 0;
+    line[--lineUsed] = '\0';
+    if (headers == lineUsed + 2) {
+      if (strncmp(line, "HTTP/1.", 7) || lineUsed < 12 || strncmp(line + 8, " 200", 4) ||
+          (lineUsed > 12 && line[12] != ' ')) return 0;
+    } else if (!lineUsed) {
+      if (!expected) return 0;
+      body = true;
+    } else if (!strncasecmp(line, "Content-Length:", 15)) {
+      char* end = nullptr;
+      const unsigned long size = strtoul(line + 15, &end, 10);
+      if (expected || !size || size > maxLogoBytes || *end) return 0;
+      expected = size;
+    } else if (!strncasecmp(line, "Transfer-Encoding:", 18)) {
+      return 0;
+    }
+    lineUsed = 0;
+  }
+  return 0;
+}
+
+uint32_t pngWord(const uint8_t* p) {
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+}
+
+bool decodeLogo(M5Canvas& canvas, const uint8_t* data, size_t size) {
+  static constexpr uint8_t pngHeader[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
+                                          'I', 'H', 'D', 'R'};
+  if (size < 33 || memcmp(data, pngHeader, sizeof(pngHeader))) return false;
+  const uint32_t width = pngWord(data + 16);
+  const uint32_t height = pngWord(data + 20);
+  if (!width || !height || width > maxPngSide || height > maxPngSide) return false;
+  canvas.fillScreen(TFT_BLACK);
+  return canvas.drawPng(data, size, logoSide / 2, logoSide / 2, logoSide, logoSide,
+                        0, 0, 0.0f, 0.0f, middle_center);
+}
+
+void pushLogo(M5Canvas& canvas) {
+  auto& display = M5.Display;
+  display.fillRect(0, 0, 40, logoSide, TFT_BLACK);
+  display.fillRect(280, 0, 40, logoSide, TFT_BLACK);
+  canvas.pushSprite(40, 0);
+  display.waitDMA();
+}
+}  // namespace
+
+void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selection,
+                     unsigned station) {
+  const uint32_t started = millis();
+  const size_t heapBefore = heap_caps_get_free_size(internalCaps);
+  static const bool cacheReady = [] {
+    const uint32_t start = millis();
+    const bool mounted = mountCache();
+    Serial.printf("[LOGO] SD ready=%d mount_ms=%u\n", mounted, unsigned(millis() - start));
+    return mounted;
+  }();
+  if (!cacheReady || selection.load() != station) return;
+
+  // Reuse the AAC catalog's percent-encoded station name in the original
+  // firmware's PNG route, including its existing size parameter.
+  if (strncmp(streamUrl, streamPrefix, sizeof(streamPrefix) - 1)) return;
+  const char* name = streamUrl + sizeof(streamPrefix) - 1;
+  const char* end = strchr(name, '/');
+  if (!end || end == name) return;
+  char route[512];
+  const int routeSize = snprintf(route, sizeof(route), "/api/logo/%.*s?size=128",
+                                 int(end - name), name);
+  if (routeSize <= 0 || size_t(routeSize) >= sizeof(route)) return;
+  unsigned char digest[32];
+  if (mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(route), routeSize, digest, 0)) return;
+  char path[sizeof(cacheDir) + 64 + sizeof(".png")];
+  const int prefix = snprintf(path, sizeof(path), "%s/", cacheDir);
+  for (size_t i = 0; i < sizeof(digest); ++i) {
+    snprintf(path + prefix + 2 * i, 3, "%02x", unsigned(digest[i]));
+  }
+  strcpy(path + prefix + 64, ".png");
+
+  std::unique_ptr<uint8_t, decltype(&free)> data(
+      static_cast<uint8_t*>(heap_caps_malloc(maxLogoBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+      &free);
+  if (!data) return;
+  M5Canvas canvas(&M5.Display);
+  canvas.setColorDepth(16);
+  canvas.setPsram(true);
+  if (!canvas.createSprite(logoSide, logoSide)) return;
+  const uint32_t readStarted = millis();
+  size_t size = readCache(path, data.get());
+  const uint32_t sdReadMs = millis() - readStarted;
+  const bool hit = size && decodeLogo(canvas, data.get(), size);
+  bool decoded = hit;
+  bool saved = false;
+  uint32_t downloadMs = 0, sdWriteMs = 0, lcdMs = 0;
+  if (!hit && selection.load() == station) {
+    const uint32_t start = millis();
+    size = downloadLogo(route, data.get(), selection, station);
+    downloadMs = millis() - start;
+    decoded = size && selection.load() == station && decodeLogo(canvas, data.get(), size);
+    if (decoded && selection.load() == station) {
+      const uint32_t writeStarted = millis();
+      if (!SD.exists(path) || SD.remove(path)) saved = saveCache(path, data.get(), size);
+      sdWriteMs = millis() - writeStarted;
+    }
+  }
+  if ((hit || saved) && selection.load() == station) {
+    const uint32_t start = millis();
+    pushLogo(canvas);
+    lcdMs = millis() - start;
+  }
+  canvas.releasePngMemory();
+  Serial.printf("[LOGO] station=%u hit=%d decoded=%d saved=%d bytes=%u total_ms=%u "
+                "sd_read_ms=%u http_ms=%u sd_write_ms=%u lcd_ms=%u "
+                "internal_before=%u internal_free=%u internal_min=%u internal_largest=%u stack_free=%u\n",
+                station, hit, decoded, saved, unsigned(size), unsigned(millis() - started),
+                unsigned(sdReadMs), unsigned(downloadMs), unsigned(sdWriteMs), unsigned(lcdMs),
+                unsigned(heapBefore), unsigned(heap_caps_get_free_size(internalCaps)),
+                unsigned(heap_caps_get_minimum_free_size(internalCaps)),
+                unsigned(heap_caps_get_largest_free_block(internalCaps)),
+                unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+}

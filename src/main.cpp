@@ -10,6 +10,7 @@
 #include "AudioTools/Communication/AudioHttp.h"
 #include "AudioTools/AudioCodecs/CodecAACHelix.h"
 #include "AudioTools/Communication/A2DPStream.h"
+#include "StationLogo.h"
 
 // URLStream uses Client::connect(host, port); bound that actual socket attempt.
 class BoundedWiFiClient : public WiFiClient {
@@ -58,6 +59,7 @@ static char (*stationUrls)[512]=nullptr;
 static char* stationNames[MAX_STATIONS]={};
 static unsigned stationCount=0;
 static std::atomic<unsigned> requestedStation{0};
+static TaskHandle_t logoWorker=nullptr;
 static constexpr char DEFAULT_STATION_NAME[]="Emotion 98.3";
 static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
 static void loadStationCatalog(){
@@ -100,12 +102,7 @@ static void loadStationCatalog(){
  catalog.end();client.stop();
  Serial.printf("[STATIONS] loaded=%u\n",stationCount);
 }
-static void updateStationDisplay(){
- static unsigned displayedStation=MAX_STATIONS;
- unsigned station=requestedStation.load();
- if(station==displayedStation)return;
- displayedStation=station;
-
+static void drawStationName(unsigned station){
  auto& display=M5.Display;
  const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
  display.fillScreen(TFT_BLACK);
@@ -134,10 +131,24 @@ static void updateStationDisplay(){
  }
  display.drawString(name,display.width()/2,display.height()/2);
 }
+static void stationDisplayTask(void*){
+ unsigned displayed=MAX_STATIONS;
+ for(;;){
+   ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+   const unsigned station=requestedStation.load();
+   if(station==displayed)continue;
+   displayed=station;
+   drawStationName(station);
+   drawStationLogo(stationCount ? stationUrls[station] : DEFAULT_URL,
+                   requestedStation,station);
+ }
+}
 static void changeStation(int delta){
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  requestedStation.store(next);
+ if(logoWorker)xTaskNotifyGive(logoWorker);
+ else drawStationName(next);
  Serial.printf("[STATION] tap=%c requested=%u/%u %s\n",delta<0?'A':'C',next+1,stationCount,stationUrls[next]);
 }
 // M5Unified owns the touch controller and PMIC.
@@ -333,7 +344,7 @@ void setup(){
  WiFi.setSleep(true);
  mem("WiFi connected (modem sleep enabled)");
  loadStationCatalog();
- updateStationDisplay();
+ drawStationName(requestedStation.load());
  mem("before A2DP constructor");
  static A2DPStream a2dp;
  mem("after A2DP constructor");
@@ -375,11 +386,16 @@ void setup(){
  ready=true;netWanted=true;
  lastLogMs=millis();
  mem("after network task");
+ if(xTaskCreatePinnedToCore(stationDisplayTask,"awc-logo",6144,nullptr,1,&logoWorker,0)==pdPASS){
+   xTaskNotifyGive(logoWorker);
+ }else{
+   logoWorker=nullptr;
+   Serial.println("[LOGO] task unavailable; displaying station names");
+ }
 }
 void loop(){
  if(!ready){delay(100);return;}
  serviceVolume();
- updateStationDisplay();
  sampleMedia();
  bool btConnected=a2dpPtr->isConnected();
  if(btConnected!=btWasConnected){
