@@ -60,14 +60,20 @@ static std::atomic<unsigned> requestedStation{0};
 static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
 static void loadStationCatalog(){
  stationUrls=(char (*)[512])heap_caps_malloc(MAX_STATIONS*512,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
- if(!stationUrls)return;
+ if(!stationUrls){Serial.println("[STATIONS] PSRAM allocation failed");return;}
  BoundedWiFiClient client;
  URLStream catalog(client);
  catalog.setPowerSave(true);catalog.setConnectionClose(true);catalog.setTimeout(3000);
  if(catalog.begin("http://192.168.8.8:8088/api/stations","application/json")){
    JsonDocument doc;
-   if(!deserializeJson(doc,catalog)){
-     for(JsonObject item:doc.as<JsonArray>()){
+   DeserializationError error=deserializeJson(doc,catalog);
+   if(error){
+     Serial.printf("[STATIONS] JSON error: %s\n",error.c_str());
+   }else{
+     JsonArray stations=doc.as<JsonArray>();
+     if(stations.isNull())stations=doc["stations"].as<JsonArray>();
+     if(stations.isNull())Serial.println("[STATIONS] missing station array");
+     for(JsonObject item:stations){
        const char* name=item["name"];
        if(!name || !*name || stationCount>=MAX_STATIONS)continue;
        String url="http://192.168.8.8:8088/api/stations/";
@@ -82,19 +88,20 @@ static void loadStationCatalog(){
        strlcpy(stationUrls[stationCount++],url.c_str(),512);
      }
    }
+ }else{
+   Serial.printf("[STATIONS] HTTP open failed status=%d\n",catalog.httpRequest().reply().statusCode());
  }
  catalog.end();client.stop();
  Serial.printf("[STATIONS] loaded=%u\n",stationCount);
 }
 static void changeStation(int delta){
- if(stationCount<2){Serial.println("[STATIONS] catalog unavailable");return;}
+ if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  requestedStation.store(next);
- Serial.printf("[STATION] %u/%u %s\n",next+1,stationCount,stationUrls[next]);
+ Serial.printf("[STATION] tap=%c requested=%u/%u %s\n",delta<0?'A':'C',next+1,stationCount,stationUrls[next]);
 }
 // M5Unified owns the touch controller and PMIC.
 static int readVolumeButton(){
- M5.update();
  if(M5.BtnA.isPressed()) return 1;
  if(M5.BtnC.isPressed()) return 3;
  if(M5.BtnB.isPressed() || M5.Touch.getCount()>0) return 0;
@@ -104,9 +111,11 @@ static void serviceVolume(){
  uint32_t now=millis();
  if(now-lastTouchPoll<20) return;
  lastTouchPoll=now;
+ M5.update();
+ if(M5.BtnA.wasClicked())changeStation(-1);
+ else if(M5.BtnC.wasClicked())changeStation(1);
  int button=readVolumeButton();
- if(button==-1){if(touchGesture && (heldButton==1 || heldButton==3) && now-holdStart>=30 && now-holdStart<500)changeStation(heldButton==1?-1:1);touchGesture=false;heldButton=-1;return;}
- if(button==-2){heldButton=-1;return;}
+ if(button==-1){touchGesture=false;heldButton=-1;return;}
  if(!touchGesture){
    touchGesture=true;heldButton=button;holdStart=now;lastVolumeStep=now;
  }
@@ -194,10 +203,12 @@ static void networkTask(void*){
      }
      delay(20);continue;
    }
-   if(currentStation!=requestedStation.load() && !boundary.load()){
+   unsigned nextStation=requestedStation.load();
+   if(currentStation!=nextStation && !boundary.load()){
      if(opened){urlPtr->end();httpClientPtr->stop();}
-     opened=false;netOnline=false;currentStation=requestedStation.load();
-     boundaryAt=nh.load();stationBoundary=true;boundary.store(true,std::memory_order_release);retry=millis()-500;
+     opened=false;netOnline=false;currentStation=nextStation;
+     boundaryAt=nh.load();stationBoundary=true;boundary.store(true,std::memory_order_release);retry=now-500;
+     Serial.printf("[STATION] network accepted=%u/%u\n",currentStation+1,stationCount);
    }
    if(!opened){
      if(now-retry<500){delay(10);continue;}
@@ -210,7 +221,7 @@ static void networkTask(void*){
        delay(200);continue;
      }
      uint32_t started=millis();
-     Serial.printf("[NET] attempt=%u start=%u\n",(unsigned)++attempts,(unsigned)started);
+     Serial.printf("[NET] attempt=%u station=%u start=%u\n",(unsigned)++attempts,stationCount?currentStation+1:0,(unsigned)started);
      mem("before HTTP open");
      opened=urlPtr->begin(stationCount?stationUrls[currentStation]:DEFAULT_URL,"*/*");
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
