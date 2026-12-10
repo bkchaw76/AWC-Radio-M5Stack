@@ -2,7 +2,7 @@
 #include <atomic>
 #include <soc/soc_memory_layout.h>
 #include <WiFi.h>
-#include <Wire.h>
+#include <M5Unified.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <esp_heap_caps.h>
@@ -92,24 +92,13 @@ static void changeStation(int delta){
  requestedStation.store(next);
  Serial.printf("[STATION] %u/%u %s\n",next+1,stationCount,stationUrls[next]);
 }
-// Core2 FT6336U: internal I2C, raw touch coordinates including bottom buttons.
-static int readVolumeButton() {
-  Wire.beginTransmission(0x38);
-  Wire.write(0x02);
-  static uint32_t lastError = 0;
-  uint8_t err = Wire.endTransmission(true);
-  if (err != 0) { if (millis()-lastError>=1000) {lastError=millis(); Serial.printf("[TOUCH] write err=%u\n",(unsigned)err);} return -2; }
-  size_t received = Wire.requestFrom((uint8_t)0x38, (uint8_t)5, (uint8_t)true);
-  if (received != 5) { if (millis()-lastError>=1000) {lastError=millis(); Serial.printf("[TOUCH] read bytes=%u\n",(unsigned)received);} return -2; }
- int count = Wire.read() & 0x0f;
-  int xh = Wire.read(), xl = Wire.read(), yh = Wire.read(), yl = Wire.read();
- int x = ((xh & 15) << 8) | xl, y = ((yh & 15) << 8) | yl;
-  static uint32_t lastPrint=0;
-  if (count > 0 && millis()-lastPrint>=200) {lastPrint=millis(); Serial.printf("[TOUCH] count=%d x=%d y=%d\n",count,x,y);}
-  if (count == 0) return -1;
-  if (count != 1) return 0;
-  if (y < 240 || y >= 280 || x >= 320) return 0;
-  return x < 107 ? 1 : (x >= 214 ? 3 : 0);
+// M5Unified owns the touch controller and PMIC.
+static int readVolumeButton(){
+ M5.update();
+ if(M5.BtnA.isPressed()) return 1;
+ if(M5.BtnC.isPressed()) return 3;
+ if(M5.BtnB.isPressed() || M5.Touch.getCount()>0) return 0;
+ return -1;
 }
 static void serviceVolume(){
  uint32_t now=millis();
@@ -268,9 +257,17 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 02.8.12.4 - AAC-LC 128kbps - touch diagnostics");
+ Serial.println("AudioTools AAC experiment 03.0 - AAC-LC 128kbps - M5Unified minimal");
 
  mem("setup entry");
+ auto m5cfg=M5.config();
+ m5cfg.internal_spk=false;
+ m5cfg.internal_mic=false;
+ m5cfg.internal_imu=false;
+ mem("before M5.begin");
+ M5.begin(m5cfg);
+ mem("after M5.begin");
+ Serial.printf("[TOUCH] enabled=%d\n",(int)M5.Touch.isEnabled());
  Preferences p;
  p.begin("awc-radio",true);
  String ssid=p.getString("ssid",""),password=p.getString("password","");
@@ -320,10 +317,6 @@ void setup(){
  decoderPtr=&decoder;
  a2dpPtr=&a2dp;
  a2dpPtr->setVolume(volumePercent/100.0f);
- Wire.begin(21,22,100000);
- Wire.setTimeOut(20);
- Wire.beginTransmission(0x38);
- Serial.printf("[TOUCH] probe 0x38 err=%u\n", (unsigned)Wire.endTransmission(true));
  Serial.println("[VOLUME] 100% - hold A/C to adjust");
  if(!resetCodec()){Serial.println("[AAC] decoder init failed");return;}
  if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){Serial.println("[NET] task creation failed");return;}
