@@ -179,12 +179,18 @@ static void stationDisplayTask(void*){
    if(station==displayed)continue;
    displayed=station;
    drawStationName(station);
-   // Wait for the selected stream to settle before competing for WiFi and heap.
-   uint32_t start=millis();
-   while(requestedStation.load()==station && (millis()-start<2000 || !logoAudioReady()) && millis()-start<20000) delay(100);
-   if(requestedStation.load()!=station || !logoAudioReady()) continue;
-   drawStationLogo(stationCount ? stationUrls[station] : DEFAULT_URL,
-                   requestedStation,station);
+   // Cached logos need no network reserve; retry misses while selection is current.
+   uint32_t lastAttempt=millis()-2000;
+   while(requestedStation.load()==station){
+     if(millis()-lastAttempt>=2000 &&
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=8192 &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=4096){
+       lastAttempt=millis();
+       if(drawStationLogo(stationCount ? stationUrls[station] : DEFAULT_URL,
+                          requestedStation,station,logoAudioReady())) break;
+     }
+     delay(100);
+   }
  }
 }
 static void changeStation(int delta){
@@ -364,7 +370,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.5 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
+ Serial.println("AudioTools AAC 03.1.6 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
 
  mem("setup entry");
  auto m5cfg=M5.config();
