@@ -12,7 +12,7 @@
 #include <memory>
 
 namespace {
-constexpr size_t maxLogoBytes = 256 * 1024;
+constexpr size_t maxLogoBytes = 96 * 1024;
 constexpr int logoSide = 240;
 constexpr int sdCs = 4;
 constexpr char cacheDir[] = "/station-logos";
@@ -158,7 +158,7 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
   const char* end = strchr(name, '/');
   if (!end || end == name) return;
   char route[512];
-  const int routeSize = snprintf(route, sizeof(route), "/api/logo/%.*s?size=240",
+  const int routeSize = snprintf(route, sizeof(route), "/api/logo/%.*s?size=240&v=2",
                                  int(end - name), name);
   if (routeSize <= 0 || size_t(routeSize) >= sizeof(route)) return;
   unsigned char digest[32];
@@ -185,7 +185,9 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
   bool decoded = hit;
   bool saved = false;
   uint32_t downloadMs = 0, sdWriteMs = 0, lcdMs = 0;
-  if (!hit && selection.load() == station) {
+  if (!hit && selection.load() == station &&
+      heap_caps_get_free_size(internalCaps) >= 8192 &&
+      heap_caps_get_largest_free_block(internalCaps) >= 4096) {
     const uint32_t start = millis();
     size = downloadLogo(route, data.get(), selection, station);
     downloadMs = millis() - start;
@@ -196,7 +198,7 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
       sdWriteMs = millis() - writeStarted;
     }
   }
-  if ((hit || saved) && selection.load() == station) {
+  if (decoded && selection.load() == station) {
     const uint32_t start = millis();
     pushLogo(canvas);
     lcdMs = millis() - start;
