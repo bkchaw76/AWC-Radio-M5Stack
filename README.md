@@ -4,11 +4,9 @@ AWC Radio Bluetooth car player for M5Stack Core2
 ## 03.2 Core2 bench test
 
 Use a FAT-formatted microSD card. Tune to a music station and confirm album art
-appears. Tap within the displayed image to switch to the station logo. Tap the
-logo to return to automatic artwork. Black margins and the A/B/C controls should
-leave the mode alone.
-
-Check that tracks without artwork and non-song segments use the station logo.
+appears automatically. Confirm that tapping the image leaves it in place.
+Check that tracks without available artwork and non-song segments use the
+station logo, and that A/C taps tune and A/C holds adjust volume.
 Switch stations rapidly and check that an in-flight download from the previous
 station never becomes the current image. Confirm rectangular artwork is centered
 and fits within 240 by 240 pixels without stretching.

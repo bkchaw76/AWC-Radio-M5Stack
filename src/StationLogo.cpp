@@ -10,6 +10,7 @@
 #include <lwip/sockets.h>
 #include <mbedtls/sha256.h>
 #include <algorithm>
+#include <strings.h>
 
 namespace {
 constexpr size_t imageLimit = 128 * 1024;
@@ -204,12 +205,8 @@ void readArtworkRoute(const uint8_t* data, size_t size, char (&route)[artRouteSi
   JsonDocument metadata(&allocator);
   if (deserializeJson(metadata, data, size, DeserializationOption::NestingLimit(5))) return;
 
-  // The original GUI treats absent or empty kind as song for older servers.
-  if (!metadata["kind"].isNull() && !metadata["kind"].is<const char*>()) return;
   const char* kind = metadata["kind"] | "";
-  if (*kind && (strlen(kind) != 4 || (kind[0] | 0x20) != 's' ||
-                (kind[1] | 0x20) != 'o' || (kind[2] | 0x20) != 'n' ||
-                (kind[3] | 0x20) != 'g')) return;
+  if (strcasecmp(kind, "song")) return;
   const char* path = metadata["artwork"] | "";
   constexpr size_t prefixLength = sizeof(artworkPrefix) - 1;
   if (strncmp(path, artworkPrefix, prefixLength)) return;
@@ -304,7 +301,6 @@ ImageResult showImage(const char* route, bool album, bool cacheReady, M5Canvas& 
   display.fillRect(left + side, 0, display.width() - left - side, side, TFT_BLACK);
   canvas.pushSprite(left, 0);
   display.waitDMA();
-  if (control.revision.load() == revision) control.bounds.store(bounds);
   bool saved = false;
   if (!hit && cacheReady && control.revision.load() == revision && hasHeadroom()) {
     if (!SD.exists(path) || SD.remove(path)) saved = saveCache(path, data, size);
@@ -333,7 +329,6 @@ void serviceArtwork(const char* streamUrl, ArtworkControl& control, uint32_t rev
     logoShown = false;
     lastMeta = millis() - 5000;
     lastAlbumFailure = lastLogoFailure = millis() - 30000;
-    control.bounds.store(0);
     drawName(station);
   }
 
@@ -354,8 +349,7 @@ void serviceArtwork(const char* streamUrl, ArtworkControl& control, uint32_t rev
   if (!end || end == name) return;
 
   const uint32_t now = millis();
-  const bool autoMode = !(revision & 1);
-  if (autoMode && now - lastMeta >= 5000) {
+  if (now - lastMeta >= 5000) {
     // Expire old art even if low memory prevents another metadata request.
     if (now - lastMeta >= 10000) wantedArt[0] = '\0';
     if (canContinue(control, revision) && hasHeadroom()) {
@@ -375,15 +369,11 @@ void serviceArtwork(const char* streamUrl, ArtworkControl& control, uint32_t rev
     }
   }
 
-  if (displayedArt[0] && strcmp(displayedArt, wantedArt)) {
-    displayedArt[0] = '\0';
-    control.bounds.store(0);
-    drawName(station);
-  }
-  if (displayedArt[0]) return;
+  if (displayedArt[0] && !strcmp(displayedArt, wantedArt)) return;
 
-  if (wantedArt[0] && millis() - lastAlbumFailure >= 30000) {
-    // Give a cached logo a chance to replace cleared art without consuming the
+  if (wantedArt[0] && canContinue(control, revision) &&
+      millis() - lastAlbumFailure >= 30000) {
+    // Give a cached logo a chance to replace stale art without consuming the
     // download window needed for the wanted album.
     const ImageResult result = showImage(wantedArt, true, cacheReady, canvas, data,
                                          control, revision, lastDownload);
@@ -394,14 +384,22 @@ void serviceArtwork(const char* streamUrl, ArtworkControl& control, uint32_t rev
     }
     if (result == ImageResult::unavailable) lastAlbumFailure = millis();
   }
-  if (logoShown || millis() - lastLogoFailure < 30000) return;
-  char logo[512];
-  const int length = snprintf(logo, sizeof(logo), "/api/logo/%.*s?size=128",
-                              int(end - name), name);
-  if (length <= 0 || size_t(length) >= sizeof(logo)) return;
-  const bool pendingAlbum = wantedArt[0] && millis() - lastAlbumFailure >= 30000;
-  const ImageResult result = showImage(logo, false, cacheReady, canvas, data,
-                                       control, revision, lastDownload, pendingAlbum);
-  logoShown = result == ImageResult::shown;
-  if (result == ImageResult::unavailable) lastLogoFailure = millis();
+  if (!logoShown && millis() - lastLogoFailure >= 30000) {
+    char logo[512];
+    const int length = snprintf(logo, sizeof(logo), "/api/logo/%.*s?size=128",
+                                int(end - name), name);
+    if (length > 0 && size_t(length) < sizeof(logo)) {
+      const bool pendingAlbum = wantedArt[0] && millis() - lastAlbumFailure >= 30000;
+      const ImageResult result = showImage(logo, false, cacheReady, canvas, data,
+                                           control, revision, lastDownload, pendingAlbum);
+      logoShown = result == ImageResult::shown;
+      if (result == ImageResult::unavailable) lastLogoFailure = millis();
+    }
+  }
+
+  // Clear stale artwork once, after giving the replacement a chance to render.
+  if (displayedArt[0] && control.revision.load() == revision) {
+    displayedArt[0] = '\0';
+    if (!logoShown) drawName(station);
+  }
 }

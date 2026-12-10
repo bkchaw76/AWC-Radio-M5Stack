@@ -5,9 +5,8 @@
 
 // Shared between the existing controls, display worker, and stream task.
 struct ArtworkControl {
-  // Low bit selects logo-only mode. Each station or mode change advances the token.
+  // The low byte stores the station index. The upper bits advance on station changes.
   std::atomic<uint32_t> revision{0};
-  std::atomic<uint32_t> bounds{0};
   std::atomic<uint32_t> httpBusy{0};
   std::atomic<bool> streamReady{false};
 };

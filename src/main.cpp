@@ -137,32 +137,17 @@ static void stationDisplayTask(void*) {
  for (;;) {
    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
    const uint32_t revision = artwork.revision.load();
-   const unsigned station = (revision >> 1) & 127;
+   const unsigned station = revision & 255;
    serviceArtwork(stationCount ? stationUrls[station] : DEFAULT_URL, artwork,
                   revision, drawStationName, station);
  }
-}
-static void serviceArtworkTouch() {
- const auto touch = M5.Touch.getDetail();
- if (!logoWorker || !touch.wasPressed() || M5.BtnA.isPressed() ||
-     M5.BtnB.isPressed() || M5.BtnC.isPressed() ||
-     touch.y < 0 || touch.y >= 240) return;
- const uint32_t bounds = artwork.bounds.load();
- const int width = bounds >> 16, height = bounds & 0xffff;
- const int left = (M5.Display.width() - width) / 2, top = (240 - height) / 2;
- if (touch.x < left || touch.x >= left + width || touch.y < top || touch.y >= top + height)
-   return;
- artwork.bounds.store(0);
- artwork.revision.store((artwork.revision.load() + 256) ^ 1);
- xTaskNotifyGive(logoWorker);
 }
 static void changeStation(int delta){
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  artwork.streamReady.store(false);
- artwork.bounds.store(0);
  const uint32_t previous = artwork.revision.load();
- artwork.revision.store(((previous + 256) & ~254u) | (next << 1));
+ artwork.revision.store(((previous + 256) & ~255u) | next);
  requestedStation.store(next);
  if(logoWorker)xTaskNotifyGive(logoWorker);
  else drawStationName(next);
@@ -182,7 +167,6 @@ static void serviceVolume(){
  M5.update();
  if(M5.BtnA.wasClicked())changeStation(-1);
  else if(M5.BtnC.wasClicked())changeStation(1);
- else serviceArtworkTouch();
  int button=readVolumeButton();
  if(button==-1){touchGesture=false;heldButton=-1;return;}
  if(!touchGesture){
@@ -327,7 +311,7 @@ static void networkTask(void*){
      memcpy(netData+pos,chunk,first);memcpy(netData,chunk+first,n-first);
      nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);last=now;deadPending=false;
      if (now - openedAt >= 750 && currentStation == requestedStation.load() &&
-         currentStation == ((artwork.revision.load() >> 1) & 127))
+         currentStation == (artwork.revision.load() & 255))
        artwork.streamReady.store(true);
    }
    bool dead=!n && !httpClientPtr->connected() && avail<=0;
@@ -376,7 +360,7 @@ void setup(){
  WiFi.setSleep(true);
  mem("WiFi connected (modem sleep enabled)");
  loadStationCatalog();
- artwork.revision.store((requestedStation.load() << 1) | 1u);
+ artwork.revision.store(requestedStation.load());
  drawStationName(requestedStation.load());
  mem("before A2DP constructor");
  static A2DPStream a2dp;
