@@ -357,10 +357,8 @@ void drawMetadata(View& view, const char* stationName) {
   const char* rest = drawLine(view.frame, stationFont, stationName, metadataLeft, 40, TFT_WHITE, true);
   if (*rest) drawLine(view.frame, stationFont, rest, metadataLeft, 59, TFT_WHITE);
   if (view.hasMetadata) {
-    drawLine(view.frame, songFont, *view.title ? view.title : "Title unavailable", metadataLeft,
-             79, TFT_WHITE);
-    drawLine(view.frame, songFont, *view.artist ? view.artist : "Artist unavailable", metadataLeft,
-             100, TFT_LIGHTGREY);
+    if (*view.title) drawLine(view.frame, songFont, view.title, metadataLeft, 79, TFT_WHITE);
+    if (*view.artist) drawLine(view.frame, songFont, view.artist, metadataLeft, 100, TFT_LIGHTGREY);
   }
   view.frame.clearClipRect();
 }
@@ -470,16 +468,13 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   JsonDocument filter(&allocator), metadata(&allocator);
   filter["title"] = true;
   filter["artist"] = true;
-  filter["kind"] = true;
   const auto error = deserializeJson(metadata, response.body, response.size,
                                      DeserializationOption::Filter(filter));
   if (error || (!metadata["title"].is<const char*>() && !metadata["artist"].is<const char*>())) {
     logFetch("metadata", error ? error.c_str() : "missing-fields", response.size, started);
     return;
   }
-  const char* title = metadata["title"] | "";
-  if (!strcmp(metadata["kind"] | "", "live") && !strcmp(stationName, title)) title = "Live broadcast";
-  const bool titleChanged = setText(view.title, title);
+  const bool titleChanged = setText(view.title, metadata["title"] | "");
   const bool artistChanged = setText(view.artist, metadata["artist"] | "");
   if (!view.hasMetadata || titleChanged || artistChanged) {
     view.hasMetadata = true;
