@@ -127,3 +127,20 @@ s = replace_once(s, """                // provide silence data
                 }""")
 p.write_text(s)
 print("AWC: nonblocking TX PCM callback with silence padding applied")
+
+# Bluetooth-only radio does not need hardware RTC initialization or clock sync.
+# Remove the references at compile time so unused libc time code can be collected.
+matches = list(root.glob("*/src/M5Unified.inl"))
+if len(matches) != 1:
+    raise RuntimeError("Expected one M5Unified.inl")
+p = matches[0]
+s = p.read_text()
+start = "    if (cfg.internal_rtc && In_I2C.isEnabled())"
+end = "    if (cfg.internal_imu && In_I2C.isEnabled())"
+marker = "    // AWC: RTC initialization omitted in radio test.\n"
+if marker not in s:
+    a = s.index(start)
+    b = s.index(end, a)
+    s = s[:a] + marker + s[b:]
+    p.write_text(s)
+print("AWC: M5Unified RTC initialization and system clock sync omitted")
