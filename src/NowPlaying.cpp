@@ -1,5 +1,6 @@
 #include "NowPlaying.h"
 #include "InterFonts.generated.h"
+#include "SpectrumAnalyzer.h"
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -28,7 +29,7 @@ constexpr int spectrumTop = artworkTop + artworkSide;
 constexpr int spectrumBaseline = 232;
 constexpr int spectrumWidth = 288;
 constexpr int spectrumHeight = spectrumBaseline - spectrumTop;
-constexpr int bandCount = 8;
+constexpr int bandCount = SpectrumAnalyzer::bandCount;
 constexpr uint32_t spectrumInterval = 80;
 constexpr uint16_t background = 0x1083;  // Original Now Playing dark theme.
 constexpr uint16_t panelColor = 0x2128;
@@ -41,7 +42,7 @@ constexpr char serverHost[] = "192.168.8.8:8088";
 constexpr char serverPrefix[] = "http://192.168.8.8:8088";
 
 struct SpectrumFrame {
-  static constexpr unsigned samples = 512;
+  static constexpr unsigned samples = SpectrumAnalyzer::sampleCount;
   int16_t mono[samples];
   unsigned count = 0;
   unsigned rate = 0;
@@ -54,6 +55,7 @@ std::atomic<SpectrumFrame*> spectrumInput{nullptr};
 struct View {
   M5Canvas frame{&M5.Display};
   SpectrumFrame capture;
+  SpectrumAnalyzer spectrum;
   uint8_t* response = nullptr;
   unsigned generation = 0;
   uint32_t nextPoll = 0;
@@ -394,42 +396,31 @@ void render(View& view, const NowPlayingRequest& request, const char* stationNam
 
 void serviceSpectrum(View& view, const NowPlayingRequest& request) {
   const uint32_t now = millis();
-  if (!request.current() || now - view.lastSpectrum < spectrumInterval) return;
+  const uint32_t elapsed = now - view.lastSpectrum;
+  if (!request.current() || elapsed < spectrumInterval) return;
   view.lastSpectrum = now;
   float targets[bandCount] = {};
   auto& capture = view.capture;
   if (capture.ready.load(std::memory_order_acquire)) {
-    if (capture.generation == request.generation) {
-      static constexpr float frequencies[bandCount] = {80, 160, 320, 640, 1250, 2500, 5000, 10000};
-      view.lastPcm = now;
-      for (int band = 0; band < bandCount; ++band) {
-        const float coefficient = 2 * cosf(6.2831853f * frequencies[band] / capture.rate);
-        float q1 = 0, q2 = 0;
-        for (int16_t sample : capture.mono) {
-          const float q = sample + coefficient * q1 - q2;
-          q2 = q1;
-          q1 = q;
-        }
-        const float power = sqrtf(std::max(0.0f, q1*q1 + q2*q2 - coefficient*q1*q2)) / capture.count;
-        const float level = std::min(24.0f, 8 * log10f(1 + power / 20));
-        constexpr float gain = 1.5f;
-        constexpr float knee = 0.72f;
-        const float amplified = gain * level / 24;
-        const float compressed = amplified <= knee ? amplified :
-            knee + (amplified - knee) * ((0.98f - knee) / (gain - knee));
-        targets[band] = compressed * spectrumHeight;
-      }
-    }
+    const unsigned rate = capture.rate;
+    const bool currentFrame = capture.generation == request.generation;
+    if (currentFrame) view.spectrum.load(capture.mono);
     capture.count = 0;
     capture.ready.store(false, std::memory_order_release);
-  } else if (now - view.lastPcm < 3 * spectrumInterval) {
+    if (currentFrame) {
+      view.lastPcm = now;
+      view.spectrum.measure(rate, targets);
+    }
+  } else if (now - view.lastPcm < 2 * spectrumInterval) {
     return;
   }
   int heights[bandCount];
+  // Constant fall in dB corresponds to an exponential decay in amplitude.
+  const float fall = spectrumHeight * std::min<uint32_t>(elapsed, 160) / 360.0f;
   for (int band = 0; band < bandCount; ++band) {
     float& height = view.smoothHeights[band];
-    const float delta = targets[band] - height;
-    height += delta * (delta > 0 ? 0.78f : 0.36f);
+    const float target = targets[band] * spectrumHeight;
+    height = target >= height ? target : std::max(target, height - fall);
     heights[band] = int(height + 0.5f);
   }
   if (memcmp(heights, view.heights, sizeof(heights)) == 0 || !request.current()) return;
