@@ -10,7 +10,6 @@
 #include <lwip/sockets.h>
 #include <mbedtls/sha256.h>
 #include <algorithm>
-#include <strings.h>
 
 namespace {
 constexpr size_t imageLimit = 128 * 1024;
@@ -206,7 +205,9 @@ void readArtworkRoute(const uint8_t* data, size_t size, char (&route)[artRouteSi
   if (deserializeJson(metadata, data, size, DeserializationOption::NestingLimit(5))) return;
 
   const char* kind = metadata["kind"] | "";
-  if (strcasecmp(kind, "song")) return;
+  if (strlen(kind) != 4 || (kind[0] | 0x20) != 's' ||
+      (kind[1] | 0x20) != 'o' || (kind[2] | 0x20) != 'n' ||
+      (kind[3] | 0x20) != 'g') return;
   const char* path = metadata["artwork"] | "";
   constexpr size_t prefixLength = sizeof(artworkPrefix) - 1;
   if (strncmp(path, artworkPrefix, prefixLength)) return;
