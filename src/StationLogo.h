@@ -8,7 +8,7 @@ struct ArtworkControl {
   // Low bit selects logo-only mode. Each station or mode change advances the token.
   std::atomic<uint32_t> revision{0};
   std::atomic<uint32_t> bounds{0};
-  std::atomic<bool> httpBusy{false};
+  std::atomic<uint32_t> httpBusy{0};
   std::atomic<bool> streamReady{false};
 };
 

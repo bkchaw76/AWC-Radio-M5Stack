@@ -62,6 +62,15 @@ size_t readCache(const char* path, uint8_t* data) {
   return size && size <= imageLimit && file.read(data, size) == size ? size : 0;
 }
 
+bool hexId(const char* text) {
+  for (unsigned i = 0; i < 64; ++i) {
+    const unsigned char c = text[i];
+    if (!(c >= '0' && c <= '9') && !((c | 0x20) >= 'a' && (c | 0x20) <= 'f'))
+      return false;
+  }
+  return true;
+}
+
 bool makeCacheRoom() {
   // Evict on write only. Old installation entries are included in the bound.
   for (;;) {
@@ -75,7 +84,7 @@ bool makeCacheRoom() {
       const size_t length = strlen(name);
       if (entry.isDirectory() || length != 68 ||
           (strcmp(name + 64, ".png") && strcmp(name + 64, ".jpg")) ||
-          strspn(name, "0123456789abcdef") != 64) continue;
+          !hexId(name)) continue;
       ++count;
       const time_t modified = entry.getLastWrite();
       if (!victim[0] || modified < oldest) {
@@ -167,12 +176,12 @@ size_t download(const char* path, uint8_t* data, size_t limit,
 size_t fetch(const char* path, uint8_t* data, size_t limit,
              ArtworkControl& control, uint32_t revision) {
   if (!canContinue(control, revision) || !hasHeadroom()) return 0;
-  bool idle = false;
-  if (!control.httpBusy.compare_exchange_strong(idle, true)) return 0;
+  uint32_t idle = 0;
+  if (!control.httpBusy.compare_exchange_strong(idle, 1)) return 0;
   const uint32_t started = millis();
   const size_t count = canContinue(control, revision)
       ? download(path, data, limit, control, revision) : 0;
-  control.httpBusy.store(false);
+  control.httpBusy.store(0);
   diagnostics(limit == metadataLimit ? "metadata" : "image HTTP", count, started);
   return count;
 }
@@ -198,12 +207,14 @@ void readArtworkRoute(const uint8_t* data, size_t size, char (&route)[artRouteSi
   // The original GUI treats absent or empty kind as song for older servers.
   if (!metadata["kind"].isNull() && !metadata["kind"].is<const char*>()) return;
   const char* kind = metadata["kind"] | "";
-  if (*kind && strcasecmp(kind, "song")) return;
+  if (*kind && (strlen(kind) != 4 || (kind[0] | 0x20) != 's' ||
+                (kind[1] | 0x20) != 'o' || (kind[2] | 0x20) != 'n' ||
+                (kind[3] | 0x20) != 'g')) return;
   const char* path = metadata["artwork"] | "";
   constexpr size_t prefixLength = sizeof(artworkPrefix) - 1;
   if (strncmp(path, artworkPrefix, prefixLength)) return;
   const char* id = path + prefixLength;
-  if (strlen(id) != 64 || strspn(id, "0123456789abcdefABCDEF") != 64) return;
+  if (strlen(id) != 64 || !hexId(id)) return;
   snprintf(route, sizeof(route), "%s?size=160", path);
 }
 

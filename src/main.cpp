@@ -293,8 +293,8 @@ static void networkTask(void*){
      }
      // Close the artwork admission gate before taking exclusive HTTP setup.
      artwork.streamReady.store(false);
-     bool idle = false;
-     if (!artwork.httpBusy.compare_exchange_strong(idle, true)) {
+     uint32_t idle = 0;
+     if (!artwork.httpBusy.compare_exchange_strong(idle, 1)) {
        delay(5);
        continue;
      }
@@ -310,9 +310,9 @@ static void networkTask(void*){
      if(!opened){
        urlPtr->end();httpClientPtr->stop();
        mem("after HTTP cleanup");
-       artwork.httpBusy.store(false);
+       artwork.httpBusy.store(0);
        delay(3000);
-     } else artwork.httpBusy.store(false);
+     } else artwork.httpBusy.store(0);
      continue;
    }
    // Wait for decoder reset before publishing bytes of the next session.
