@@ -170,6 +170,7 @@ static void drawStationName(unsigned station){
  }
  display.drawString(name,display.width()/2,display.height()/2);
 }
+static bool logoAudioReady();
 static void stationDisplayTask(void*){
  unsigned displayed=MAX_STATIONS;
  for(;;){
@@ -178,6 +179,10 @@ static void stationDisplayTask(void*){
    if(station==displayed)continue;
    displayed=station;
    drawStationName(station);
+   // Wait for the selected stream to settle before competing for WiFi and heap.
+   uint32_t start=millis();
+   while(requestedStation.load()==station && (millis()-start<2000 || !logoAudioReady()) && millis()-start<20000) delay(100);
+   if(requestedStation.load()!=station || !logoAudioReady()) continue;
    drawStationLogo(stationCount ? stationUrls[station] : DEFAULT_URL,
                    requestedStation,station);
  }
@@ -277,6 +282,7 @@ static uint8_t* netData=nullptr;
 static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
 static std::atomic<bool> netWanted{false},netOnline{false},boundary{false},stationBoundary{false};
 static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std::memory_order_acquire);}
+static bool logoAudioReady(){return netOnline.load() && !boundary.load() && netFill()>=49152 && heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=8192;}
 static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
@@ -358,7 +364,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.4 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
+ Serial.println("AudioTools AAC 03.1.5 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
 
  mem("setup entry");
  auto m5cfg=M5.config();
