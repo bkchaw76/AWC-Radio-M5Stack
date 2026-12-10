@@ -1,4 +1,5 @@
 #include "SpectrumAnalyzer.h"
+#include "SpectrumDisplay.h"
 
 #include <algorithm>
 #include <cassert>
@@ -52,10 +53,33 @@ void testRate(SpectrumAnalyzer& analyzer, unsigned rate) {
   assert(std::abs(bass - values[0] - 0.1003f) < 0.005f);
   assert(std::abs(treble - values[6] - 0.1003f) < 0.005f);
 }
+
+void testDisplayDynamics() {
+  constexpr int height = 88;
+  assert(spectrumDisplayTarget(0.15f) == 0);
+  assert(std::round(spectrumDisplayTarget(0.33f) * height) == 9);
+  assert(std::round(spectrumDisplayTarget(0.80f) * height) == 75);
+  assert(spectrumDisplayTarget(1) == 1);
+  float previous = 0;
+  for (int i = 0; i <= 100; ++i) {
+    const float level = spectrumDisplayTarget(i / 100.0f);
+    assert(level >= previous && level <= 1);
+    previous = level;
+  }
+
+  const float peak = spectrumDisplayTarget(0.95f);
+  assert(spectrumDisplayResponse(0, peak, 80) == peak);
+  float level = peak;
+  for (int i = 0; i < 2; ++i) level = spectrumDisplayResponse(level, 0, 80);
+  assert(level > 0);
+  assert(spectrumDisplayResponse(level, 0, 80) == 0);
+  assert(spectrumDisplayResponse(peak, 0.8f, 80) == 0.8f);
+}
 }  // namespace
 
 int main() {
   SpectrumAnalyzer analyzer;
   for (unsigned rate : {22050u, 32000u, 44100u, 48000u}) testRate(analyzer, rate);
-  std::cout << "Eight PCM bands, DC rejection, bass headroom and treble response passed at 22.05–48 kHz\n";
+  testDisplayDynamics();
+  std::cout << "Eight PCM bands at 22.05–48 kHz and spectrum display dynamics passed\n";
 }

@@ -1,6 +1,7 @@
 #include "NowPlaying.h"
 #include "InterFonts.generated.h"
 #include "SpectrumAnalyzer.h"
+#include "SpectrumDisplay.h"
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -84,7 +85,7 @@ struct View {
   uint32_t lastSpectrum = 0;
   uint32_t lastPcm = 0;
   int heights[bandCount] = {};
-  float smoothHeights[bandCount] = {};
+  float displayLevels[bandCount] = {};
   char title[512] = {};
   char artist[512] = {};
   bool hasMetadata = false;
@@ -454,13 +455,10 @@ void serviceSpectrum(View& view, const NowPlayingRequest& request) {
     return;
   }
   int heights[bandCount];
-  // Constant fall in dB corresponds to an exponential decay in amplitude.
-  const float fall = spectrumHeight * std::min<uint32_t>(elapsed, 160) / 360.0f;
   for (int band = 0; band < bandCount; ++band) {
-    float& height = view.smoothHeights[band];
-    const float target = targets[band] * spectrumHeight;
-    height = target >= height ? target : std::max(target, height - fall);
-    heights[band] = int(height + 0.5f);
+    float& level = view.displayLevels[band];
+    level = spectrumDisplayResponse(level, spectrumDisplayTarget(targets[band]), elapsed);
+    heights[band] = int(level * spectrumHeight + 0.5f);
   }
   if (memcmp(heights, view.heights, sizeof(heights)) == 0 || !request.current()) return;
   memcpy(view.heights, heights, sizeof(heights));
@@ -568,7 +566,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     view->title[0] = view->artist[0] = '\0';
     view->hasMetadata = false;
     memset(view->heights, 0, sizeof(view->heights));
-    memset(view->smoothHeights, 0, sizeof(view->smoothHeights));
+    memset(view->displayLevels, 0, sizeof(view->displayLevels));
     view->nextPoll = millis();
     view->deferredDelay = 1000;
     redraw = true;
