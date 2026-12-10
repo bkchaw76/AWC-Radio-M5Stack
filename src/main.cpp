@@ -15,6 +15,8 @@
 
 static uint32_t pcmWriteUs=0;
 static uint32_t pcmDelivered=0;
+static std::atomic<bool> nowPlayingPage{false};
+static std::atomic<unsigned> displayRevision{0};
 // Keep the Bluetooth PCM format stereo even when Helix decodes mono AAC.
 class StereoPcmOutput : public Print {
  public:
@@ -37,6 +39,9 @@ class StereoPcmOutput : public Print {
         consumed+=written;
         if(written!=count)break;
       }
+      if (info.bits_per_sample == 16 && nowPlayingPage.load(std::memory_order_relaxed)) {
+        captureNowPlayingPcm(data, consumed, info.channels, info.sample_rate, displayRevision.load());
+      }
       return consumed;
     }
     // Helix supplies complete 16-bit samples. Expand in bounded chunks.
@@ -52,6 +57,9 @@ class StereoPcmOutput : public Print {
       size_t written = timedWrite(stereo, samples * 4);
       consumed += (written / 4) * 2;
       if (written != samples * 4) break;
+    }
+    if (nowPlayingPage.load(std::memory_order_relaxed)) {
+      captureNowPlayingPcm(data, consumed, 1, info.sample_rate, displayRevision.load());
     }
     return consumed;
   }
@@ -113,8 +121,6 @@ static char* stationNames[MAX_STATIONS]={};
 static unsigned stationCount=0;
 static std::atomic<unsigned> requestedStation{0};
 static TaskHandle_t logoWorker=nullptr;
-static std::atomic<bool> nowPlayingPage{false};
-static std::atomic<unsigned> displayRevision{0};
 static constexpr char DEFAULT_STATION_NAME[]="Emotion 98.3";
 static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
 static void loadStationCatalog(){
@@ -228,14 +234,14 @@ static void drawStationName(unsigned station){
 }
 // Network task grants one logo attempt only after closing the audio socket.
 static std::atomic<unsigned> logoRequest{MAX_STATIONS},logoDone{MAX_STATIONS};
-static bool nowPlayingPlaybackSafe(unsigned station, bool artwork, bool opening);
+static bool nowPlayingPlaybackSafe(unsigned station, bool opening);
 
 static void stationDisplayTask(void*){
  M5Canvas logo(&M5.Display);
  unsigned logoStation=MAX_STATIONS, shownRevision=0;
  bool redraw=false;
  for(;;){
-   ulTaskNotifyTake(pdTRUE,nowPlayingPage.load()?pdMS_TO_TICKS(100):portMAX_DELAY);
+   ulTaskNotifyTake(pdTRUE,nowPlayingPage.load()?pdMS_TO_TICKS(40):portMAX_DELAY);
    unsigned station=logoRequest.load();
    const unsigned grantRevision=displayRevision.load();
    if(station!=MAX_STATIONS && logoDone.load()!=station){
@@ -373,16 +379,16 @@ static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std:
 static std::atomic<unsigned> uiPcmFill{0};
 static std::atomic<uint32_t> uiSampleAt{0},uiStableSince{0};
 
-static bool nowPlayingPlaybackSafe(unsigned station, bool artwork, bool opening){
+static bool nowPlayingPlaybackSafe(unsigned station, bool opening){
  const uint32_t now=millis();
  const uint32_t stableSince=uiStableSince.load();
  if(!nowPlayingPage.load() || requestedStation.load()!=station || streamStation.load()!=station ||
     !netOnline.load() || !netWanted.load() || boundary.load() || !stableSince ||
-    int32_t(now-stableSince)<(artwork?1500:750) || int32_t(now-uiSampleAt.load())>250)return false;
+    int32_t(now-stableSince)<750 || int32_t(now-uiSampleAt.load())>250)return false;
  const unsigned fill=netFill();
- const unsigned minNetwork=opening?(artwork?57344:49152):32768;
+ const unsigned minNetwork=opening?49152:32768;
  if(fill<minNetwork || fill>NET_CAP)return false;
- const unsigned minPcm=opening?(artwork?6144:3072):(artwork?4096:2048);
+ const unsigned minPcm=opening?3072:2048;
  return uiPcmFill.load()>=minPcm && (!opening || WiFi.RSSI()>=-70);
 }
 
@@ -489,7 +495,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.11 - AAC-LC 128kbps - Core2 Now Playing album art");
+ Serial.println("AudioTools AAC 03.1.12 - AAC-LC 128kbps - Core2 Now Playing spectrum");
 
  mem("setup entry");
  auto m5cfg=M5.config();

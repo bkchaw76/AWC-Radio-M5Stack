@@ -1,52 +1,64 @@
 #include "NowPlaying.h"
-#include "StationLogo.h"
 
 #include <ArduinoJson.h>
-#include <SD.h>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
-#include <lgfx/utility/lgfx_tjpgd.h>
 #include <lwip/sockets.h>
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <new>
 
 namespace {
 constexpr int screenWidth = 320;
 constexpr int screenHeight = 240;
-constexpr int centerX = screenWidth / 2;
-constexpr int artworkSide = 160;
-constexpr int artworkTop = 8;
-constexpr int artworkLeft = centerX - artworkSide / 2;
-constexpr int textTop = 176;
-constexpr int titleY = 190;
-constexpr int artistY = 213;
+// Original Now Playing geometry and dark-theme colors from e1233dc.
+constexpr int artworkLeft = 12;
+constexpr int artworkTop = 48;
+constexpr int artworkSide = 116;
+constexpr int metadataLeft = 140;
+constexpr int metadataTop = 46;
+constexpr int metadataBottom = 142;
+constexpr int metadataWidth = 176;
+constexpr int spectrumLeft = 12;
+constexpr int spectrumTop = 172;
+constexpr int spectrumWidth = 288;
+constexpr int spectrumHeight = 40;
+constexpr int bandCount = 8;
+constexpr uint32_t spectrumInterval = 80;
+constexpr uint16_t background = 0x1083;
+constexpr uint16_t panelColor = 0x2128;
+constexpr uint16_t blue = 0x045f;
 constexpr size_t headerLimit = 2048;
 constexpr size_t metadataLimit = 4096;
-constexpr size_t artworkLimit = 24 * 1024;
-constexpr size_t jpegPoolBytes = 3900;  // M5GFX TJpgDec workspace size.
 constexpr uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 constexpr uint32_t psramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 constexpr char serverHost[] = "192.168.8.8:8088";
 constexpr char serverPrefix[] = "http://192.168.8.8:8088";
-constexpr char artworkPrefix[] = "/api/artwork/";
-constexpr char cacheDir[] = "/album-art";
-constexpr char temporary[] = "/album-art/pending.tmp";
 const IPAddress server(192, 168, 8, 8);
+
+struct SpectrumFrame {
+  static constexpr unsigned samples = 512;
+  int16_t mono[samples];
+  unsigned count = 0;
+  unsigned rate = 0;
+  unsigned generation = 0;
+  std::atomic<bool> ready{false};
+};
+
+std::atomic<SpectrumFrame*> spectrumInput{nullptr};
 
 struct View {
   M5Canvas frame{&M5.Display};
-  M5Canvas thumbnail{&M5.Display};
+  SpectrumFrame capture;
   uint8_t* response = nullptr;
-  uint8_t* jpegPool = nullptr;
   unsigned generation = 0;
   uint32_t nextPoll = 0;
-  uint32_t nextArtwork = 0;
+  uint32_t lastSpectrum = 0;
+  uint32_t lastPcm = 0;
+  int heights[bandCount] = {};
   char title[512] = {};
   char artist[512] = {};
-  char artworkKey[65] = {};
-  bool hasThumbnail = false;
-  bool cacheChecked = false;
 };
 
 class PsramJsonAllocator : public ArduinoJson::Allocator {
@@ -73,7 +85,7 @@ bool due(uint32_t now, uint32_t target) {
 }
 
 void logFetch(const char* operation, const char* result, size_t bytes, uint32_t started) {
-  Serial.printf("[ART] %s %s bytes=%u ms=%u internal=%u largest=%u min=%u psram=%u stack_free=%u\n",
+  Serial.printf("[NOW] %s %s bytes=%u ms=%u internal=%u largest=%u min=%u psram=%u stack_free=%u\n",
                 operation, result, unsigned(bytes), unsigned(millis() - started),
                 unsigned(heap_caps_get_free_size(internalCaps)),
                 unsigned(heap_caps_get_largest_free_block(internalCaps)),
@@ -82,14 +94,14 @@ void logFetch(const char* operation, const char* result, size_t bytes, uint32_t 
                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
 }
 
-bool canFetch(const NowPlayingRequest& request, bool artwork, bool opening) {
+bool canFetch(const NowPlayingRequest& request, bool opening) {
   const size_t free = heap_caps_get_free_size(internalCaps);
   const size_t largest = heap_caps_get_largest_free_block(internalCaps);
   // Allow for lwIP and radio-driver allocations outside our PSRAM storage.
-  const size_t minFree = artwork ? (opening ? 16384 : 12288) : (opening ? 8192 : 6144);
-  const size_t minBlock = artwork ? (opening ? 8192 : 6144) : (opening ? 4096 : 3072);
+  const size_t minFree = opening ? 8192 : 6144;
+  const size_t minBlock = opening ? 4096 : 3072;
   return request.current() && free >= minFree && largest >= minBlock &&
-         request.playbackSafe(request.station, artwork, opening);
+         request.playbackSafe(request.station, opening);
 }
 
 struct Response {
@@ -100,25 +112,23 @@ struct Response {
   const char* result;
 };
 
-Response fetch(const NowPlayingRequest& request, const char* route, uint8_t* buffer,
-               bool artwork) {
-  if (!canFetch(request, artwork, true)) return {nullptr, 0, "deferred"};
+Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint8_t* buffer) {
+  if (!canFetch(request, true)) return {nullptr, 0, "deferred"};
   const uint32_t started = millis();
-  const size_t bodyLimit = artwork ? artworkLimit : metadataLimit;
   WiFiClient client;
   if (!client.connect(server, 8088, 150)) return {nullptr, 0, "connect-failed"};
-  if (!canFetch(request, artwork, false)) return {nullptr, 0, "yielded"};
+  if (!canFetch(request, false)) return {nullptr, 0, "yielded"};
   char message[640];
   const int length = snprintf(message, sizeof(message),
-      "GET %s HTTP/1.0\r\nHost: %s\r\nAccept: %s\r\nConnection: close\r\n\r\n",
-      route, serverHost, artwork ? "image/jpeg" : "application/json");
+      "GET %s HTTP/1.0\r\nHost: %s\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+      route, serverHost);
   // Use the socket directly so WiFiClient does not allocate its receive buffer.
   if (length <= 0 || size_t(length) >= sizeof(message) ||
       ::send(client.fd(), message, length, MSG_DONTWAIT) != length) return {};
 
   size_t received = 0, headerSize = 0, contentSize = 0;
-  while (millis() - started < (artwork ? 1250u : 500u)) {
-    if (!canFetch(request, artwork, false)) return {nullptr, 0, "yielded"};
+  while (millis() - started < 500u) {
+    if (!canFetch(request, false)) return {nullptr, 0, "yielded"};
     const size_t left = headerSize ? headerSize + contentSize - received
                                    : headerLimit - received;
     if (!left) return {nullptr, 0, "invalid-response"};
@@ -145,7 +155,7 @@ Response fetch(const NowPlayingRequest& request, const char* route, uint8_t* buf
           if (strncasecmp(line, "Content-Length:", 15)) continue;
           char* after = nullptr;
           const unsigned long size = strtoul(line + 15, &after, 10);
-          if (contentSize || !size || size > bodyLimit || (*after && *after != '\r')) return {};
+          if (contentSize || !size || size > metadataLimit || (*after && *after != '\r')) return {};
           contentSize = size;
         }
         if (!contentSize || received > headerSize + contentSize) return {};
@@ -157,40 +167,6 @@ Response fetch(const NowPlayingRequest& request, const char* route, uint8_t* buf
     delay(2);
   }
   return {nullptr, 0, "incomplete"};
-}
-
-struct JpegInput {
-  const uint8_t* data;
-  size_t remaining;
-  M5Canvas& sprite;
-};
-
-uint32_t readJpeg(void* context, uint8_t* dest, uint32_t size) {
-  auto& input = *static_cast<JpegInput*>(context);
-  size = std::min(size_t(size), input.remaining);
-  if (dest) memcpy(dest, input.data, size);
-  input.data += size;
-  input.remaining -= size;
-  return size;
-}
-
-uint32_t drawJpegBlock(void* context, void* bitmap, JRECT* bounds) {
-  auto& input = *static_cast<JpegInput*>(context);
-  input.sprite.pushImage(bounds->left, bounds->top, bounds->right - bounds->left + 1,
-                         bounds->bottom - bounds->top + 1, static_cast<lgfx::bgr888_t*>(bitmap));
-  return 1;
-}
-
-bool decodeThumbnail(View& view, const uint8_t* data, size_t size) {
-  if (size < 4 || data[0] != 0xff || data[1] != 0xd8 ||
-      data[size - 2] != 0xff || data[size - 1] != 0xd9) return false;
-  if (!view.jpegPool) view.jpegPool = static_cast<uint8_t*>(heap_caps_malloc(jpegPoolBytes, psramCaps));
-  if (!view.jpegPool || !allocateSprite(view.thumbnail, artworkSide, artworkSide)) return false;
-  JpegInput input{data, size, view.thumbnail};
-  lgfxJdec decoder{};
-  return lgfx_jd_prepare(&decoder, readJpeg, view.jpegPool, jpegPoolBytes, &input) == JDR_OK &&
-         decoder.width == artworkSide && decoder.height == artworkSide &&
-         lgfx_jd_decomp(&decoder, drawJpegBlock, 0) == JDR_OK;
 }
 
 struct Glyph {
@@ -220,63 +196,40 @@ Glyph nextGlyph(M5Canvas& canvas, const char*& text) {
   return glyph;
 }
 
-void drawLine(M5Canvas& canvas, const char* text, int y, float scale, uint16_t color) {
-  constexpr int maxWidth = screenWidth - 20;
-  canvas.setTextDatum(middle_center);
+const char* drawLine(M5Canvas& canvas, const char* text, int x, int y, float scale,
+                     uint16_t color, bool wrap = false) {
+  canvas.setTextDatum(top_left);
   canvas.setTextSize(scale);
   canvas.setTextColor(color);
   Glyph glyphs[80];
   size_t count = 0;
   int width = 0;
   while (*text && count < sizeof(glyphs) / sizeof(glyphs[0])) {
-    const Glyph glyph = nextGlyph(canvas, text);
-    if (width + glyph.width > maxWidth) {
-      text = "...";
-      break;
-    }
+    const char* next = text;
+    const Glyph glyph = nextGlyph(canvas, next);
+    if (width + glyph.width > metadataWidth) break;
+    text = next;
     glyphs[count++] = glyph;
     width += glyph.width;
   }
-  const bool truncated = *text != '\0';
+  const bool truncated = *text && !wrap;
   const int dotsWidth = truncated ? canvas.textWidth("...", &fonts::efontTW_16) : 0;
-  while (count && width + dotsWidth > maxWidth) width -= glyphs[--count].width;
-  // Keep mixed-font glyphs in one centered line and center each glyph in its slot.
-  int x = centerX - (width + dotsWidth) / 2;
+  while (count && width + dotsWidth > metadataWidth) width -= glyphs[--count].width;
   for (size_t i = 0; i < count; ++i) {
-    canvas.drawString(glyphs[i].utf8, x + glyphs[i].width / 2, y, glyphs[i].font);
+    canvas.drawString(glyphs[i].utf8, x, y, glyphs[i].font);
     x += glyphs[i].width;
   }
-  if (truncated) canvas.drawString("...", x + dotsWidth / 2, y, &fonts::efontTW_16);
+  if (truncated) canvas.drawString("...", x, y, &fonts::efontTW_16);
+  while (*text == ' ') ++text;
+  return text;
 }
 
-void render(View& view, const NowPlayingRequest& request, const char* stationName,
-            M5Canvas* logo, bool full, bool image, bool text) {
-  if (!request.current() || (!full && !image && !text)) return;
-  if (full) view.frame.fillScreen(TFT_BLACK);
-  if (full || image) {
-    view.frame.fillRect(artworkLeft, artworkTop, artworkSide, artworkSide, TFT_BLACK);
-    if (view.hasThumbnail) {
-      view.thumbnail.pushSprite(&view.frame, artworkLeft, artworkTop);
-    } else if (logo) {
-      const float scale = float(artworkSide) / logo->width();
-      view.frame.setClipRect(artworkLeft, artworkTop, artworkSide, artworkSide);
-      logo->pushRotateZoom(&view.frame, centerX, artworkTop + artworkSide / 2, 0, scale, scale);
-      view.frame.clearClipRect();
-    }
-  }
-  if (full || text) {
-    view.frame.fillRect(0, textTop, screenWidth, screenHeight - textTop, TFT_BLACK);
-    drawLine(view.frame, *view.title ? view.title : stationName, titleY, 1.25f, TFT_WHITE);
-    drawLine(view.frame, view.artist, artistY, 1.0f, TFT_LIGHTGREY);
-  }
+void pushRegion(View& view, const NowPlayingRequest& request, int x, int y, int width, int height) {
   if (!request.current()) return;
   auto& display = M5.Display;
-  const int top = full ? 0 : image ? artworkTop : textTop;
-  const int bottom = full || text ? screenHeight : artworkTop + artworkSide;
-  const int x = !full && image && !text ? artworkLeft : 0;
-  const int width = !full && image && !text ? artworkSide : screenWidth;
+  const int bottom = y + height;
   // Bound each LCD transaction and yield to the audio network task on core 0.
-  for (int y = top; y < bottom && request.current(); y += 32) {
+  for (; y < bottom && request.current(); y += 32) {
     display.setClipRect(x, y, width, std::min(32, bottom - y));
     view.frame.pushSprite(0, 0);
     display.waitDMA();
@@ -285,39 +238,89 @@ void render(View& view, const NowPlayingRequest& request, const char* stationNam
   display.clearClipRect();
 }
 
+void drawMetadata(View& view, const char* stationName) {
+  view.frame.fillRect(metadataLeft, metadataTop, screenWidth - metadataLeft,
+                      metadataBottom - metadataTop, background);
+  drawLine(view.frame, "LIVE RADIO", metadataLeft, 48, 0.75f, blue);
+  const char* rest = drawLine(view.frame, stationName, metadataLeft, 65, 1.125f, TFT_WHITE, true);
+  if (*rest) drawLine(view.frame, rest, metadataLeft, 83, 1.125f, TFT_WHITE);
+  drawLine(view.frame, view.title, metadataLeft, 102, 1.0f, TFT_WHITE);
+  drawLine(view.frame, view.artist, metadataLeft, 126, 0.875f, TFT_WHITE);
+}
+
+void drawSpectrum(View& view) {
+  view.frame.fillRect(spectrumLeft, spectrumTop, spectrumWidth, spectrumHeight, background);
+  for (int i = 0; i < bandCount; ++i) {
+    const int height = view.heights[i];
+    if (height) view.frame.fillRect(spectrumLeft + i * 37, spectrumTop + spectrumHeight - height,
+                                    29, height, blue);
+  }
+}
+
+void render(View& view, const NowPlayingRequest& request, const char* stationName, M5Canvas* logo) {
+  if (!request.current()) return;
+  view.frame.fillScreen(background);
+  drawLine(view.frame, "GTA VI Radio", 12, 10, 1.125f, TFT_WHITE);
+  view.frame.fillRoundRect(artworkLeft, artworkTop, artworkSide, artworkSide, 8, panelColor);
+  if (logo) {
+    const float scale = float(artworkSide) / logo->width();
+    view.frame.setClipRect(artworkLeft, artworkTop, artworkSide, artworkSide);
+    logo->pushRotateZoom(&view.frame, artworkLeft + artworkSide / 2,
+                         artworkTop + artworkSide / 2, 0, scale, scale);
+    view.frame.clearClipRect();
+  } else {
+    view.frame.drawCircle(70, 101, 34, 0x6473);
+    view.frame.drawCircle(70, 101, 13, blue);
+    view.frame.fillCircle(70, 101, 3, TFT_WHITE);
+    drawLine(view.frame, "GTA VI RADIO", 28, 149, 0.75f, TFT_WHITE);
+  }
+  drawMetadata(view, stationName);
+  drawSpectrum(view);
+  pushRegion(view, request, 0, 0, screenWidth, screenHeight);
+}
+
+void serviceSpectrum(View& view, const NowPlayingRequest& request) {
+  const uint32_t now = millis();
+  if (!request.current() || now - view.lastSpectrum < spectrumInterval) return;
+  view.lastSpectrum = now;
+  int heights[bandCount] = {};
+  auto& capture = view.capture;
+  if (capture.ready.load(std::memory_order_acquire)) {
+    if (capture.generation == request.generation) {
+      static constexpr float frequencies[bandCount] = {80, 160, 320, 640, 1250, 2500, 5000, 10000};
+      view.lastPcm = now;
+      for (int band = 0; band < bandCount; ++band) {
+        const float coefficient = 2 * cosf(6.2831853f * frequencies[band] / capture.rate);
+        float q1 = 0, q2 = 0;
+        for (int16_t sample : capture.mono) {
+          const float q = sample + coefficient * q1 - q2;
+          q2 = q1;
+          q1 = q;
+        }
+        const float power = sqrtf(std::max(0.0f, q1*q1 + q2*q2 - coefficient*q1*q2)) / capture.count;
+        const int level = int(std::min(24.0f, 8 * log10f(1 + power / 20)));
+        heights[band] = level * spectrumHeight / 24;
+      }
+    }
+    capture.count = 0;
+    capture.ready.store(false, std::memory_order_release);
+  } else if (now - view.lastPcm < 3 * spectrumInterval) {
+    return;
+  }
+  if (memcmp(heights, view.heights, sizeof(heights)) == 0 || !request.current()) return;
+  memcpy(view.heights, heights, sizeof(heights));
+  drawSpectrum(view);
+  pushRegion(view, request, spectrumLeft, spectrumTop, spectrumWidth, spectrumHeight);
+}
+
 bool setText(char (&text)[512], const char* value) {
   if (!strncmp(text, value, sizeof(text) - 1)) return false;
   strlcpy(text, value, sizeof(text));
   return true;
 }
 
-const char* artworkKey(const char* route) {
-  constexpr size_t prefixLength = sizeof(artworkPrefix) - 1;
-  if (strncmp(route, artworkPrefix, prefixLength)) return "";
-  const char* key = route + prefixLength;
-  // ESP32 places newlib's strspn in constrained IRAM. Only validate this hex key.
-  for (size_t i = 0; i < 64; ++i) {
-    const char c = key[i];
-    if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return "";
-  }
-  return key[64] == '\0' ? key : "";
-}
-
-void checkCache(View& view, const NowPlayingRequest& request) {
-  if (view.cacheChecked || !*view.artworkKey || !request.current() ||
-      heap_caps_get_free_size(internalCaps) < 4096) return;
-  view.cacheChecked = true;
-  if (!displayCacheReady()) return;
-  const uint32_t started = millis();
-  char path[sizeof(cacheDir) + 70];
-  snprintf(path, sizeof(path), "%s/%s.jpg", cacheDir, view.artworkKey);
-  const size_t cached = readDisplayCache(path, view.response, artworkLimit);
-  view.hasThumbnail = cached && decodeThumbnail(view, view.response, cached);
-  logFetch("cache", view.hasThumbnail ? "hit" : cached ? "invalid" : "miss", cached, started);
-}
-
 void pollMetadata(View& view, const NowPlayingRequest& request, const char* streamUrl,
-                  const char* stationName, M5Canvas* logo) {
+                  const char* stationName) {
   const uint32_t started = millis();
   view.nextPoll = started + 6000;
   const char* originalPath = streamUrl + sizeof(serverPrefix) - 1;
@@ -325,7 +328,7 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   char route[512];
   if (!stream || snprintf(route, sizeof(route), "%.*s/now", int(stream - originalPath), originalPath)
                      >= int(sizeof(route))) return;
-  const Response response = fetch(request, route, view.response, false);
+  const Response response = fetchMetadata(request, route, view.response);
   if (!response.body) {
     if (request.current()) logFetch("metadata", response.result, 0, started);
     return;
@@ -336,7 +339,6 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   JsonDocument filter(&allocator), metadata(&allocator);
   filter["title"] = true;
   filter["artist"] = true;
-  filter["artwork"] = true;
   const auto error = deserializeJson(metadata, response.body, response.size,
                                      DeserializationOption::Filter(filter));
   if (error || !metadata["title"].is<const char*>()) {
@@ -345,53 +347,37 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   }
   const bool titleChanged = setText(view.title, metadata["title"] | "");
   const bool artistChanged = setText(view.artist, metadata["artist"] | "");
-  const char* key = artworkKey(metadata["artwork"] | "");
-  const bool imageChanged = strcmp(key, view.artworkKey) != 0;
-  const bool hadThumbnail = view.hasThumbnail;
-  if (imageChanged) {
-    strlcpy(view.artworkKey, key, sizeof(view.artworkKey));
-    view.hasThumbnail = false;
-    view.cacheChecked = false;
-    view.nextArtwork = millis();
-    checkCache(view, request);
-  }
-  if (titleChanged || artistChanged || imageChanged) {
+  if (titleChanged || artistChanged) {
     logFetch("metadata", "updated", response.size, started);
-    render(view, request, stationName, logo, false, imageChanged && (hadThumbnail || view.hasThumbnail),
-           titleChanged || artistChanged);
+    drawMetadata(view, stationName);
+    pushRegion(view, request, metadataLeft, metadataTop, screenWidth - metadataLeft,
+               metadataBottom - metadataTop);
   }
 }
 
-void fetchArtwork(View& view, const NowPlayingRequest& request, const char* stationName,
-                  M5Canvas* logo) {
-  checkCache(view, request);
-  if (view.hasThumbnail) {
-    render(view, request, stationName, logo, false, true, false);
-    return;
-  }
-  const uint32_t started = millis();
-  char route[sizeof(artworkPrefix) + 74];
-  snprintf(route, sizeof(route), "%s%s?size=160", artworkPrefix, view.artworkKey);
-  const Response response = fetch(request, route, view.response, true);
-  if (!request.current()) return;
-  view.nextArtwork = millis() + (response.body ? 30000 : 12000);
-  if (!response.body || !decodeThumbnail(view, response.body, response.size)) {
-    logFetch("download", response.body ? "invalid-jpeg" : response.result, response.size, started);
-    return;
-  }
-  if (!request.current()) return;
-  view.hasThumbnail = true;
-  bool saved = false;
-  if (heap_caps_get_free_size(internalCaps) >= 8192 && displayCacheReady() &&
-      (SD.exists(cacheDir) || SD.mkdir(cacheDir))) {
-    char path[sizeof(cacheDir) + 70];
-    snprintf(path, sizeof(path), "%s/%s.jpg", cacheDir, view.artworkKey);
-    saved = saveDisplayCache(path, temporary, response.body, response.size);
-  }
-  logFetch("download", saved ? "saved" : "display-only", response.size, started);
-  render(view, request, stationName, logo, false, true, false);
+int16_t readSample(const uint8_t* data) {
+  return int16_t(uint16_t(data[0]) | (uint16_t(data[1]) << 8));
 }
 }  // namespace
+
+void captureNowPlayingPcm(const uint8_t* data, size_t bytes, unsigned channels,
+                          unsigned rate, unsigned generation) {
+  auto* capture = spectrumInput.load(std::memory_order_acquire);
+  if (!capture || rate < 22000 || (channels != 1 && channels != 2) ||
+      capture->ready.load(std::memory_order_acquire)) return;
+  if (capture->generation != generation || capture->rate != rate) {
+    capture->generation = generation;
+    capture->rate = rate;
+    capture->count = 0;
+  }
+  const unsigned stride = 2 * channels;
+  const unsigned count = std::min(unsigned(bytes / stride), SpectrumFrame::samples - capture->count);
+  for (unsigned i = 0; i < count; ++i, data += stride) {
+    const int left = readSample(data);
+    capture->mono[capture->count++] = channels == 2 ? (left + readSample(data + 2)) / 2 : left;
+  }
+  if (capture->count == SpectrumFrame::samples) capture->ready.store(true, std::memory_order_release);
+}
 
 void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
                        const char* stationName, M5Canvas* logo, bool redraw) {
@@ -399,24 +385,24 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     void* storage = heap_caps_malloc(sizeof(View), psramCaps);
     return storage ? new (storage) View : nullptr;
   }();
-  if (!view || !allocateSprite(view->frame, screenWidth, screenHeight)) return;
+  if (!request.current() || !view || !allocateSprite(view->frame, screenWidth, screenHeight)) return;
+  spectrumInput.store(&view->capture, std::memory_order_release);
   if (view->generation != request.generation) {
     view->generation = request.generation;
-    view->title[0] = view->artist[0] = view->artworkKey[0] = '\0';
-    view->hasThumbnail = false;
+    view->title[0] = view->artist[0] = '\0';
+    memset(view->heights, 0, sizeof(view->heights));
     view->nextPoll = millis();
     redraw = true;
   }
-  render(*view, request, stationName, logo, redraw, false, false);
+  if (redraw) render(*view, request, stationName, logo);
+  serviceSpectrum(*view, request);
   if (!request.current() || strncmp(streamUrl, serverPrefix, sizeof(serverPrefix) - 1) ||
       streamUrl[sizeof(serverPrefix) - 1] != '/') return;
   if (!view->response) {
-    view->response = static_cast<uint8_t*>(heap_caps_malloc(headerLimit + artworkLimit + 1, psramCaps));
+    view->response = static_cast<uint8_t*>(heap_caps_malloc(headerLimit + metadataLimit + 1, psramCaps));
     if (!view->response) return;
   }
   if (due(millis(), view->nextPoll)) {
-    pollMetadata(*view, request, streamUrl, stationName, logo);
-  } else if (*view->artworkKey && !view->hasThumbnail && due(millis(), view->nextArtwork)) {
-    fetchArtwork(*view, request, stationName, logo);
+    pollMetadata(*view, request, streamUrl, stationName);
   }
 }
