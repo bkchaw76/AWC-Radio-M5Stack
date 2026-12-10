@@ -152,9 +152,12 @@ framework = env.PioPlatform().get_package_dir("framework-arduinoespressif32")
 sdk_sections = Path(framework) / "tools" / "sdk" / "esp32" / "ld" / "sections.ld"
 sections = sdk_sections.read_text()
 strftime_code = "*libc.a:lib_a-strftime.*(.literal .literal.* .text .text.*)"
-flash_start = "_text_start = ABSOLUTE(.);"
+flash_start = "\n    _text_start = ABSOLUTE(.);"
 if sections.count(strftime_code) != 1 or sections.count(flash_start) != 1:
-    raise RuntimeError("ESP32 linker script no longer matches the strftime placement rule")
+    raise RuntimeError(
+        f"Unexpected ESP32 linker rules in {sdk_sections}: "
+        f"strftime={sections.count(strftime_code)}, flash start={sections.count(flash_start)}"
+    )
 sections = sections.replace(strftime_code, "")
 sections = sections.replace(flash_start, f"{flash_start}\n    {strftime_code}")
 
