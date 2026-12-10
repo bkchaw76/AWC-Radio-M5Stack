@@ -144,3 +144,24 @@ if marker not in s:
     s = s[:a] + marker + s[b:]
     p.write_text(s)
 print("AWC: M5Unified RTC initialization and system clock sync omitted")
+
+# The failed map attributes strftime to Print.cpp.o and libstdc++ time_members.o.
+# Keep SDK logging's localtime/tzset path in IRAM and place only formatting code
+# and its Xtensa literals in flash. Use a build-local copy of the SDK script.
+framework = env.PioPlatform().get_package_dir("framework-arduinoespressif32")
+sdk_sections = Path(framework) / "tools" / "sdk" / "esp32" / "ld" / "sections.ld"
+sections = sdk_sections.read_text()
+strftime_code = "*libc.a:lib_a-strftime.*(.literal .literal.* .text .text.*)"
+flash_start = "_text_start = ABSOLUTE (.);"
+if sections.count(strftime_code) != 1 or sections.count(flash_start) != 1:
+    raise RuntimeError("ESP32 linker script no longer matches the strftime placement rule")
+sections = sections.replace(strftime_code, "")
+sections = sections.replace(flash_start, f"{flash_start}\n    {strftime_code}")
+
+local_sections = Path(env.subst("$BUILD_DIR")) / sdk_sections.name
+local_sections.parent.mkdir(parents=True, exist_ok=True)
+if not local_sections.exists() or local_sections.read_text() != sections:
+    local_sections.write_text(sections)
+env.Prepend(LIBPATH=[str(local_sections.parent.resolve())])
+env.Depends("$BUILD_DIR/$PROGNAME$PROGSUFFIX", str(local_sections))
+print("AWC: strftime code and literals moved from IRAM to flash")
