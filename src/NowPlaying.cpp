@@ -264,7 +264,7 @@ class MixedFont : public lgfx::IFont {
     return fonts::efontTW_16;
   }
   lgfx::PointerWrapper interData;
-  lgfx::VLWfont inter;
+  lgfx::VLWfont inter{};
   bool interLoaded = false;
 };
 
@@ -345,7 +345,7 @@ void drawMetadata(View& view, const char* stationName) {
     void* storage = heap_caps_malloc(sizeof(MetadataFonts), psramCaps);
     return storage ? new (storage) MetadataFonts : nullptr;
   }();
-  static const MixedFont fallback;
+  static const MixedFont fallback{};
   const auto& stationFont = fonts ? fonts->station : fallback;
   const auto& songFont = fonts ? fonts->song : fallback;
   view.frame.setClipRect(metadataLeft, metadataTop, screenWidth - metadataLeft,
