@@ -139,8 +139,8 @@ void pushLogo(M5Canvas& canvas) {
 }
 }  // namespace
 
-void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selection,
-                     unsigned station) {
+bool drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selection,
+                     unsigned station, bool allowDownload) {
   const uint32_t started = millis();
   const size_t heapBefore = heap_caps_get_free_size(internalCaps);
   static const bool cacheReady = [] {
@@ -149,20 +149,20 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
     Serial.printf("[LOGO] SD ready=%d mount_ms=%u\n", mounted, unsigned(millis() - start));
     return mounted;
   }();
-  if (!cacheReady || selection.load() != station) return;
+  if (!cacheReady || selection.load() != station) return false;
 
   // Reuse the AAC catalog's percent-encoded station name in the original
   // firmware's PNG route, including its existing size parameter.
-  if (strncmp(streamUrl, streamPrefix, sizeof(streamPrefix) - 1)) return;
+  if (strncmp(streamUrl, streamPrefix, sizeof(streamPrefix) - 1)) return false;
   const char* name = streamUrl + sizeof(streamPrefix) - 1;
   const char* end = strchr(name, '/');
-  if (!end || end == name) return;
+  if (!end || end == name) return false;
   char route[512];
   const int routeSize = snprintf(route, sizeof(route), "/api/logo/%.*s?size=240&v=2",
                                  int(end - name), name);
-  if (routeSize <= 0 || size_t(routeSize) >= sizeof(route)) return;
+  if (routeSize <= 0 || size_t(routeSize) >= sizeof(route)) return false;
   unsigned char digest[32];
-  if (mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(route), routeSize, digest, 0)) return;
+  if (mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(route), routeSize, digest, 0)) return false;
   char path[sizeof(cacheDir) + 64 + sizeof(".png")];
   const int prefix = snprintf(path, sizeof(path), "%s/", cacheDir);
   for (size_t i = 0; i < sizeof(digest); ++i) {
@@ -173,11 +173,11 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
   std::unique_ptr<uint8_t, decltype(&free)> data(
       static_cast<uint8_t*>(heap_caps_malloc(maxLogoBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
       &free);
-  if (!data) return;
+  if (!data) return false;
   M5Canvas canvas(&M5.Display);
   canvas.setColorDepth(16);
   canvas.setPsram(true);
-  if (!canvas.createSprite(logoSide, logoSide)) return;
+  if (!canvas.createSprite(logoSide, logoSide)) return false;
   const uint32_t readStarted = millis();
   size_t size = readCache(path, data.get());
   const uint32_t sdReadMs = millis() - readStarted;
@@ -185,7 +185,7 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
   bool decoded = hit;
   bool saved = false;
   uint32_t downloadMs = 0, sdWriteMs = 0, lcdMs = 0;
-  if (!hit && selection.load() == station &&
+  if (allowDownload && !hit && selection.load() == station &&
       heap_caps_get_free_size(internalCaps) >= 8192 &&
       heap_caps_get_largest_free_block(internalCaps) >= 4096) {
     const uint32_t start = millis();
@@ -213,5 +213,5 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
                 unsigned(heap_caps_get_minimum_free_size(internalCaps)),
                 unsigned(heap_caps_get_largest_free_block(internalCaps)),
                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+  return decoded && selection.load() == station;
 }
-
