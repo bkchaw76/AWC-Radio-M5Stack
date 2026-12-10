@@ -169,19 +169,16 @@ env.Prepend(LIBPATH=[str(local_sections.parent.resolve())])
 env.Depends("$BUILD_DIR/$PROGNAME$PROGSUFFIX", str(local_sections))
 print("AWC: strftime code and literals moved from IRAM to flash")
 
-# Apply optimization to Helix library only via its library manifest.
-import json
-manifests = list(root.glob("*/library.json"))
-helix = [p for p in manifests if "helix" in p.parent.name.lower()]
+# Apply per-file GCC optimization to Helix C sources without a manifest.
+helix = [p for p in root.iterdir() if p.is_dir() and "helix" in p.name.lower()]
 if len(helix) != 1:
-    raise RuntimeError(f"Expected one Helix library manifest: {helix}")
-p = helix[0]
-manifest = json.loads(p.read_text())
-build = manifest.setdefault("build", {})
-flags = build.get("flags", [])
-if isinstance(flags, str):
-    flags = flags.split()
-flags = [f for f in flags if f not in ("-Os", "-O0", "-O1", "-O2", "-O3", "-Og")]
-build["flags"] = flags + ["-O3"]
-p.write_text(json.dumps(manifest, indent=2) + "\n")
-print("AWC: Helix library manifest requests -O3")
+    raise RuntimeError(f"Expected one Helix library directory: {helix}")
+sources = list((helix[0] / "src").rglob("*.c"))
+if not sources:
+    raise RuntimeError("No Helix C sources found")
+marker = '#pragma GCC optimize ("O3")\n'
+for p in sources:
+    s = p.read_text(encoding="latin-1")
+    if not s.startswith(marker):
+        p.write_text(marker + s, encoding="latin-1")
+print(f"AWC: Helix O3 pragma applied to {len(sources)} C sources")
