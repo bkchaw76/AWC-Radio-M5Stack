@@ -1,7 +1,7 @@
 name: AudioTools AAC experiment
 on:
   push:
-    branches: [experimental/audiotools-aac-030]
+    branches: [experimental/audiotools-aac-030-station-display]
   workflow_dispatch:
 jobs:
   build:
