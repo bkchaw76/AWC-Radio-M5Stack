@@ -402,7 +402,7 @@ void setup(){
  static AACDecoderHelix aac;
  mem("after Helix constructor");
  static StereoPcmOutput pcm(a2dp,aac);
- static EncodedAudioStream decoder((Print&)pcm,&aac);
+ static EncodedAudioStream decoder((Print*)&pcm,&aac);
  mem("after decoder constructor");
  netData=(uint8_t*)heap_caps_malloc(NET_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
  if(!netData || !esp_ptr_external_ram(netData)){Serial.println("[NET] PSRAM allocation failed");return;}
