@@ -36,6 +36,7 @@ constexpr uint16_t panelColor = 0x2128;
 constexpr uint16_t blue = 0x045f;
 constexpr size_t headerLimit = 2048;
 constexpr size_t metadataLimit = 4096;
+constexpr size_t requestLimit = 640;
 constexpr uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 constexpr uint32_t psramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 constexpr char serverHost[] = "192.168.8.8:8088";
@@ -52,11 +53,31 @@ struct SpectrumFrame {
 
 std::atomic<SpectrumFrame*> spectrumInput{nullptr};
 
+class PsramJsonAllocator : public ArduinoJson::Allocator {
+ public:
+  void* allocate(size_t size) override { return heap_caps_malloc(size, psramCaps); }
+  void deallocate(void* ptr) override { free(ptr); }
+  void* reallocate(void* ptr, size_t size) override {
+    return heap_caps_realloc(ptr, size, psramCaps);
+  }
+};
+
+struct MetadataWorkspace {
+  uint8_t bytes[headerLimit + metadataLimit + 1];
+  PsramJsonAllocator allocator;
+  JsonDocument filter{&allocator};
+
+  MetadataWorkspace() {
+    filter["title"] = true;
+    filter["artist"] = true;
+  }
+};
+
 struct View {
   M5Canvas frame{&M5.Display};
   SpectrumFrame capture;
   SpectrumAnalyzer spectrum;
-  uint8_t* response = nullptr;
+  MetadataWorkspace* metadata = nullptr;
   unsigned generation = 0;
   uint32_t nextPoll = 0;
   uint32_t deferredDelay = 1000;
@@ -67,15 +88,6 @@ struct View {
   char title[512] = {};
   char artist[512] = {};
   bool hasMetadata = false;
-};
-
-class PsramJsonAllocator : public ArduinoJson::Allocator {
- public:
-  void* allocate(size_t size) override { return heap_caps_malloc(size, psramCaps); }
-  void deallocate(void* ptr) override { free(ptr); }
-  void* reallocate(void* ptr, size_t size) override {
-    return heap_caps_realloc(ptr, size, psramCaps);
-  }
 };
 
 bool allocateSprite(M5Canvas& sprite, int width, int height) {
@@ -104,7 +116,7 @@ void logFetch(const char* operation, const char* result, size_t bytes, uint32_t 
 
 struct MetadataGate {
   const char* reason;
-  bool opening;
+  const char* phase;
   unsigned heap;
   unsigned heapRequired;
   unsigned largest;
@@ -112,9 +124,10 @@ struct MetadataGate {
   MetadataPlaybackGate playback;
 };
 
-bool metadataAllowed(const NowPlayingRequest& request, bool opening, MetadataGate& gate) {
+bool metadataAllowed(const NowPlayingRequest& request, bool opening,
+                     const char* phase, MetadataGate& gate) {
   // This bounded metadata connection has no WiFiClient buffers or control blocks.
-  gate.opening = opening;
+  gate.phase = phase;
   gate.heap = heap_caps_get_free_size(internalCaps);
   gate.heapRequired = opening ? 5632u : 4608u;
   gate.largest = heap_caps_get_largest_free_block(internalCaps);
@@ -135,18 +148,45 @@ struct Response {
   const char* result;
 };
 
-struct MetadataSocket {
-  const int fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  ~MetadataSocket() { if (fd >= 0) ::close(fd); }
+struct SocketHeapTrace {
+  bool attempted = false;
+  unsigned before = 0;
+  unsigned afterSocket = 0;
+  unsigned afterConnect = 0;
+  unsigned beforeClose = 0;
+  unsigned afterClose = 0;
+  unsigned minBefore = 0;
+  unsigned minAfter = 0;
 };
 
-Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint8_t* buffer,
-                       MetadataGate& gate) {
-  if (!metadataAllowed(request, true, gate)) return {};
+struct MetadataSocket {
+  SocketHeapTrace& heap;
+  int fd;
+
+  explicit MetadataSocket(SocketHeapTrace& trace) : heap(trace), fd(-1) {
+    heap.attempted = true;
+    heap.before = heap_caps_get_free_size(internalCaps);
+    heap.minBefore = heap_caps_get_minimum_free_size(internalCaps);
+    fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    heap.afterSocket = heap_caps_get_free_size(internalCaps);
+  }
+
+  ~MetadataSocket() {
+    heap.beforeClose = heap_caps_get_free_size(internalCaps);
+    if (fd >= 0) ::close(fd);
+    heap.afterClose = heap_caps_get_free_size(internalCaps);
+    heap.minAfter = heap_caps_get_minimum_free_size(internalCaps);
+  }
+};
+
+Response fetchMetadata(const NowPlayingRequest& request, uint8_t* buffer, size_t requestLength,
+                       MetadataGate& gate, SocketHeapTrace& trace) {
+  if (!metadataAllowed(request, true, "open", gate)) return {};
   const uint32_t started = millis();
-  MetadataSocket socket;
+  MetadataSocket socket(trace);
   const int fd = socket.fd;
   if (fd < 0 || ::fcntl(fd, F_SETFL, O_NONBLOCK) != 0) return {nullptr, 0, "socket-failed"};
+  if (!metadataAllowed(request, false, "connect", gate)) return {};
   sockaddr_in peer{};
   peer.sin_family = AF_INET;
   peer.sin_port = htons(8088);
@@ -164,17 +204,16 @@ Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint
       return {nullptr, 0, selected == 0 ? "connect-timeout" : "connect-failed"};
     }
   }
-  if (!metadataAllowed(request, false, gate)) return {};
-  char message[640];
-  const int length = snprintf(message, sizeof(message),
-      "GET %s HTTP/1.0\r\nHost: %s\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-      route, serverHost);
-  if (length <= 0 || size_t(length) >= sizeof(message) ||
-      ::send(fd, message, length, MSG_DONTWAIT) != length) return {nullptr, 0, "send-failed"};
+  trace.afterConnect = heap_caps_get_free_size(internalCaps);
+  if (!metadataAllowed(request, false, "send", gate)) return {};
+  // lwIP copies the request on send. Reuse the same PSRAM storage for receive.
+  if (::send(fd, buffer, requestLength, MSG_DONTWAIT) != int(requestLength)) {
+    return {nullptr, 0, "send-failed"};
+  }
 
   size_t received = 0, headerSize = 0, contentSize = 0;
   while (millis() - started < 500u) {
-    if (!metadataAllowed(request, false, gate)) return {};
+    if (!metadataAllowed(request, false, "receive", gate)) return {};
     const size_t left = headerSize ? headerSize + contentSize - received
                                    : headerLimit - received;
     if (!left) return {nullptr, 0, "invalid-response"};
@@ -441,18 +480,28 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   view.nextPoll = started + 6000;
   const char* originalPath = streamUrl + sizeof(serverPrefix) - 1;
   const char* stream = strstr(originalPath, "/stream?");
-  char route[512];
-  if (!stream || snprintf(route, sizeof(route), "%.*s/now", int(stream - originalPath), originalPath)
-                     >= int(sizeof(route))) return;
+  if (!stream || stream - originalPath + 4 >= 512) return;
+  auto& workspace = *view.metadata;
+  const int requestLength = snprintf(reinterpret_cast<char*>(workspace.bytes), requestLimit,
+      "GET %.*s/now HTTP/1.0\r\nHost: %s\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+      int(stream - originalPath), originalPath, serverHost);
+  if (requestLength <= 0 || requestLength >= int(requestLimit)) return;
   MetadataGate gate{};
-  const Response response = fetchMetadata(request, route, view.response, gate);
+  SocketHeapTrace trace;
+  const Response response = fetchMetadata(request, workspace.bytes, size_t(requestLength), gate, trace);
+  if (trace.attempted) {
+    Serial.printf("[NOW] metadata tcp station=%u heap_before=%u socket=%u connected=%u "
+                  "before_close=%u closed=%u min_before=%u min_after=%u\n",
+                  request.station, trace.before, trace.afterSocket, trace.afterConnect,
+                  trace.beforeClose, trace.afterClose, trace.minBefore, trace.minAfter);
+  }
   if (!response.body) {
     if (gate.reason) {
       view.nextPoll = millis() + view.deferredDelay;
       view.deferredDelay = std::min(3000u, view.deferredDelay + 500u);
       Serial.printf("[NOW] metadata deferred station=%u phase=%s reason=%s "
                     "heap=%u/%u largest=%u/%u compressed=%u/%u pcm=%u/%u rssi=%d (actual/required bytes)\n",
-                    request.station, gate.opening ? "open" : "receive", gate.reason,
+                    request.station, gate.phase, gate.reason,
                     gate.heap, gate.heapRequired, gate.largest, gate.largestRequired,
                     gate.playback.compressed, gate.playback.compressedRequired,
                     gate.playback.pcm, gate.playback.pcmRequired, gate.playback.rssi);
@@ -464,12 +513,9 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   view.deferredDelay = 1000;
   if (!request.current()) return;
 
-  PsramJsonAllocator allocator;
-  JsonDocument filter(&allocator), metadata(&allocator);
-  filter["title"] = true;
-  filter["artist"] = true;
+  JsonDocument metadata(&workspace.allocator);
   const auto error = deserializeJson(metadata, response.body, response.size,
-                                     DeserializationOption::Filter(filter));
+                                     DeserializationOption::Filter(workspace.filter));
   if (error || (!metadata["title"].is<const char*>() && !metadata["artist"].is<const char*>())) {
     logFetch("metadata", error ? error.c_str() : "missing-fields", response.size, started);
     return;
@@ -531,11 +577,23 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   serviceSpectrum(*view, request);
   if (!request.current() || strncmp(streamUrl, serverPrefix, sizeof(serverPrefix) - 1) ||
       streamUrl[sizeof(serverPrefix) - 1] != '/') return;
-  if (!view->response) {
-    view->response = static_cast<uint8_t*>(heap_caps_malloc(headerLimit + metadataLimit + 1, psramCaps));
-    if (!view->response) return;
-  }
   if (due(millis(), view->nextPoll)) {
+    if (!view->metadata) {
+      void* storage = heap_caps_malloc(sizeof(MetadataWorkspace), psramCaps);
+      if (storage) {
+        auto* workspace = new (storage) MetadataWorkspace;
+        if (!workspace->filter.overflowed()) view->metadata = workspace;
+        else {
+          workspace->~MetadataWorkspace();
+          free(storage);
+        }
+      }
+      if (!view->metadata) {
+        view->nextPoll = millis() + 6000;
+        Serial.println("[NOW] metadata workspace PSRAM unavailable");
+        return;
+      }
+    }
     pollMetadata(*view, request, streamUrl, stationName);
   }
 }
