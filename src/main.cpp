@@ -11,6 +11,7 @@
 #include "AudioTools/AudioCodecs/CodecAACHelix.h"
 #include "AudioTools/Communication/A2DPStream.h"
 #include "StationLogo.h"
+#include "NowPlaying.h"
 
 static uint32_t pcmWriteUs=0;
 static uint32_t pcmDelivered=0;
@@ -112,6 +113,8 @@ static char* stationNames[MAX_STATIONS]={};
 static unsigned stationCount=0;
 static std::atomic<unsigned> requestedStation{0};
 static TaskHandle_t logoWorker=nullptr;
+static std::atomic<bool> nowPlayingPage{false};
+static std::atomic<unsigned> displayRevision{0};
 static constexpr char DEFAULT_STATION_NAME[]="Emotion 98.3";
 static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
 static void loadStationCatalog(){
@@ -225,23 +228,50 @@ static void drawStationName(unsigned station){
 }
 // Network task grants one logo attempt only after closing the audio socket.
 static std::atomic<unsigned> logoRequest{MAX_STATIONS},logoDone{MAX_STATIONS};
+static bool nowPlayingPlaybackSafe(unsigned station, bool artwork, bool opening);
+
 static void stationDisplayTask(void*){
+ M5Canvas logo(&M5.Display);
+ unsigned logoStation=MAX_STATIONS, shownRevision=0;
+ bool redraw=false;
  for(;;){
-   ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+   ulTaskNotifyTake(pdTRUE,nowPlayingPage.load()?pdMS_TO_TICKS(100):portMAX_DELAY);
    unsigned station=logoRequest.load();
-   if(station==MAX_STATIONS)continue;
-   if(requestedStation.load()==station){
-     drawStationName(station);
-     drawStationLogo(stationCount ? stationUrls[station] : DEFAULT_URL,
-                     requestedStation,station,true,true);
+   const unsigned grantRevision=displayRevision.load();
+   if(station!=MAX_STATIONS && logoDone.load()!=station){
+     if(requestedStation.load()==station){
+       if(!nowPlayingPage.load())drawStationName(station);
+       logoStation=loadStationLogo(logo,stationCount ? stationUrls[station] : DEFAULT_URL,
+                                   requestedStation,station)?station:MAX_STATIONS;
+       if(!nowPlayingPage.load() && logoStation==station && requestedStation.load()==station){
+         showStationLogo(logo);
+       }
+       if(!nowPlayingPage.load())shownRevision=grantRevision;
+       redraw=true;
+     }
+     logoDone.store(station,std::memory_order_release);
    }
-   logoDone.store(station,std::memory_order_release);
+   const unsigned revision=displayRevision.load();
+   station=requestedStation.load();
+   if(nowPlayingPage.load()){
+     const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
+     serviceNowPlaying({displayRevision,revision,station,nowPlayingPlaybackSafe},
+                       stationCount ? stationUrls[station] : DEFAULT_URL,
+                       name ? name : "",logoStation==station ? &logo : nullptr,redraw);
+   }else if(shownRevision!=revision){
+     if(logoStation==station)showStationLogo(logo);
+     else drawStationName(station);
+   }
+   redraw=false;
+   shownRevision=revision;
  }
 }
 static void changeStation(int delta){
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  requestedStation.store(next);
+ ++displayRevision;
+ if(logoWorker && nowPlayingPage.load())xTaskNotifyGive(logoWorker);
  saveCandidate=MAX_STATIONS;
  if(!logoWorker)drawStationName(next);
  Serial.printf("[STATION] tap=%c requested=%u/%u %s\n",delta<0?'A':'C',next+1,stationCount,stationUrls[next]);
@@ -260,6 +290,11 @@ static void serviceVolume(){
  M5.update();
  if(M5.BtnA.wasClicked())changeStation(-1);
  else if(M5.BtnC.wasClicked())changeStation(1);
+ else if(M5.BtnB.wasClicked() && logoWorker){
+   nowPlayingPage.store(!nowPlayingPage.load());
+   ++displayRevision;
+   xTaskNotifyGive(logoWorker);
+ }
  int button=readVolumeButton();
  if(button==-1){touchGesture=false;heldButton=-1;return;}
  if(!touchGesture){
@@ -333,6 +368,32 @@ static uint8_t* netData=nullptr;
 static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
 static std::atomic<bool> netWanted{false},netOnline{false},boundary{false},stationBoundary{false};
 static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std::memory_order_acquire);}
+
+// Best-effort UI traffic observes playback signals without owning audio state.
+static std::atomic<unsigned> uiPcmFill{0};
+static std::atomic<uint32_t> uiSampleAt{0},uiStableSince{0};
+
+static bool nowPlayingPlaybackSafe(unsigned station, bool artwork, bool opening){
+ const uint32_t now=millis();
+ const uint32_t stableSince=uiStableSince.load();
+ if(!nowPlayingPage.load() || requestedStation.load()!=station || streamStation.load()!=station ||
+    !netOnline.load() || !netWanted.load() || boundary.load() || !stableSince ||
+    now-stableSince<(artwork?1500u:750u) || now-uiSampleAt.load()>250)return false;
+ const unsigned fill=netFill();
+ const unsigned minNetwork=opening?(artwork?57344:49152):32768;
+ if(fill<minNetwork || fill>NET_CAP)return false;
+ const unsigned minPcm=opening?(artwork?6144:3072):(artwork?4096:2048);
+ return uiPcmFill.load()>=minPcm && (!opening || WiFi.RSSI()>=-70);
+}
+
+static void sampleDisplayAudio(bool playing, uint32_t now){
+ if(!nowPlayingPage.load() || !playing){uiStableSince=0;return;}
+ if(now-uiSampleAt.load()<80)return;
+ uiPcmFill=a2dpPtr->buffer().available();
+ uiSampleAt=now;
+ if(!uiStableSince.load())uiStableSince=now;
+}
+
 static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
@@ -428,7 +489,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.10 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
+ Serial.println("AudioTools AAC 03.1.11 - AAC-LC 128kbps - Core2 Now Playing album art");
 
  mem("setup entry");
  auto m5cfg=M5.config();
@@ -572,11 +633,13 @@ void loop(){
  auto mediaState=sampleMedia();
  saveLastStation(btConnected && mediaState==ESP_A2D_AUDIO_STATE_STARTED && streamActive && !boundary.load() && !recoveryPrefill);
  uint32_t now=millis();
+ sampleDisplayAudio(btConnected && mediaState==ESP_A2D_AUDIO_STATE_STARTED && streamActive && !boundary.load() && !recoveryPrefill,now);
  if(now-lastLogMs>=5000){
    Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState),(unsigned)recoveries,(unsigned)now);
    Serial.printf("[NET] rx=%u B/s fill=%u/%u boundary=%d stack_free=%u\n",(unsigned)((uint64_t)netBytes.exchange(0)*1000/(now-lastLogMs)),(unsigned)netFill(),(unsigned)NET_CAP,(int)boundary.load(),(unsigned)stackFree.load());
    Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
    auto pcm=audio_tools::awc_pcm_snapshot();
+   if(pcm.underruns || pcm.short_writes)uiStableSince=0;
    Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",(unsigned)a2dpPtr->buffer().available(),(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
    Serial.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u output_us=%u non_output_us=%u\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs,(unsigned)pcmOutputUs,(unsigned)(decodeUs>=pcmOutputUs?decodeUs-pcmOutputUs:0));
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;

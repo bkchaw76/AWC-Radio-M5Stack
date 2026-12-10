@@ -8,6 +8,7 @@
 #include <esp_heap_caps.h>
 #include <lwip/sockets.h>
 #include <mbedtls/sha256.h>
+#include <soc/soc_memory_layout.h>
 #include <algorithm>
 #include <memory>
 
@@ -34,25 +35,39 @@ bool mountCache() {
   return true;
 }
 
-size_t readCache(const char* path, uint8_t* data) {
+}  // namespace
+
+bool displayCacheReady() {
+  static const bool ready = [] {
+    const uint32_t start = millis();
+    const bool mounted = mountCache();
+    Serial.printf("[LOGO] SD ready=%d mount_ms=%u\n", mounted, unsigned(millis() - start));
+    return mounted;
+  }();
+  return ready;
+}
+
+size_t readDisplayCache(const char* path, uint8_t* data, size_t capacity) {
   File file = SD.open(path, FILE_READ);
   if (!file) return 0;
   const size_t size = file.size();
-  return size && size <= maxLogoBytes && file.read(data, size) == size ? size : 0;
+  return size && size <= capacity && file.read(data, size) == size ? size : 0;
 }
 
-bool saveCache(const char* path, const uint8_t* data, size_t size) {
-  if (SD.exists(tempPath) && !SD.remove(tempPath)) return false;
-  File file = SD.open(tempPath, FILE_WRITE);
+bool saveDisplayCache(const char* path, const char* temporary,
+                      const uint8_t* data, size_t size) {
+  if (SD.exists(temporary) && !SD.remove(temporary)) return false;
+  File file = SD.open(temporary, FILE_WRITE);
   if (!file) return false;
   const size_t written = file.write(data, size);
   file.flush();
   file.close();
-  if (written == size && SD.rename(tempPath, path)) return true;
-  SD.remove(tempPath);
+  if (written == size && (!SD.exists(path) || SD.remove(path)) && SD.rename(temporary, path)) return true;
+  SD.remove(temporary);
   return false;
 }
 
+namespace {
 size_t downloadLogo(const char* path, uint8_t* data,
                     const std::atomic<unsigned>& selection, unsigned station) {
   if (WiFi.status() != WL_CONNECTED) return 0;
@@ -130,26 +145,20 @@ bool decodeLogo(M5Canvas& canvas, const uint8_t* data, size_t size) {
                         0, 0, 1.0f, 1.0f, middle_center);
 }
 
-void pushLogo(M5Canvas& canvas) {
+}  // namespace
+
+void showStationLogo(M5Canvas& canvas) {
   auto& display = M5.Display;
   display.fillRect(0, 0, 40, logoSide, TFT_BLACK);
   display.fillRect(280, 0, 40, logoSide, TFT_BLACK);
   canvas.pushSprite(40, 0);
   display.waitDMA();
 }
-}  // namespace
-
-bool drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selection,
-                     unsigned station, bool allowDownload, bool checkCache) {
+bool loadStationLogo(M5Canvas& canvas, const char* streamUrl,
+                     const std::atomic<unsigned>& selection, unsigned station) {
   const uint32_t started = millis();
   const size_t heapBefore = heap_caps_get_free_size(internalCaps);
-  static const bool cacheReady = [] {
-    const uint32_t start = millis();
-    const bool mounted = mountCache();
-    Serial.printf("[LOGO] SD ready=%d mount_ms=%u\n", mounted, unsigned(millis() - start));
-    return mounted;
-  }();
-  if (!cacheReady || selection.load() != station) return false;
+  if (!displayCacheReady() || selection.load() != station) return false;
 
   // Reuse the AAC catalog's percent-encoded station name in the original
   // firmware's PNG route, including its existing size parameter.
@@ -174,18 +183,23 @@ bool drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
       static_cast<uint8_t*>(heap_caps_malloc(maxLogoBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
       &free);
   if (!data) return false;
-  M5Canvas canvas(&M5.Display);
-  canvas.setColorDepth(16);
-  canvas.setPsram(true);
-  if (!canvas.createSprite(logoSide, logoSide)) return false;
+  if (!canvas.getBuffer()) {
+    canvas.setColorDepth(16);
+    canvas.setPsram(true);
+    if (!canvas.createSprite(logoSide, logoSide)) return false;
+    if (!esp_ptr_external_ram(canvas.getBuffer())) {
+      canvas.deleteSprite();
+      return false;
+    }
+  }
   const uint32_t readStarted = millis();
-  size_t size = checkCache ? readCache(path, data.get()) : 0;
+  size_t size = readDisplayCache(path, data.get(), maxLogoBytes);
   const uint32_t sdReadMs = millis() - readStarted;
   const bool hit = size && decodeLogo(canvas, data.get(), size);
   bool decoded = hit;
   bool saved = false;
-  uint32_t downloadMs = 0, sdWriteMs = 0, lcdMs = 0;
-  if (allowDownload && !hit && selection.load() == station &&
+  uint32_t downloadMs = 0, sdWriteMs = 0;
+  if (!hit && selection.load() == station &&
       heap_caps_get_free_size(internalCaps)  >= 12288 &&
       heap_caps_get_largest_free_block(internalCaps)  >= 6144) {
     const uint32_t start = millis();
@@ -194,21 +208,16 @@ bool drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
     decoded = size && selection.load() == station && decodeLogo(canvas, data.get(), size);
     if (decoded && selection.load() == station) {
       const uint32_t writeStarted = millis();
-      if (!SD.exists(path) || SD.remove(path)) saved = saveCache(path, data.get(), size);
+      saved = saveDisplayCache(path, tempPath, data.get(), size);
       sdWriteMs = millis() - writeStarted;
     }
   }
-  if (decoded && selection.load() == station) {
-    const uint32_t start = millis();
-    pushLogo(canvas);
-    lcdMs = millis() - start;
-  }
   canvas.releasePngMemory();
   Serial.printf("[LOGO] station=%u hit=%d decoded=%d saved=%d bytes=%u total_ms=%u "
-                "sd_read_ms=%u http_ms=%u sd_write_ms=%u lcd_ms=%u "
+                "sd_read_ms=%u http_ms=%u sd_write_ms=%u "
                 "internal_before=%u internal_free=%u internal_min=%u internal_largest=%u stack_free=%u\n",
                 station, hit, decoded, saved, unsigned(size), unsigned(millis() - started),
-                unsigned(sdReadMs), unsigned(downloadMs), unsigned(sdWriteMs), unsigned(lcdMs),
+                unsigned(sdReadMs), unsigned(downloadMs), unsigned(sdWriteMs),
                 unsigned(heapBefore), unsigned(heap_caps_get_free_size(internalCaps)),
                 unsigned(heap_caps_get_minimum_free_size(internalCaps)),
                 unsigned(heap_caps_get_largest_free_block(internalCaps)),
