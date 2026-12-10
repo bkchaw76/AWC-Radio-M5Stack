@@ -14,11 +14,13 @@
 namespace {
 constexpr int screenWidth = 320;
 constexpr int screenHeight = 240;
-constexpr int artworkSide = 176;
+constexpr int centerX = screenWidth / 2;
+constexpr int artworkSide = 160;
 constexpr int artworkTop = 8;
-constexpr int artworkLeft = (screenWidth - artworkSide) / 2;
-constexpr int textTop = 188;
-constexpr int thumbnailSide = 160;
+constexpr int artworkLeft = centerX - artworkSide / 2;
+constexpr int textTop = 176;
+constexpr int titleY = 190;
+constexpr int artistY = 213;
 constexpr size_t headerLimit = 2048;
 constexpr size_t metadataLimit = 4096;
 constexpr size_t artworkLimit = 24 * 1024;
@@ -183,11 +185,11 @@ bool decodeThumbnail(View& view, const uint8_t* data, size_t size) {
   if (size < 4 || data[0] != 0xff || data[1] != 0xd8 ||
       data[size - 2] != 0xff || data[size - 1] != 0xd9) return false;
   if (!view.jpegPool) view.jpegPool = static_cast<uint8_t*>(heap_caps_malloc(jpegPoolBytes, psramCaps));
-  if (!view.jpegPool || !allocateSprite(view.thumbnail, thumbnailSide, thumbnailSide)) return false;
+  if (!view.jpegPool || !allocateSprite(view.thumbnail, artworkSide, artworkSide)) return false;
   JpegInput input{data, size, view.thumbnail};
   lgfxJdec decoder{};
   return lgfx_jd_prepare(&decoder, readJpeg, view.jpegPool, jpegPoolBytes, &input) == JDR_OK &&
-         decoder.width == thumbnailSide && decoder.height == thumbnailSide &&
+         decoder.width == artworkSide && decoder.height == artworkSide &&
          lgfx_jd_decomp(&decoder, drawJpegBlock, 0) == JDR_OK;
 }
 
@@ -220,7 +222,7 @@ Glyph nextGlyph(M5Canvas& canvas, const char*& text) {
 
 void drawLine(M5Canvas& canvas, const char* text, int y, float scale, uint16_t color) {
   constexpr int maxWidth = screenWidth - 20;
-  canvas.setTextDatum(middle_left);
+  canvas.setTextDatum(middle_center);
   canvas.setTextSize(scale);
   canvas.setTextColor(color);
   Glyph glyphs[80];
@@ -238,12 +240,13 @@ void drawLine(M5Canvas& canvas, const char* text, int y, float scale, uint16_t c
   const bool truncated = *text != '\0';
   const int dotsWidth = truncated ? canvas.textWidth("...", &fonts::efontTW_16) : 0;
   while (count && width + dotsWidth > maxWidth) width -= glyphs[--count].width;
-  int x = (screenWidth - width - dotsWidth) / 2;
+  // Keep mixed-font glyphs in one centered line and center each glyph in its slot.
+  int x = centerX - (width + dotsWidth) / 2;
   for (size_t i = 0; i < count; ++i) {
-    canvas.drawString(glyphs[i].utf8, x, y, glyphs[i].font);
+    canvas.drawString(glyphs[i].utf8, x + glyphs[i].width / 2, y, glyphs[i].font);
     x += glyphs[i].width;
   }
-  if (truncated) canvas.drawString("...", x, y, &fonts::efontTW_16);
+  if (truncated) canvas.drawString("...", x + dotsWidth / 2, y, &fonts::efontTW_16);
 }
 
 void render(View& view, const NowPlayingRequest& request, const char* stationName,
@@ -252,17 +255,19 @@ void render(View& view, const NowPlayingRequest& request, const char* stationNam
   if (full) view.frame.fillScreen(TFT_BLACK);
   if (full || image) {
     view.frame.fillRect(artworkLeft, artworkTop, artworkSide, artworkSide, TFT_BLACK);
-    M5Canvas* source = view.hasThumbnail ? &view.thumbnail : logo;
-    if (source) {
-      const float scale = float(artworkSide) / source->width();
-      source->pushRotateZoom(&view.frame, screenWidth / 2, artworkTop + artworkSide / 2,
-                            0, scale, scale);
+    if (view.hasThumbnail) {
+      view.thumbnail.pushSprite(&view.frame, artworkLeft, artworkTop);
+    } else if (logo) {
+      const float scale = float(artworkSide) / logo->width();
+      view.frame.setClipRect(artworkLeft, artworkTop, artworkSide, artworkSide);
+      logo->pushRotateZoom(&view.frame, centerX, artworkTop + artworkSide / 2, 0, scale, scale);
+      view.frame.clearClipRect();
     }
   }
   if (full || text) {
     view.frame.fillRect(0, textTop, screenWidth, screenHeight - textTop, TFT_BLACK);
-    drawLine(view.frame, *view.title ? view.title : stationName, 201, 1.0f, TFT_WHITE);
-    drawLine(view.frame, view.artist, 225, 0.75f, TFT_LIGHTGREY);
+    drawLine(view.frame, *view.title ? view.title : stationName, titleY, 1.25f, TFT_WHITE);
+    drawLine(view.frame, view.artist, artistY, 1.0f, TFT_LIGHTGREY);
   }
   if (!request.current()) return;
   auto& display = M5.Display;
