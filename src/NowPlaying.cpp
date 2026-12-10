@@ -1,24 +1,25 @@
 #include "NowPlaying.h"
 
 #include <ArduinoJson.h>
-#include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <lwip/sockets.h>
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <fcntl.h>
 #include <new>
+#include <unistd.h>
 
 namespace {
 constexpr int screenWidth = 320;
 constexpr int screenHeight = 240;
-// Original Now Playing geometry and dark-theme colors from e1233dc.
 constexpr int artworkLeft = 12;
-constexpr int artworkTop = 48;
+constexpr int artworkTop = 28;
 constexpr int artworkSide = 116;
 constexpr int metadataLeft = 140;
-constexpr int metadataTop = 46;
-constexpr int metadataBottom = 142;
+constexpr int metadataTop = 38;
+constexpr int metadataBottom = 126;
+// Preserve the original Now Playing spectrum geometry and dark-theme colors.
 constexpr int metadataWidth = 176;
 constexpr int spectrumLeft = 12;
 constexpr int spectrumTop = 172;
@@ -35,7 +36,6 @@ constexpr uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 constexpr uint32_t psramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 constexpr char serverHost[] = "192.168.8.8:8088";
 constexpr char serverPrefix[] = "http://192.168.8.8:8088";
-const IPAddress server(192, 168, 8, 8);
 
 struct SpectrumFrame {
   static constexpr unsigned samples = 512;
@@ -54,11 +54,13 @@ struct View {
   uint8_t* response = nullptr;
   unsigned generation = 0;
   uint32_t nextPoll = 0;
+  uint32_t nextDeferredLog = 0;
   uint32_t lastSpectrum = 0;
   uint32_t lastPcm = 0;
   int heights[bandCount] = {};
   char title[512] = {};
   char artist[512] = {};
+  bool hasMetadata = false;
 };
 
 class PsramJsonAllocator : public ArduinoJson::Allocator {
@@ -94,45 +96,70 @@ void logFetch(const char* operation, const char* result, size_t bytes, uint32_t 
                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
 }
 
-bool canFetch(const NowPlayingRequest& request, bool opening) {
+const char* fetchBlock(const NowPlayingRequest& request, bool opening) {
+  if (!request.current()) return "page-changed";
   const size_t free = heap_caps_get_free_size(internalCaps);
   const size_t largest = heap_caps_get_largest_free_block(internalCaps);
-  // Allow for lwIP and radio-driver allocations outside our PSRAM storage.
-  const size_t minFree = opening ? 8192 : 6144;
-  const size_t minBlock = opening ? 4096 : 3072;
-  return request.current() && free >= minFree && largest >= minBlock &&
-         request.playbackSafe(request.station, opening);
+  // This bounded metadata connection has no WiFiClient buffers or control blocks.
+  if (free < (opening ? 5632u : 4608u) || largest < (opening ? 2048u : 1536u)) {
+    return "low-heap";
+  }
+  return request.playbackSafe(request.station, opening) ? nullptr : "playback-headroom";
 }
 
 struct Response {
-  Response(const uint8_t* body = nullptr, size_t size = 0, const char* result = "failed")
-      : body(body), size(size), result(result) {}
+  Response(const uint8_t* body = nullptr, size_t size = 0, const char* result = "invalid-response",
+           bool deferred = false)
+      : body(body), size(size), result(result), deferred(deferred) {}
   const uint8_t* body;
   size_t size;
   const char* result;
+  bool deferred;
+};
+
+struct MetadataSocket {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  ~MetadataSocket() { if (fd >= 0) ::close(fd); }
 };
 
 Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint8_t* buffer) {
-  if (!canFetch(request, true)) return {nullptr, 0, "deferred"};
+  if (const char* reason = fetchBlock(request, true)) return {nullptr, 0, reason, true};
   const uint32_t started = millis();
-  WiFiClient client;
-  if (!client.connect(server, 8088, 150)) return {nullptr, 0, "connect-failed"};
-  if (!canFetch(request, false)) return {nullptr, 0, "yielded"};
+  MetadataSocket socket;
+  const int fd = socket.fd;
+  if (fd < 0 || ::fcntl(fd, F_SETFL, O_NONBLOCK) != 0) return {nullptr, 0, "socket-failed"};
+  sockaddr_in peer{};
+  peer.sin_family = AF_INET;
+  peer.sin_port = htons(8088);
+  peer.sin_addr.s_addr = htonl(0xc0a80808u);  // 192.168.8.8
+  if (::connect(fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0) {
+    if (errno != EINPROGRESS) return {nullptr, 0, "connect-failed"};
+    fd_set writable;
+    FD_ZERO(&writable);
+    FD_SET(fd, &writable);
+    timeval timeout{0, 150000};
+    const int selected = ::select(fd + 1, nullptr, &writable, nullptr, &timeout);
+    int error = 0;
+    socklen_t size = sizeof(error);
+    if (selected <= 0 || ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0 || error) {
+      return {nullptr, 0, selected == 0 ? "connect-timeout" : "connect-failed"};
+    }
+  }
+  if (const char* reason = fetchBlock(request, false)) return {nullptr, 0, reason, true};
   char message[640];
   const int length = snprintf(message, sizeof(message),
       "GET %s HTTP/1.0\r\nHost: %s\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
       route, serverHost);
-  // Use the socket directly so WiFiClient does not allocate its receive buffer.
   if (length <= 0 || size_t(length) >= sizeof(message) ||
-      ::send(client.fd(), message, length, MSG_DONTWAIT) != length) return {};
+      ::send(fd, message, length, MSG_DONTWAIT) != length) return {nullptr, 0, "send-failed"};
 
   size_t received = 0, headerSize = 0, contentSize = 0;
   while (millis() - started < 500u) {
-    if (!canFetch(request, false)) return {nullptr, 0, "yielded"};
+    if (const char* reason = fetchBlock(request, false)) return {nullptr, 0, reason, true};
     const size_t left = headerSize ? headerSize + contentSize - received
                                    : headerLimit - received;
     if (!left) return {nullptr, 0, "invalid-response"};
-    const int count = ::recv(client.fd(), buffer + received, std::min(left, size_t(512)),
+    const int count = ::recv(fd, buffer + received, std::min(left, size_t(512)),
                              MSG_DONTWAIT);
     if (count <= 0) {
       if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) break;
@@ -169,31 +196,54 @@ Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint
   return {nullptr, 0, "incomplete"};
 }
 
-struct Glyph {
-  char utf8[5];
-  const lgfx::IFont* font;
-  int width;
+class MixedFont : public lgfx::IFont {
+ public:
+  void getDefaultMetric(lgfx::FontMetrics* metrics) const override {
+    fonts::efontTW_16.getDefaultMetric(metrics);
+  }
+
+  bool updateFontMetric(lgfx::FontMetrics* metrics, uint16_t code) const override {
+    select(metrics, code);
+    return true;
+  }
+
+  size_t drawChar(lgfx::LGFXBase* gfx, int32_t x, int32_t y, uint16_t code,
+                  const lgfx::TextStyle* style, lgfx::FontMetrics* metrics, int32_t& filled) const override {
+    const auto& font = select(metrics, code);
+    return font.drawChar(gfx, x, y, code, style, metrics, filled);
+  }
+
+ private:
+  static const lgfx::IFont& select(lgfx::FontMetrics* metrics, uint16_t& code) {
+    // The two bundled fonts share their 16px height and baseline.
+    if (fonts::efontTW_16.updateFontMetric(metrics, code)) return fonts::efontTW_16;
+    if (fonts::efontCN_16.updateFontMetric(metrics, code)) return fonts::efontCN_16;
+    code = '?';
+    fonts::efontTW_16.updateFontMetric(metrics, code);
+    return fonts::efontTW_16;
+  }
 };
 
-Glyph nextGlyph(M5Canvas& canvas, const char*& text) {
+const MixedFont mixedFont;
+
+void nextGlyph(const char*& text, char (&glyph)[5]) {
   const auto first = uint8_t(*text);
-  const unsigned bytes = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-  uint32_t code = first & (0xffu >> (bytes == 1 ? 0 : bytes + 1));
+  const unsigned bytes = first < 0x80 ? 1 : first < 0xc2 || first > 0xf4 ? 0 :
+                         first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
+  uint32_t code = first & (0xffu >> (bytes <= 1 ? 0 : bytes + 1));
   unsigned length = 1;
   while (length < bytes && (uint8_t(text[length]) & 0xc0) == 0x80) {
     code = (code << 6) | (uint8_t(text[length++]) & 0x3f);
   }
-  Glyph glyph{{}, &fonts::efontTW_16, 0};
-  lgfx::FontMetrics metrics{};
-  if (length != bytes || code < 0x20 || code > 0xffff) {
-    glyph.utf8[0] = code < 0x20 ? ' ' : '?';
+  if (length != bytes || (bytes == 3 && code < 0x800) || (code >= 0xd800 && code <= 0xdfff) ||
+      bytes == 4) {
+    glyph[0] = '?';
+  } else if (code < 0x20 || code == 0x7f) {
+    glyph[0] = ' ';
   } else {
-    memcpy(glyph.utf8, text, length);
-    if (!glyph.font->updateFontMetric(&metrics, code)) glyph.font = &fonts::efontCN_16;
+    memcpy(glyph, text, length);
   }
   text += length;
-  glyph.width = canvas.textWidth(glyph.utf8, glyph.font);
-  return glyph;
 }
 
 const char* drawLine(M5Canvas& canvas, const char* text, int x, int y, float scale,
@@ -201,25 +251,30 @@ const char* drawLine(M5Canvas& canvas, const char* text, int x, int y, float sca
   canvas.setTextDatum(top_left);
   canvas.setTextSize(scale);
   canvas.setTextColor(color);
-  Glyph glyphs[80];
-  size_t count = 0;
+  canvas.setAttribute(lgfx::utf8_switch, 1);
+  char line[192] = {};
+  size_t used = 0;
   int width = 0;
-  while (*text && count < sizeof(glyphs) / sizeof(glyphs[0])) {
+  while (*text) {
     const char* next = text;
-    const Glyph glyph = nextGlyph(canvas, next);
-    if (width + glyph.width > metadataWidth) break;
+    char glyph[5] = {};
+    nextGlyph(next, glyph);
+    const size_t size = strlen(glyph);
+    const int glyphWidth = canvas.textWidth(glyph, &mixedFont);
+    if (width + glyphWidth > metadataWidth || used + size + 4 > sizeof(line)) break;
+    memcpy(line + used, glyph, size);
+    used += size;
+    width += glyphWidth;
     text = next;
-    glyphs[count++] = glyph;
-    width += glyph.width;
   }
-  const bool truncated = *text && !wrap;
-  const int dotsWidth = truncated ? canvas.textWidth("...", &fonts::efontTW_16) : 0;
-  while (count && width + dotsWidth > metadataWidth) width -= glyphs[--count].width;
-  for (size_t i = 0; i < count; ++i) {
-    canvas.drawString(glyphs[i].utf8, x, y, glyphs[i].font);
-    x += glyphs[i].width;
+  if (*text && !wrap) {
+    memcpy(line + used, "...", 4);
+    while (used && canvas.textWidth(line, &mixedFont) > metadataWidth) {
+      do { --used; } while (used && (uint8_t(line[used]) & 0xc0) == 0x80);
+      memcpy(line + used, "...", 4);
+    }
   }
-  if (truncated) canvas.drawString("...", x, y, &fonts::efontTW_16);
+  canvas.drawString(line, x, y, &mixedFont);
   while (*text == ' ') ++text;
   return text;
 }
@@ -241,11 +296,14 @@ void pushRegion(View& view, const NowPlayingRequest& request, int x, int y, int 
 void drawMetadata(View& view, const char* stationName) {
   view.frame.fillRect(metadataLeft, metadataTop, screenWidth - metadataLeft,
                       metadataBottom - metadataTop, background);
-  drawLine(view.frame, "LIVE RADIO", metadataLeft, 48, 0.75f, blue);
-  const char* rest = drawLine(view.frame, stationName, metadataLeft, 65, 1.125f, TFT_WHITE, true);
-  if (*rest) drawLine(view.frame, rest, metadataLeft, 83, 1.125f, TFT_WHITE);
-  drawLine(view.frame, view.title, metadataLeft, 102, 1.0f, TFT_WHITE);
-  drawLine(view.frame, view.artist, metadataLeft, 126, 0.875f, TFT_WHITE);
+  const char* rest = drawLine(view.frame, stationName, metadataLeft, 40, 1.125f, TFT_WHITE, true);
+  if (*rest) drawLine(view.frame, rest, metadataLeft, 59, 1.125f, TFT_WHITE);
+  const char* title = *view.title ? view.title : view.hasMetadata ? "Title unavailable" : "Waiting for song info";
+  drawLine(view.frame, title, metadataLeft, 82, 1.0f, TFT_WHITE);
+  if (view.hasMetadata) {
+    drawLine(view.frame, *view.artist ? view.artist : "Artist unavailable", metadataLeft, 104,
+             0.875f, TFT_LIGHTGREY);
+  }
 }
 
 void drawSpectrum(View& view) {
@@ -260,7 +318,6 @@ void drawSpectrum(View& view) {
 void render(View& view, const NowPlayingRequest& request, const char* stationName, M5Canvas* logo) {
   if (!request.current()) return;
   view.frame.fillScreen(background);
-  drawLine(view.frame, "GTA VI Radio", 12, 10, 1.125f, TFT_WHITE);
   view.frame.fillRoundRect(artworkLeft, artworkTop, artworkSide, artworkSide, 8, panelColor);
   if (logo) {
     const float scale = float(artworkSide) / logo->width();
@@ -269,10 +326,11 @@ void render(View& view, const NowPlayingRequest& request, const char* stationNam
                          artworkTop + artworkSide / 2, 0, scale, scale);
     view.frame.clearClipRect();
   } else {
-    view.frame.drawCircle(70, 101, 34, 0x6473);
-    view.frame.drawCircle(70, 101, 13, blue);
-    view.frame.fillCircle(70, 101, 3, TFT_WHITE);
-    drawLine(view.frame, "GTA VI RADIO", 28, 149, 0.75f, TFT_WHITE);
+    const int x = artworkLeft + artworkSide / 2;
+    const int y = artworkTop + artworkSide / 2;
+    view.frame.drawCircle(x, y, 34, 0x6473);
+    view.frame.drawCircle(x, y, 13, blue);
+    view.frame.fillCircle(x, y, 3, TFT_WHITE);
   }
   drawMetadata(view, stationName);
   drawSpectrum(view);
@@ -330,7 +388,11 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
                      >= int(sizeof(route))) return;
   const Response response = fetchMetadata(request, route, view.response);
   if (!response.body) {
-    if (request.current()) logFetch("metadata", response.result, 0, started);
+    if (response.deferred) view.nextPoll = started + 750;
+    if (request.current() && (!response.deferred || due(started, view.nextDeferredLog))) {
+      logFetch("metadata", response.result, 0, started);
+      view.nextDeferredLog = started + 6000;
+    }
     return;
   }
   if (!request.current()) return;
@@ -339,15 +401,19 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   JsonDocument filter(&allocator), metadata(&allocator);
   filter["title"] = true;
   filter["artist"] = true;
+  filter["kind"] = true;
   const auto error = deserializeJson(metadata, response.body, response.size,
                                      DeserializationOption::Filter(filter));
-  if (error || !metadata["title"].is<const char*>()) {
-    logFetch("metadata", error ? error.c_str() : "missing-title", response.size, started);
+  if (error || (!metadata["title"].is<const char*>() && !metadata["artist"].is<const char*>())) {
+    logFetch("metadata", error ? error.c_str() : "missing-fields", response.size, started);
     return;
   }
-  const bool titleChanged = setText(view.title, metadata["title"] | "");
+  const char* title = metadata["title"] | "";
+  if (!strcmp(metadata["kind"] | "", "live") && !strcmp(stationName, title)) title = "Live broadcast";
+  const bool titleChanged = setText(view.title, title);
   const bool artistChanged = setText(view.artist, metadata["artist"] | "");
-  if (titleChanged || artistChanged) {
+  if (!view.hasMetadata || titleChanged || artistChanged) {
+    view.hasMetadata = true;
     logFetch("metadata", "updated", response.size, started);
     drawMetadata(view, stationName);
     pushRegion(view, request, metadataLeft, metadataTop, screenWidth - metadataLeft,
@@ -390,8 +456,10 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   if (view->generation != request.generation) {
     view->generation = request.generation;
     view->title[0] = view->artist[0] = '\0';
+    view->hasMetadata = false;
     memset(view->heights, 0, sizeof(view->heights));
     view->nextPoll = millis();
+    view->nextDeferredLog = view->nextPoll;
     redraw = true;
   }
   if (redraw) render(*view, request, stationName, logo);

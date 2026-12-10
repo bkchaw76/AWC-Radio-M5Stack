@@ -495,7 +495,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.12 - AAC-LC 128kbps - Core2 Now Playing spectrum");
+ Serial.println("AudioTools AAC 03.1.13 - AAC-LC 128kbps - Core2 Now Playing spectrum");
 
  mem("setup entry");
  auto m5cfg=M5.config();
