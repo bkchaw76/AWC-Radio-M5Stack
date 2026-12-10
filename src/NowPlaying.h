@@ -3,12 +3,21 @@
 #include <M5Unified.h>
 #include <atomic>
 
+struct MetadataPlaybackGate {
+  const char* reason;
+  unsigned compressed;
+  unsigned compressedRequired;
+  unsigned pcm;
+  unsigned pcmRequired;
+  int rssi;
+};
+
 // Called only by the display task. The revision invalidates work on navigation.
 struct NowPlayingRequest {
   const std::atomic<unsigned>& revision;
   unsigned generation;
   unsigned station;
-  bool (*playbackSafe)(unsigned station, bool opening);
+  MetadataPlaybackGate (*playbackGate)(unsigned station, bool opening);
 
   bool current() const { return revision.load() == generation; }
 };

@@ -234,7 +234,7 @@ static void drawStationName(unsigned station){
 }
 // Network task grants one logo attempt only after closing the audio socket.
 static std::atomic<unsigned> logoRequest{MAX_STATIONS},logoDone{MAX_STATIONS};
-static bool nowPlayingPlaybackSafe(unsigned station, bool opening);
+static MetadataPlaybackGate nowPlayingPlaybackGate(unsigned station, bool opening);
 
 static void stationDisplayTask(void*){
  M5Canvas logo(&M5.Display);
@@ -261,7 +261,7 @@ static void stationDisplayTask(void*){
    station=requestedStation.load();
    if(nowPlayingPage.load()){
      const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
-     serviceNowPlaying({displayRevision,revision,station,nowPlayingPlaybackSafe},
+     serviceNowPlaying({displayRevision,revision,station,nowPlayingPlaybackGate},
                        stationCount ? stationUrls[station] : DEFAULT_URL,
                        name ? name : "",logoStation==station ? &logo : nullptr,redraw);
    }else if(shownRevision!=revision){
@@ -379,17 +379,24 @@ static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std:
 static std::atomic<unsigned> uiPcmFill{0};
 static std::atomic<uint32_t> uiSampleAt{0},uiStableSince{0};
 
-static bool nowPlayingPlaybackSafe(unsigned station, bool opening){
+static MetadataPlaybackGate nowPlayingPlaybackGate(unsigned station, bool opening){
  const uint32_t now=millis();
  const uint32_t stableSince=uiStableSince.load();
- if(!nowPlayingPage.load() || requestedStation.load()!=station || streamStation.load()!=station ||
-    !netOnline.load() || !netWanted.load() || boundary.load() || !stableSince ||
-    int32_t(now-stableSince)<750 || int32_t(now-uiSampleAt.load())>250)return false;
- const unsigned fill=netFill();
- const unsigned minNetwork=opening?49152:32768;
- if(fill<minNetwork || fill>NET_CAP)return false;
- const unsigned minPcm=opening?3072:2048;
- return uiPcmFill.load()>=minPcm && (!opening || WiFi.RSSI()>=-70);
+ // A metadata exchange spends at most 500ms on the socket (about 8 kB of
+ // AAC at 128 kbps). Keep ~1.5s compressed on open and abort near ~1s.
+ MetadataPlaybackGate gate{nullptr,netFill(),opening?24576u:16384u,
+                           uiPcmFill.load(),opening?3072u:2048u,0};
+ if(!nowPlayingPage.load())gate.reason="page-closed";
+ else if(requestedStation.load()!=station || streamStation.load()!=station)gate.reason="station-changing";
+ else if(!netOnline.load() || !netWanted.load())gate.reason="stream-offline";
+ else if(boundary.load())gate.reason="stream-boundary";
+ else if(!stableSince || int32_t(now-stableSince)<750)gate.reason="playback-warmup";
+ else if(int32_t(now-uiSampleAt.load())>250)gate.reason="pcm-sample-stale";
+ else if(gate.compressed>NET_CAP)gate.reason="compressed-sample-invalid";
+ else if(gate.compressed<gate.compressedRequired)gate.reason="compressed-buffer";
+ else if(gate.pcm<gate.pcmRequired)gate.reason="pcm-buffer";
+ else if(opening && (gate.rssi=WiFi.RSSI())<-70)gate.reason="wifi-signal";
+ return gate;
 }
 
 static void sampleDisplayAudio(bool playing, uint32_t now){

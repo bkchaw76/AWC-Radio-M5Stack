@@ -54,7 +54,7 @@ struct View {
   uint8_t* response = nullptr;
   unsigned generation = 0;
   uint32_t nextPoll = 0;
-  uint32_t nextDeferredLog = 0;
+  uint32_t deferredDelay = 1000;
   uint32_t lastSpectrum = 0;
   uint32_t lastPcm = 0;
   int heights[bandCount] = {};
@@ -96,25 +96,37 @@ void logFetch(const char* operation, const char* result, size_t bytes, uint32_t 
                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
 }
 
-const char* fetchBlock(const NowPlayingRequest& request, bool opening) {
-  if (!request.current()) return "page-changed";
-  const size_t free = heap_caps_get_free_size(internalCaps);
-  const size_t largest = heap_caps_get_largest_free_block(internalCaps);
+struct MetadataGate {
+  const char* reason;
+  bool opening;
+  unsigned heap;
+  unsigned heapRequired;
+  unsigned largest;
+  unsigned largestRequired;
+  MetadataPlaybackGate playback;
+};
+
+bool metadataAllowed(const NowPlayingRequest& request, bool opening, MetadataGate& gate) {
   // This bounded metadata connection has no WiFiClient buffers or control blocks.
-  if (free < (opening ? 5632u : 4608u) || largest < (opening ? 2048u : 1536u)) {
-    return "low-heap";
-  }
-  return request.playbackSafe(request.station, opening) ? nullptr : "playback-headroom";
+  gate.opening = opening;
+  gate.heap = heap_caps_get_free_size(internalCaps);
+  gate.heapRequired = opening ? 5632u : 4608u;
+  gate.largest = heap_caps_get_largest_free_block(internalCaps);
+  gate.largestRequired = opening ? 2048u : 1536u;
+  gate.playback = request.playbackGate(request.station, opening);
+  if (!request.current()) gate.reason = "page-changed";
+  else if (gate.heap < gate.heapRequired) gate.reason = "internal-heap";
+  else if (gate.largest < gate.largestRequired) gate.reason = "largest-internal-block";
+  else gate.reason = gate.playback.reason;
+  return gate.reason == nullptr;
 }
 
 struct Response {
-  Response(const uint8_t* body = nullptr, size_t size = 0, const char* result = "invalid-response",
-           bool deferred = false)
-      : body(body), size(size), result(result), deferred(deferred) {}
+  Response(const uint8_t* body = nullptr, size_t size = 0, const char* result = "invalid-response")
+      : body(body), size(size), result(result) {}
   const uint8_t* body;
   size_t size;
   const char* result;
-  bool deferred;
 };
 
 struct MetadataSocket {
@@ -122,8 +134,9 @@ struct MetadataSocket {
   ~MetadataSocket() { if (fd >= 0) ::close(fd); }
 };
 
-Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint8_t* buffer) {
-  if (const char* reason = fetchBlock(request, true)) return {nullptr, 0, reason, true};
+Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint8_t* buffer,
+                       MetadataGate& gate) {
+  if (!metadataAllowed(request, true, gate)) return {};
   const uint32_t started = millis();
   MetadataSocket socket;
   const int fd = socket.fd;
@@ -145,7 +158,7 @@ Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint
       return {nullptr, 0, selected == 0 ? "connect-timeout" : "connect-failed"};
     }
   }
-  if (const char* reason = fetchBlock(request, false)) return {nullptr, 0, reason, true};
+  if (!metadataAllowed(request, false, gate)) return {};
   char message[640];
   const int length = snprintf(message, sizeof(message),
       "GET %s HTTP/1.0\r\nHost: %s\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
@@ -155,7 +168,7 @@ Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint
 
   size_t received = 0, headerSize = 0, contentSize = 0;
   while (millis() - started < 500u) {
-    if (const char* reason = fetchBlock(request, false)) return {nullptr, 0, reason, true};
+    if (!metadataAllowed(request, false, gate)) return {};
     const size_t left = headerSize ? headerSize + contentSize - received
                                    : headerLimit - received;
     if (!left) return {nullptr, 0, "invalid-response"};
@@ -386,15 +399,24 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   char route[512];
   if (!stream || snprintf(route, sizeof(route), "%.*s/now", int(stream - originalPath), originalPath)
                      >= int(sizeof(route))) return;
-  const Response response = fetchMetadata(request, route, view.response);
+  MetadataGate gate{};
+  const Response response = fetchMetadata(request, route, view.response, gate);
   if (!response.body) {
-    if (response.deferred) view.nextPoll = started + 750;
-    if (request.current() && (!response.deferred || due(started, view.nextDeferredLog))) {
+    if (gate.reason) {
+      view.nextPoll = millis() + view.deferredDelay;
+      view.deferredDelay = std::min(3000u, view.deferredDelay + 500u);
+      Serial.printf("[NOW] metadata deferred station=%u phase=%s reason=%s "
+                    "heap=%u/%u largest=%u/%u compressed=%u/%u pcm=%u/%u rssi=%d (actual/required bytes)\n",
+                    request.station, gate.opening ? "open" : "receive", gate.reason,
+                    gate.heap, gate.heapRequired, gate.largest, gate.largestRequired,
+                    gate.playback.compressed, gate.playback.compressedRequired,
+                    gate.playback.pcm, gate.playback.pcmRequired, gate.playback.rssi);
+    } else if (request.current()) {
       logFetch("metadata", response.result, 0, started);
-      view.nextDeferredLog = started + 6000;
     }
     return;
   }
+  view.deferredDelay = 1000;
   if (!request.current()) return;
 
   PsramJsonAllocator allocator;
@@ -459,7 +481,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     view->hasMetadata = false;
     memset(view->heights, 0, sizeof(view->heights));
     view->nextPoll = millis();
-    view->nextDeferredLog = view->nextPoll;
+    view->deferredDelay = 1000;
     redraw = true;
   }
   if (redraw) render(*view, request, stationName, logo);
