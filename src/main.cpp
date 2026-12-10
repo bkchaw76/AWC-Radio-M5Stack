@@ -319,7 +319,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 03.0 - AAC-LC 128kbps - M5Unified minimal");
+ Serial.println("AWC Radio 03.1.1 stable - AAC-LC 128 kbps - microSD station logo cache");
 
  mem("setup entry");
  auto m5cfg=M5.config();
