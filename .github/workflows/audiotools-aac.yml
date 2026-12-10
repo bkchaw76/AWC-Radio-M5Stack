@@ -1,7 +1,7 @@
-name: AudioTools AAC 03.2 station logo cache
+name: AudioTools AAC firmware
 on:
   push:
-    branches: [experimental/audiotools-aac-031-logo-cache]
+    branches: [experimental/audiotools-aac-032-album-art]
   workflow_dispatch:
 jobs:
   build:
@@ -12,10 +12,16 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install platformio
+      - name: Read firmware version
+        id: version
+        run: |
+          version=$(sed -nE 's/^#define AWC_FIRMWARE_VERSION "([0-9]+(\.[0-9]+)+)"$/\1/p' src/FirmwareVersion.h)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - run: pio run
       - uses: actions/upload-artifact@v4
         with:
-          name: audiotools-aac-03.2-logo-cache
+          name: audiotools-aac-${{ steps.version.outputs.version }}-album-art
           include-hidden-files: true
           if-no-files-found: error
           path: |
@@ -46,6 +52,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: iram-linker-map-03.2
+          name: iram-linker-map-${{ steps.version.outputs.version }}
           include-hidden-files: true
           path: .pio/build/**/*.map

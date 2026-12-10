@@ -11,6 +11,7 @@
 #include "AudioTools/AudioCodecs/CodecAACHelix.h"
 #include "AudioTools/Communication/A2DPStream.h"
 #include "StationLogo.h"
+#include "FirmwareVersion.h"
 
 // URLStream uses Client::connect(host, port); bound that actual socket attempt.
 class BoundedWiFiClient : public WiFiClient {
@@ -60,6 +61,7 @@ static char* stationNames[MAX_STATIONS]={};
 static unsigned stationCount=0;
 static std::atomic<unsigned> requestedStation{0};
 static TaskHandle_t logoWorker=nullptr;
+static ArtworkControl artwork;
 static constexpr char DEFAULT_STATION_NAME[]="Emotion 98.3";
 static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
 static void loadStationCatalog(){
@@ -131,21 +133,36 @@ static void drawStationName(unsigned station){
  }
  display.drawString(name,display.width()/2,display.height()/2);
 }
-static void stationDisplayTask(void*){
- unsigned displayed=MAX_STATIONS;
- for(;;){
-   ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
-   const unsigned station=requestedStation.load();
-   if(station==displayed)continue;
-   displayed=station;
-   drawStationName(station);
-   drawStationLogo(stationCount ? stationUrls[station] : DEFAULT_URL,
-                   requestedStation,station);
+static void stationDisplayTask(void*) {
+ for (;;) {
+   ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+   const uint32_t revision = artwork.revision.load();
+   const unsigned station = (revision >> 1) & 127;
+   serviceArtwork(stationCount ? stationUrls[station] : DEFAULT_URL, artwork,
+                  revision, drawStationName, station);
  }
+}
+static void serviceArtworkTouch() {
+ const auto touch = M5.Touch.getDetail();
+ if (!logoWorker || !touch.wasPressed() || M5.BtnA.isPressed() ||
+     M5.BtnB.isPressed() || M5.BtnC.isPressed() ||
+     touch.y < 0 || touch.y >= 240) return;
+ const uint32_t bounds = artwork.bounds.load();
+ const int width = bounds >> 16, height = bounds & 0xffff;
+ const int left = (M5.Display.width() - width) / 2, top = (240 - height) / 2;
+ if (touch.x < left || touch.x >= left + width || touch.y < top || touch.y >= top + height)
+   return;
+ artwork.bounds.store(0);
+ artwork.revision.store((artwork.revision.load() + 256) ^ 1);
+ xTaskNotifyGive(logoWorker);
 }
 static void changeStation(int delta){
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
+ artwork.streamReady.store(false);
+ artwork.bounds.store(0);
+ const uint32_t previous = artwork.revision.load();
+ artwork.revision.store(((previous + 256) & ~254u) | (next << 1));
  requestedStation.store(next);
  if(logoWorker)xTaskNotifyGive(logoWorker);
  else drawStationName(next);
@@ -165,6 +182,7 @@ static void serviceVolume(){
  M5.update();
  if(M5.BtnA.wasClicked())changeStation(-1);
  else if(M5.BtnC.wasClicked())changeStation(1);
+ else serviceArtworkTouch();
  int button=readVolumeButton();
  if(button==-1){touchGesture=false;heldButton=-1;return;}
  if(!touchGesture){
@@ -241,12 +259,13 @@ static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std:
 static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
- uint32_t last=0,deadSince=0,retry=0,attempts=0;
+ uint32_t last=0,deadSince=0,retry=0,attempts=0,openedAt=0;
  uint32_t lastWifiReconnect=millis()-10000;
  unsigned currentStation=requestedStation.load();
  for(;;){
    uint32_t now=millis();
    if(!netWanted.load()){
+     artwork.streamReady.store(false);
      if(opened){
        urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;
        // If an earlier boundary is pending, no new data has been published.
@@ -256,6 +275,7 @@ static void networkTask(void*){
    }
    unsigned nextStation=requestedStation.load();
    if(currentStation!=nextStation && !boundary.load()){
+     artwork.streamReady.store(false);
      if(opened){urlPtr->end();httpClientPtr->stop();}
      opened=false;netOnline=false;currentStation=nextStation;
      boundaryAt=nh.load();stationBoundary=true;boundary.store(true,std::memory_order_release);retry=now-500;
@@ -271,6 +291,13 @@ static void networkTask(void*){
        }
        delay(200);continue;
      }
+     // Close the artwork admission gate before taking exclusive HTTP setup.
+     artwork.streamReady.store(false);
+     bool idle = false;
+     if (!artwork.httpBusy.compare_exchange_strong(idle, true)) {
+       delay(5);
+       continue;
+     }
      uint32_t started=millis();
      Serial.printf("[NET] attempt=%u station=%u start=%u\n",(unsigned)++attempts,stationCount?currentStation+1:0,(unsigned)started);
      mem("before HTTP open");
@@ -278,13 +305,14 @@ static void networkTask(void*){
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
      Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
      mem("after HTTP open");
-     netOnline=opened;last=retry=millis();deadPending=false;
+     netOnline=opened;last=retry=openedAt=millis();deadPending=false;
      Serial.printf("[NET] open=%d\n",opened);
      if(!opened){
        urlPtr->end();httpClientPtr->stop();
        mem("after HTTP cleanup");
+       artwork.httpBusy.store(false);
        delay(3000);
-     }
+     } else artwork.httpBusy.store(false);
      continue;
    }
    // Wait for decoder reset before publishing bytes of the next session.
@@ -298,11 +326,15 @@ static void networkTask(void*){
      uint32_t pos=h&(NET_CAP-1),first=min((uint32_t)n,NET_CAP-pos);
      memcpy(netData+pos,chunk,first);memcpy(netData,chunk+first,n-first);
      nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);last=now;deadPending=false;
+     if (now - openedAt >= 750 && currentStation == requestedStation.load() &&
+         currentStation == ((artwork.revision.load() >> 1) & 127))
+       artwork.streamReady.store(true);
    }
    bool dead=!n && !httpClientPtr->connected() && avail<=0;
    if(dead){if(!deadPending){deadPending=true;deadSince=now;}}
    else deadPending=false;
    if((deadPending && now-deadSince>=500)||now-last>=5000||WiFi.status()!=WL_CONNECTED){
+     artwork.streamReady.store(false);
      Serial.printf("[NET RECOVERY] dead=%d idle=%u fill=%u\n",dead,(unsigned)(now-last),(unsigned)netFill());
      urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;netRecoveries.fetch_add(1);
      boundaryAt=nh.load();boundary=true;retry=millis()-500;
@@ -319,7 +351,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AWC Radio 03.2 - station logo microSD cache test - AAC-LC 128 kbps");
+ Serial.println("AWC Radio " AWC_FIRMWARE_VERSION " - AAC-LC 128 kbps - microSD artwork");
 
  mem("setup entry");
  auto m5cfg=M5.config();
@@ -344,6 +376,7 @@ void setup(){
  WiFi.setSleep(true);
  mem("WiFi connected (modem sleep enabled)");
  loadStationCatalog();
+ artwork.revision.store(requestedStation.load() << 1);
  drawStationName(requestedStation.load());
  mem("before A2DP constructor");
  static A2DPStream a2dp;
