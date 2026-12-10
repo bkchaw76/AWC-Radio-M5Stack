@@ -27,6 +27,10 @@ jobs:
           import glob,re,collections
           for p in glob.glob('.pio/build/**/*.map',recursive=True):
               print('MAP:',p)
+              lines=open(p,errors='replace').readlines()
+              for i,line in enumerate(lines):
+                  if ('strftime' in line or 'tzset' in line) and ('lib_a-' in line or 'reference' in line):
+                      print('TIME REF:', ''.join(lines[max(0,i-1):i+2]).strip())
               totals=collections.Counter()
               active=False
               for line in open(p,errors='replace'):
