@@ -140,7 +140,7 @@ void pushLogo(M5Canvas& canvas) {
 }  // namespace
 
 bool drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selection,
-                     unsigned station, bool allowDownload) {
+                     unsigned station, bool allowDownload, bool checkCache) {
   const uint32_t started = millis();
   const size_t heapBefore = heap_caps_get_free_size(internalCaps);
   static const bool cacheReady = [] {
@@ -179,15 +179,15 @@ bool drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
   canvas.setPsram(true);
   if (!canvas.createSprite(logoSide, logoSide)) return false;
   const uint32_t readStarted = millis();
-  size_t size = readCache(path, data.get());
+  size_t size = checkCache ? readCache(path, data.get()) : 0;
   const uint32_t sdReadMs = millis() - readStarted;
   const bool hit = size && decodeLogo(canvas, data.get(), size);
   bool decoded = hit;
   bool saved = false;
   uint32_t downloadMs = 0, sdWriteMs = 0, lcdMs = 0;
   if (allowDownload && !hit && selection.load() == station &&
-      heap_caps_get_free_size(internalCaps) >= 8192 &&
-      heap_caps_get_largest_free_block(internalCaps) >= 4096) {
+      heap_caps_get_free_size(internalCaps)  >= 12288 &&
+      heap_caps_get_largest_free_block(internalCaps)  >= 6144) {
     const uint32_t start = millis();
     size = downloadLogo(route, data.get(), selection, station);
     downloadMs = millis() - start;
