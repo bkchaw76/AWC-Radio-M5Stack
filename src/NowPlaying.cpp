@@ -355,10 +355,8 @@ void drawMetadata(View& view, const char* stationName) {
   const char* rest = drawLine(view.frame, stationFont, stationName, metadataLeft, 40, TFT_WHITE, true);
   if (*rest) drawLine(view.frame, stationFont, rest, metadataLeft, 59, TFT_WHITE);
   if (view.hasMetadata) {
-    drawLine(view.frame, songFont, *view.title ? view.title : "Title unavailable", metadataLeft,
-             79, TFT_WHITE);
-    drawLine(view.frame, songFont, *view.artist ? view.artist : "Artist unavailable", metadataLeft,
-             100, TFT_LIGHTGREY);
+    if (*view.title) drawLine(view.frame, songFont, view.title, metadataLeft, 79, TFT_WHITE);
+    if (*view.artist) drawLine(view.frame, songFont, view.artist, metadataLeft, 100, TFT_LIGHTGREY);
   }
   view.frame.clearClipRect();
 }
@@ -446,6 +444,19 @@ bool setText(char (&text)[512], const char* value) {
   return true;
 }
 
+// A null label means the text comes from the song fields. The older API uses
+// singular kinds for scheduled ads and jingles.
+const char* contentLabel(const char* type) {
+  if (!strcmp(type, "song") || !strcmp(type, "music")) return nullptr;
+  if (!strcmp(type, "ad") || !strcmp(type, "ads")) return "Advertisement";
+  if (!strcmp(type, "jingle") || !strcmp(type, "jingles")) return "Station Jingle";
+  if (!strcmp(type, "dj")) return "DJ Commentary";
+  if (!strcmp(type, "talk")) return "Talk Show";
+  if (!strcmp(type, "news")) return "News Bulletin";
+  if (!strcmp(type, "promo")) return "Station Promo";
+  return "Live Radio";
+}
+
 void pollMetadata(View& view, const NowPlayingRequest& request, const char* streamUrl,
                   const char* stationName) {
   const uint32_t started = millis();
@@ -480,16 +491,20 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   filter["title"] = true;
   filter["artist"] = true;
   filter["kind"] = true;
+  filter["content_type"] = true;
   const auto error = deserializeJson(metadata, response.body, response.size,
                                      DeserializationOption::Filter(filter));
-  if (error || (!metadata["title"].is<const char*>() && !metadata["artist"].is<const char*>())) {
-    logFetch("metadata", error ? error.c_str() : "missing-fields", response.size, started);
+  if (error || !metadata.is<JsonObject>()) {
+    logFetch("metadata", error ? error.c_str() : "invalid-object", response.size, started);
     return;
   }
-  const char* title = metadata["title"] | "";
-  if (!strcmp(metadata["kind"] | "", "live") && !strcmp(stationName, title)) title = "Live broadcast";
+  const char* type = metadata["content_type"] | "";
+  if (!*type) type = metadata["kind"] | "";
+  const char* label = contentLabel(type);
+  const char* title = label ? label : (metadata["title"] | "");
+  const char* artist = label ? "" : (metadata["artist"] | "");
   const bool titleChanged = setText(view.title, title);
-  const bool artistChanged = setText(view.artist, metadata["artist"] | "");
+  const bool artistChanged = setText(view.artist, artist);
   if (!view.hasMetadata || titleChanged || artistChanged) {
     view.hasMetadata = true;
     logFetch("metadata", "updated", response.size, started);
