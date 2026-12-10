@@ -376,7 +376,7 @@ void setup(){
  WiFi.setSleep(true);
  mem("WiFi connected (modem sleep enabled)");
  loadStationCatalog();
- artwork.revision.store(requestedStation.load() << 1);
+ artwork.revision.store((requestedStation.load() << 1) | 1u);
  drawStationName(requestedStation.load());
  mem("before A2DP constructor");
  static A2DPStream a2dp;
