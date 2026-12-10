@@ -378,7 +378,7 @@ static bool nowPlayingPlaybackSafe(unsigned station, bool artwork, bool opening)
  const uint32_t stableSince=uiStableSince.load();
  if(!nowPlayingPage.load() || requestedStation.load()!=station || streamStation.load()!=station ||
     !netOnline.load() || !netWanted.load() || boundary.load() || !stableSince ||
-    now-stableSince<(artwork?1500u:750u) || now-uiSampleAt.load()>250)return false;
+    int32_t(now-stableSince)<(artwork?1500:750) || int32_t(now-uiSampleAt.load())>250)return false;
  const unsigned fill=netFill();
  const unsigned minNetwork=opening?(artwork?57344:49152):32768;
  if(fill<minNetwork || fill>NET_CAP)return false;

@@ -290,7 +290,12 @@ const char* artworkKey(const char* route) {
   constexpr size_t prefixLength = sizeof(artworkPrefix) - 1;
   if (strncmp(route, artworkPrefix, prefixLength)) return "";
   const char* key = route + prefixLength;
-  return strlen(key) == 64 && strspn(key, "0123456789abcdef") == 64 ? key : "";
+  // ESP32 places newlib's strspn in constrained IRAM. Only validate this hex key.
+  for (size_t i = 0; i < 64; ++i) {
+    const char c = key[i];
+    if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return "";
+  }
+  return key[64] == '\0' ? key : "";
 }
 
 void checkCache(View& view, const NowPlayingRequest& request) {
