@@ -12,6 +12,44 @@
 #include "AudioTools/Communication/A2DPStream.h"
 #include "StationLogo.h"
 
+// Keep the Bluetooth PCM format stereo even when Helix decodes mono AAC.
+class StereoPcmOutput : public Print {
+ public:
+  StereoPcmOutput(A2DPStream& output, AACDecoderHelix& decoder)
+      : output_(output), decoder_(decoder) {}
+  size_t write(uint8_t value) override { return write(&value, 1); }
+  size_t write(const uint8_t* data, size_t len) override {
+    auto info = decoder_.audioInfo();
+    if (info.channels != channels_ || info.sample_rate != rate_) {
+      channels_ = info.channels;
+      rate_ = info.sample_rate;
+      Serial.printf("[PCM FORMAT] %d Hz, %d channels -> stereo, %d bits\n",
+                    rate_, channels_, info.bits_per_sample);
+    }
+    if (info.channels != 1 || info.bits_per_sample != 16)
+      return output_.write(data, len);
+    // Helix supplies complete 16-bit samples. Expand in bounded chunks.
+    uint8_t stereo[512];
+    size_t consumed = 0;
+    while (consumed + 1 < len) {
+      size_t samples = min((len - consumed) / 2, sizeof(stereo) / 4);
+      for (size_t i = 0; i < samples; ++i) {
+        const uint8_t* sample = data + consumed + 2*i;
+        stereo[4*i] = stereo[4*i+2] = sample[0];
+        stereo[4*i+1] = stereo[4*i+3] = sample[1];
+      }
+      size_t written = output_.write(stereo, samples * 4);
+      consumed += (written / 4) * 2;
+      if (written != samples * 4) break;
+    }
+    return consumed;
+  }
+ private:
+  A2DPStream& output_;
+  AACDecoderHelix& decoder_;
+  int channels_ = 0, rate_ = 0;
+};
+
 // URLStream uses Client::connect(host, port); bound that actual socket attempt.
 class BoundedWiFiClient : public WiFiClient {
  public:
@@ -320,7 +358,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.1 - AAC-LC 128kbps - Core2 station logo cache");
+ Serial.println("AudioTools AAC 03.1.3 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
 
  mem("setup entry");
  auto m5cfg=M5.config();
@@ -363,7 +401,8 @@ void setup(){
  mem("after URLStream constructor");
  static AACDecoderHelix aac;
  mem("after Helix constructor");
- static EncodedAudioStream decoder(&a2dp,&aac);
+ static StereoPcmOutput pcm(a2dp,aac);
+ static EncodedAudioStream decoder((Print&)pcm,&aac);
  mem("after decoder constructor");
  netData=(uint8_t*)heap_caps_malloc(NET_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
  if(!netData || !esp_ptr_external_ram(netData)){Serial.println("[NET] PSRAM allocation failed");return;}
