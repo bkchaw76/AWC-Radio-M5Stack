@@ -241,9 +241,16 @@ static void stationDisplayTask(void*){
  M5Canvas logo(&M5.Display);
  unsigned logoStation=MAX_STATIONS, shownRevision=0;
  bool redraw=false;
+ TickType_t lastWake=xTaskGetTickCount();
  for(;;){
-   const TickType_t hiddenWait=AWC_UDP_METADATA?pdMS_TO_TICKS(120):portMAX_DELAY;
-   ulTaskNotifyTake(pdTRUE,nowPlayingPage.load()?pdMS_TO_TICKS(40):hiddenWait);
+   TickType_t wait=AWC_UDP_METADATA?pdMS_TO_TICKS(120):portMAX_DELAY;
+   if(nowPlayingPage.load()){
+     const TickType_t frameTicks=pdMS_TO_TICKS(spectrumFrameInterval);
+     const TickType_t elapsed=xTaskGetTickCount()-lastWake;
+     wait=elapsed<frameTicks?frameTicks-elapsed:1;
+   }
+   ulTaskNotifyTake(pdTRUE,wait);
+   lastWake=xTaskGetTickCount();
    unsigned station=logoRequest.load();
    const unsigned grantRevision=displayRevision.load();
    if(station!=MAX_STATIONS && logoDone.load()!=station){
@@ -512,7 +519,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.22 - AAC-LC 128kbps - Core2 UDP metadata experiment");
+ Serial.println("AudioTools AAC 03.1.23 - AAC-LC 128kbps - Core2 UDP metadata experiment");
 
  mem("setup entry");
  auto m5cfg=M5.config();

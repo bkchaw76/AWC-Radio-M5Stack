@@ -9,6 +9,8 @@
 
 void prepareNowPlayingMetadata();
 
+constexpr uint32_t spectrumFrameInterval = 33;
+
 struct MetadataPlaybackGate {
   const char* reason;
   unsigned compressed;

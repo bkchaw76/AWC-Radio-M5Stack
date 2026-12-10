@@ -67,13 +67,26 @@ void testDisplayDynamics() {
     previous = level;
   }
 
-  const float peak = spectrumDisplayTarget(0.95f);
-  assert(spectrumDisplayResponse(0, peak, 80) == peak);
-  float level = peak;
-  for (int i = 0; i < 2; ++i) level = spectrumDisplayResponse(level, 0, 80);
-  assert(level > 0);
-  assert(spectrumDisplayResponse(level, 0, 80) == 0);
-  assert(spectrumDisplayResponse(peak, 0.8f, 80) == 0.8f);
+  SpectrumBar bass, treble;
+  bass.retarget(1, 100);
+  treble.reset(0.8f, 100);
+  treble.retarget(0.2f, 100);
+  assert(bass.level(133) > 0.75f && bass.level(133) < 1.0f);
+  assert(bass.level(142) == 1.0f);
+  assert(std::abs(treble.level(190) - 0.5f) < 1e-5f);
+  assert(std::abs(treble.level(280) - 0.2f) < 1e-5f);
+
+  const float before = treble.level(166);
+  treble.retarget(0.9f, 166);
+  assert(treble.level(166) == before);
+  assert(treble.level(199) > before && treble.level(199) < 0.9f);
+  assert(treble.level(208) == 0.9f);
+
+  const auto grown = spectrumChangedStrip(232, 20, 31);
+  assert(grown.y == 201 && grown.height == 11 && grown.grow);
+  const auto shrunk = spectrumChangedStrip(232, 31, 19);
+  assert(shrunk.y == 201 && shrunk.height == 12 && !shrunk.grow);
+  assert(spectrumChangedStrip(232, 31, 31).height == 0);
 }
 }  // namespace
 

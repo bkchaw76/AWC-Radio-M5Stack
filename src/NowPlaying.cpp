@@ -33,7 +33,7 @@ constexpr int spectrumBaseline = 232;
 constexpr int spectrumWidth = 288;
 constexpr int spectrumHeight = spectrumBaseline - spectrumTop;
 constexpr int bandCount = SpectrumAnalyzer::bandCount;
-constexpr uint32_t spectrumInterval = 80;
+constexpr uint32_t spectrumMeasureInterval = 80;
 constexpr uint16_t background = 0x1083;  // Original Now Playing dark theme.
 constexpr uint16_t panelColor = 0x2128;
 constexpr uint16_t blue = 0x045f;
@@ -92,10 +92,11 @@ struct View {
   unsigned stationGeneration = 0;
   uint32_t nextPoll = 0;
   uint32_t deferredDelay = 1000;
-  uint32_t lastSpectrum = 0;
+  uint32_t lastSpectrumFrame = 0;
+  uint32_t nextSpectrumMeasure = 0;
   uint32_t lastPcm = 0;
   int heights[bandCount] = {};
-  float displayLevels[bandCount] = {};
+  SpectrumBar bars[bandCount];
   char title[512] = {};
   char artist[512] = {};
   bool hasMetadata = false;
@@ -442,35 +443,58 @@ void render(View& view, const NowPlayingRequest& request, const char* stationNam
   pushRegion(view, request, 0, 0, screenWidth, screenHeight);
 }
 
-bool serviceSpectrum(View& view, const NowPlayingRequest& request) {
+void serviceSpectrum(View& view, const NowPlayingRequest& request, bool redraw) {
   const uint32_t now = millis();
-  const uint32_t elapsed = now - view.lastSpectrum;
-  if (!request.current() || elapsed < spectrumInterval) return false;
-  float targets[bandCount] = {};
-  auto& capture = view.capture;
-  if (capture.ready.load(std::memory_order_acquire)) {
-    const unsigned rate = capture.rate;
-    const bool currentFrame = capture.generation == request.generation;
-    if (currentFrame) view.spectrum.load(capture.mono);
-    capture.count = 0;
-    capture.ready.store(false, std::memory_order_release);
-    if (currentFrame) {
-      view.lastPcm = now;
-      view.spectrum.measure(rate, targets);
-    } else return false;
-  } else if (now - view.lastPcm < 2 * spectrumInterval) {
-    return false;
+  // The worker waits on RTOS ticks while millis() is a separate clock.
+  if (!request.current() || (!redraw && now - view.lastSpectrumFrame < spectrumFrameInterval - 1)) return;
+  view.lastSpectrumFrame = now;
+  if (due(now, view.nextSpectrumMeasure)) {
+    auto& capture = view.capture;
+    if (capture.ready.load(std::memory_order_acquire)) {
+      const unsigned rate = capture.rate;
+      const bool currentFrame = capture.generation == request.generation;
+      if (currentFrame) view.spectrum.load(capture.mono);
+      capture.count = 0;
+      capture.ready.store(false, std::memory_order_release);
+      if (currentFrame) {
+        float targets[bandCount];
+        view.lastPcm = now;
+        view.nextSpectrumMeasure += spectrumMeasureInterval;
+        if (due(now, view.nextSpectrumMeasure)) view.nextSpectrumMeasure = now + spectrumMeasureInterval;
+        view.spectrum.measure(rate, targets);
+        for (int band = 0; band < bandCount; ++band) {
+          view.bars[band].retarget(spectrumDisplayTarget(targets[band]), now);
+        }
+      }
+    } else if (now - view.lastPcm >= 2 * spectrumMeasureInterval) {
+      for (auto& bar : view.bars) bar.retarget(0, now);
+    }
   }
-  view.lastSpectrum = now;
+
   int heights[bandCount];
   for (int band = 0; band < bandCount; ++band) {
-    float& level = view.displayLevels[band];
-    level = spectrumDisplayResponse(level, spectrumDisplayTarget(targets[band]), elapsed);
-    heights[band] = int(level * spectrumHeight + 0.5f);
+    heights[band] = int(view.bars[band].level(now) * spectrumHeight + 0.5f);
   }
-  if (memcmp(heights, view.heights, sizeof(heights)) == 0 || !request.current()) return false;
-  memcpy(view.heights, heights, sizeof(heights));
-  return true;
+  if (!request.current() || memcmp(heights, view.heights, sizeof(heights)) == 0) return;
+  if (redraw) {
+    memcpy(view.heights, heights, sizeof(heights));
+    return;
+  }
+
+  // Keep the backing sprite in sync. Each LCD operation fills only the band
+  // strip that changed height, using a solid color and no transfer buffer.
+  auto& display = M5.Display;
+  display.startWrite();
+  for (int band = 0; band < bandCount && request.current(); ++band) {
+    const auto strip = spectrumChangedStrip(spectrumBaseline, view.heights[band], heights[band]);
+    if (!strip.height) continue;
+    const int x = spectrumLeft + band * 37;
+    const uint16_t color = strip.grow ? blue : background;
+    view.frame.fillRect(x, strip.y, 29, strip.height, color);
+    display.fillRect(x, strip.y, 29, strip.height, color);
+    view.heights[band] = heights[band];
+  }
+  display.endWrite();
 }
 
 bool setText(char (&text)[512], const char* value) {
@@ -710,7 +734,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     view->title[0] = view->artist[0] = '\0';
     view->hasMetadata = false;
     memset(view->heights, 0, sizeof(view->heights));
-    memset(view->displayLevels, 0, sizeof(view->displayLevels));
+    for (auto& bar : view->bars) bar.reset(0, millis());
     view->nextPoll = millis();
     view->deferredDelay = 1000;
     redraw = true;
@@ -728,11 +752,14 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     const uint32_t now = millis();
     // Draw cached levels while the first PCM frame for this page is collected.
     view->lastPcm = now;
-    view->lastSpectrum = now - spectrumInterval;
+    view->nextSpectrumMeasure = now;
+    for (int band = 0; band < bandCount; ++band) {
+      view->bars[band].reset(float(view->heights[band]) / spectrumHeight, now);
+    }
     view->visible = true;
     redraw = true;
   }
-  const bool spectrumChanged = serviceSpectrum(*view, request);
+  serviceSpectrum(*view, request, redraw);
   if (redraw) {
     render(*view, request, stationName, logo);
   } else {
@@ -743,10 +770,6 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
                  metadataBottom - metadataTop);
     }
 #endif
-    if (spectrumChanged && request.current()) {
-      drawSpectrum(*view);
-      pushRegion(*view, request, spectrumLeft, spectrumTop, spectrumWidth, spectrumHeight);
-    }
   }
 #if !AWC_UDP_METADATA
   if (!request.current() || strncmp(streamUrl, serverPrefix, sizeof(serverPrefix) - 1) ||

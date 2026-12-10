@@ -11,10 +11,37 @@ inline float spectrumDisplayTarget(float level) {
   return position * position * (3 - 2 * position);
 }
 
-inline float spectrumDisplayResponse(float previous, float target, uint32_t elapsedMs) {
-  if (target >= previous) return target;
-  // Let quiet passages clear quickly while retaining a short decay at higher levels.
-  const float releaseMs = 240.0f + 100.0f * target;
-  const float fall = std::min<uint32_t>(elapsedMs, 160) / releaseMs;
-  return std::max(target, previous - fall);
+struct SpectrumBar {
+  float start = 0;
+  float target = 0;
+  uint32_t started = 0;
+
+  float level(uint32_t now) const {
+    const float duration = target >= start ? 42.0f : 180.0f;
+    const float progress = std::min(1.0f, (now - started) / duration);
+    return start + (target - start) * progress;
+  }
+
+  void retarget(float next, uint32_t now) {
+    if (next == target) return;
+    start = level(now);
+    target = next;
+    started = now;
+  }
+
+  void reset(float value, uint32_t now) {
+    start = target = value;
+    started = now;
+  }
+};
+
+struct SpectrumStrip {
+  int y;
+  int height;
+  bool grow;
+};
+
+inline SpectrumStrip spectrumChangedStrip(int baseline, int before, int after) {
+  return {baseline - std::max(before, after), std::max(before, after) - std::min(before, after),
+          after > before};
 }
