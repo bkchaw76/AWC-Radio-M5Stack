@@ -1,7 +1,7 @@
-name: AudioTools AAC 03.1 station logo cache
+name: AudioTools AAC 03.1.1 Bluetooth recovery
 on:
   push:
-    branches: [experimental/audiotools-aac-031-logo-cache]
+    branches: [test/audiotools-aac-0311-bt-recovery]
   workflow_dispatch:
 jobs:
   build:
@@ -15,7 +15,7 @@ jobs:
       - run: pio run
       - uses: actions/upload-artifact@v4
         with:
-          name: audiotools-aac-031-logo-cache
+          name: audiotools-aac-03.1.1-bt-recovery
           include-hidden-files: true
           if-no-files-found: error
           path: |
@@ -46,6 +46,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: iram-linker-map-031
+          name: firmware-symbols-03.1.1
           include-hidden-files: true
-          path: .pio/build/**/*.map
+          path: |
+            .pio/build/**/*.map
+            .pio/build/*/firmware.elf

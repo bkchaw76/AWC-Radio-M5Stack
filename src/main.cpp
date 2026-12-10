@@ -39,8 +39,9 @@ class BoundedWiFiClient : public WiFiClient {
 };
 static BoundedWiFiClient* httpClientPtr=nullptr;
 static uint32_t recoveries=0;
-static uint32_t btLosses=0,btRestarts=0,btDownSince=0,maxCopyMs=0,microStalls=0;
-static bool btRestartAttempted=false;
+static uint32_t btLosses=0,btDownSince=0,maxCopyMs=0,microStalls=0;
+static bool btConnectedThisBoot=false;
+static constexpr uint32_t BT_RECONNECT_TIMEOUT_MS=60000;
 static constexpr uint32_t DEAD_SOCKET_DEBOUNCE_MS=500;
 static uint32_t deadSocketSinceMs=0;
 static bool deadSocketPending=false;
@@ -319,7 +320,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC experiment 03.0 - AAC-LC 128kbps - M5Unified minimal");
+ Serial.println("AudioTools AAC 03.1.1 - AAC-LC 128kbps - Core2 station logo cache");
 
  mem("setup entry");
  auto m5cfg=M5.config();
@@ -402,31 +403,24 @@ void loop(){
    btWasConnected=btConnected;
    Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
    if(!btConnected){
-     ++btLosses;btDownSince=millis();btRestartAttempted=false;
+     ++btLosses;btDownSince=millis();
      netWanted=false;
      a2dpPtr->clear();
    }else{
-     btRestartAttempted=false;
      netWanted=true;
    }
  }
- if(!btConnected && !btRestartAttempted && millis()-btDownSince>=30000){
-   btRestartAttempted=true;
-   ++btRestarts;
-   Serial.printf("[BT RECOVERY] profile/controller restart attempt=%u\n",(unsigned)btRestarts);
-   mem("before BT restart");
-   auto &source=a2dpPtr->source();
-   esp_bd_addr_t peer;
-   memcpy(peer,*source.get_last_peer_address(),sizeof(peer));
-   source.end(false);
-   a2dpPtr->clear();
-   source.set_reset_ble(false);
-   source.set_auto_reconnect(peer);
-   auto cfg=a2dpPtr->defaultConfig(TX_MODE);
-   cfg.name="VAPPEBY Portable";cfg.wait_for_connection=false;cfg.auto_reconnect=true;cfg.tx_write_timeout_ms=1000;
-   bool ok=a2dpPtr->begin(cfg);
-   Serial.printf("[BT RECOVERY] begin returned=%d\n",ok);
-   mem("after BT restart");
+ // A successful connection arms recovery for this boot and clears the outage.
+ // With the speaker still off after a reboot, auto-reconnect can keep waiting.
+ if(btConnected){
+   btConnectedThisBoot=true;
+   btDownSince=0;
+ }else if(btConnectedThisBoot && millis()-btDownSince>=BT_RECONNECT_TIMEOUT_MS &&
+          !a2dpPtr->isConnected()){
+   Serial.println("[BT RECOVERY] Disconnected for 60 seconds; rebooting");
+   Serial.flush();
+   ESP.restart();
+   return;
  }
  if(boundary.load() && (!btConnected || stationBoundary.load() || nt.load()==boundaryAt.load())){
    if(stationBoundary.load()){nt.store(boundaryAt.load(),std::memory_order_release);a2dpPtr->clear();}
@@ -465,7 +459,7 @@ void loop(){
  if(now-lastLogMs>=5000){
    Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState),(unsigned)recoveries,(unsigned)now);
    Serial.printf("[NET] rx=%u B/s fill=%u/%u boundary=%d stack_free=%u\n",(unsigned)((uint64_t)netBytes.exchange(0)*1000/(now-lastLogMs)),(unsigned)netFill(),(unsigned)NET_CAP,(int)boundary.load(),(unsigned)stackFree.load());
-   Serial.printf("[BT STAT] losses=%u restarts=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)btRestarts,(unsigned)maxCopyMs,(unsigned)microStalls);
+   Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
    auto pcm=audio_tools::awc_pcm_snapshot();
    Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",(unsigned)a2dpPtr->buffer().available(),(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;mem("runtime");

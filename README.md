@@ -1,7 +1,7 @@
 # AWC-Radio-M5Stack
 AWC Radio Bluetooth car player for M5Stack Core2
 
-## 03.1 Core2 bench test
+## 03.1.1 Core2 bench test
 
 Use a FAT-formatted microSD card. With the radio server available, tune to a
 station and look for `hit=0 decoded=1 saved=1` in the 115200-baud serial log.
@@ -14,4 +14,22 @@ While streaming to the paired speaker, switch stations rapidly and hold the
 volume buttons. Check automatic speaker reconnection and stream recovery.
 Compare the `[LOGO]` SD, HTTP and LCD timings and internal heap against the
 existing audio and network counters, and listen for dropouts during cache
-misses and hits. The CI linker map captures IRAM placement.
+misses and hits. The CI symbols artifact includes the linker map and ELF.
+
+### Bluetooth recovery
+
+1. Flash the 03.1.1 test build without erasing flash or NVS. Open the serial
+   monitor at 115200 baud. Confirm the 03.1.1 banner, saved Wi-Fi and playback
+   on the paired speaker.
+2. Turn off the speaker and wait for the disconnect log. Turn it back on early
+   enough for it to reconnect within 60 seconds. Confirm playback resumes
+   without a reboot. Repeat, with the two outages together exceeding 60 seconds
+   and each outage under 60 seconds.
+3. After playback resumes, leave the speaker off. Expect one
+   `[BT RECOVERY] Disconnected for 60 seconds; rebooting` message and a fresh
+   boot banner. Keep the speaker off for another two minutes and check that
+   the Core2 does not reboot again.
+4. Turn on the speaker. Confirm Wi-Fi, Bluetooth and playback recover with the
+   saved settings. Repeat the long-outage test after reconnecting and check
+   for the same single reboot with no panic. Verify a previously cached logo
+   still reports a cache hit.
