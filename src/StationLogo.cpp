@@ -127,7 +127,7 @@ bool decodeLogo(M5Canvas& canvas, const uint8_t* data, size_t size) {
   const uint32_t height = pngWord(data + 20);
   if (!width || !height || width > maxPngSide || height > maxPngSide) return false;
   canvas.fillScreen(TFT_BLACK);
-  return canvas.drawPng(data, size, logoSide / 2, logoSide / 2, logoSide, logoSide,
+  return canvas.drawPng(data, size, 0, 0, logoSide, logoSide,
                         0, 0, 0.0f, 0.0f, middle_center);
 }
 
@@ -213,3 +213,4 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
                 unsigned(heap_caps_get_largest_free_block(internalCaps)),
                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
 }
+
