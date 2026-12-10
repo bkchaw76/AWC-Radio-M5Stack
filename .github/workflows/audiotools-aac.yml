@@ -13,6 +13,34 @@ jobs:
           python-version: '3.11'
       - run: pip install platformio
       - run: pio run
+      - name: Create full recovery image (flash at 0x0)
+        run: |
+          set -euo pipefail
+          build=.pio/build/m5stack-core2
+          packages="$HOME/.platformio/packages"
+          boot_app="$packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
+          esptool="$packages/tool-esptoolpy/esptool.py"
+          cp "$boot_app" "$build/boot_app0.bin"
+          python "$esptool" --chip esp32 image_info "$build/bootloader.bin"
+          python "$esptool" --chip esp32 image_info "$build/firmware.bin"
+          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.1-BT-Recovery-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('.pio/build/m5stack-core2')
+          data = (p / 'AWC-Radio-Core2-03.1.1-BT-Recovery-Full.bin').read_bytes()
+          assert data[0x1000] == 0xe9 and data[0x10000] == 0xe9
+          for offset, name in [(0x8000, 'partitions.bin'), (0xe000, 'boot_app0.bin'), (0x10000, 'firmware.bin')]:
+              source = (p / name).read_bytes()
+              assert data[offset:offset+len(source)] == source, name
+          assert len(data) <= 16*1024*1024
+          print('Merged image verified:', len(data), 'bytes; flash at 0x0')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AWC-Radio-Core2-03.1.1-BT-Recovery-Full
+          include-hidden-files: true
+          if-no-files-found: error
+          path: .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.1-BT-Recovery-Full.bin
       - uses: actions/upload-artifact@v4
         with:
           name: audiotools-aac-03.1.1-bt-recovery
@@ -22,6 +50,7 @@ jobs:
             .pio/build/*/firmware.bin
             .pio/build/*/bootloader.bin
             .pio/build/*/partitions.bin
+            .pio/build/*/boot_app0.bin
       - name: Analyze IRAM linker map
         if: always()
         run: |
