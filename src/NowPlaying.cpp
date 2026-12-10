@@ -38,8 +38,7 @@ constexpr int spectrumWidth = 288;
 constexpr int spectrumHeight = spectrumBaseline - spectrumTop;
 constexpr int bandCount = SpectrumAnalyzer::bandCount;
 constexpr uint32_t spectrumMeasureInterval = 80;
-constexpr uint16_t background = 0x1083;  // Original Now Playing dark theme.
-constexpr uint16_t panelColor = 0x2128;
+constexpr uint16_t background = 0x0000;
 constexpr uint16_t blue = 0x045f;
 constexpr size_t headerLimit = 2048;
 constexpr size_t metadataLimit = 4096;
@@ -427,7 +426,6 @@ void drawSpectrum(View& view) {
 
 void drawArtwork(View& view, M5Canvas* logo) {
   view.frame.fillRect(artworkLeft, artworkTop, artworkSide, artworkSide, background);
-  view.frame.fillRoundRect(artworkLeft, artworkTop, artworkSide, artworkSide, 8, panelColor);
   if (logo) {
     const float scale = float(artworkSide) / logo->width();
     view.frame.setClipRect(artworkLeft, artworkTop, artworkSide, artworkSide);
