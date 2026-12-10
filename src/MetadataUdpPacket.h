@@ -7,7 +7,9 @@
 namespace metadataUdp {
 constexpr size_t textLimit = 511;
 constexpr size_t headerSize = 16;
-constexpr size_t packetLimit = headerSize + 2 * textLimit;
+constexpr size_t artworkIdSize = 16;
+constexpr size_t extendedHeaderSize = headerSize + artworkIdSize + 4;
+constexpr size_t packetLimit = extendedHeaderSize + 2 * textLimit;
 
 inline uint32_t read32(const uint8_t* p) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
@@ -29,16 +31,22 @@ struct Packet {
   size_t titleSize;
   const uint8_t* artist;
   size_t artistSize;
+  const uint8_t* artwork;
+  uint32_t track;
 };
 
 inline bool decode(const uint8_t* bytes, size_t size, Packet& packet) {
-  if (size < headerSize || size > packetLimit || memcmp(bytes, "AWM1", 4)) return false;
+  if (size < headerSize || size > packetLimit) return false;
+  const bool extended = memcmp(bytes, "AWM2", 4) == 0;
+  if (!extended && memcmp(bytes, "AWM1", 4)) return false;
+  const size_t header = extended ? extendedHeaderSize : headerSize;
   const size_t titleSize = (size_t(bytes[12]) << 8) | bytes[13];
   const size_t artistSize = (size_t(bytes[14]) << 8) | bytes[15];
-  if (titleSize > textLimit || artistSize > textLimit || headerSize + titleSize + artistSize != size ||
-      memchr(bytes + headerSize, '\0', size - headerSize)) return false;
-  packet = {read32(bytes + 4), read32(bytes + 8), bytes + headerSize, titleSize,
-            bytes + headerSize + titleSize, artistSize};
+  if (titleSize > textLimit || artistSize > textLimit || header + titleSize + artistSize != size ||
+      memchr(bytes + header, '\0', size - header)) return false;
+  packet = {read32(bytes + 4), read32(bytes + 8), bytes + header, titleSize,
+            bytes + header + titleSize, artistSize, extended ? bytes + headerSize : nullptr,
+            extended ? read32(bytes + headerSize + artworkIdSize) : 0};
   return true;
 }
 }  // namespace metadataUdp

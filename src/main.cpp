@@ -519,7 +519,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.23 - AAC-LC 128kbps - Core2 UDP metadata experiment");
+ Serial.println("AudioTools AAC 03.1.24 - AAC-LC 128kbps - Core2 UDP artwork experiment");
 
  mem("setup entry");
  auto m5cfg=M5.config();

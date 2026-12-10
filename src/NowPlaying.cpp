@@ -3,6 +3,8 @@
 #include "SpectrumAnalyzer.h"
 #include "SpectrumDisplay.h"
 #include "MetadataUdpPacket.h"
+#include "StationLogo.h"
+#include "UdpArtwork.h"
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -13,7 +15,9 @@
 #include <cmath>
 #include <fcntl.h>
 #include <lgfx/v1/misc/DataWrapper.hpp>
+#include <lgfx/utility/lgfx_tjpgd.h>
 #include <new>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -421,9 +425,8 @@ void drawSpectrum(View& view) {
   }
 }
 
-void render(View& view, const NowPlayingRequest& request, const char* stationName, M5Canvas* logo) {
-  if (!request.current()) return;
-  view.frame.fillScreen(background);
+void drawArtwork(View& view, M5Canvas* logo) {
+  view.frame.fillRect(artworkLeft, artworkTop, artworkSide, artworkSide, background);
   view.frame.fillRoundRect(artworkLeft, artworkTop, artworkSide, artworkSide, 8, panelColor);
   if (logo) {
     const float scale = float(artworkSide) / logo->width();
@@ -438,6 +441,12 @@ void render(View& view, const NowPlayingRequest& request, const char* stationNam
     view.frame.drawCircle(x, y, 13, blue);
     view.frame.fillCircle(x, y, 3, TFT_WHITE);
   }
+}
+
+void render(View& view, const NowPlayingRequest& request, const char* stationName, M5Canvas* logo) {
+  if (!request.current()) return;
+  view.frame.fillScreen(background);
+  drawArtwork(view, logo);
   drawMetadata(view, stationName);
   drawSpectrum(view);
   pushRegion(view, request, 0, 0, screenWidth, screenHeight);
@@ -561,8 +570,282 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
 }
 
 #if AWC_UDP_METADATA
+enum class ArtworkStage { Idle, Lookup, Read, Download, Verify, Decode, Save, Write, Commit };
+constexpr int thumbnailSide = 160;
+constexpr unsigned artworkHeap = 5632;
+constexpr unsigned artworkWriteHeap = 8192;
+constexpr unsigned artworkLargest = 2048;
+constexpr char pendingArtwork[] = "/sd/station-logos/udp-art.tmp";
+
+struct Artwork {
+  udpArtwork::Image image;
+  M5Canvas thumbnail{&M5.Display};
+  alignas(4) uint8_t jpegPool[3900];
+  ArtworkStage stage = ArtworkStage::Idle;
+  char path[64] = {};
+  int file = -1;
+  bool visible = false;
+  bool fromCache = false;
+  bool discardFile = false;
+  bool hasTrack = false;
+  uint32_t track = 0;
+  uint32_t lastCredit = 0;
+  uint32_t lastLog = 0;
+  unsigned attempts = 0;
+  size_t offset = 0;
+  uint32_t crc = 0;
+  unsigned heapBefore = 0;
+  unsigned heapLowest = 0;
+  unsigned accepted = 0;
+  unsigned rejected = 0;
+  unsigned retransmitted = 0;
+};
+
+Artwork* artwork = nullptr;
+
+struct JpegInput {
+  const uint8_t* data;
+  size_t remaining;
+  M5Canvas& sprite;
+};
+
+uint32_t readArtworkJpeg(void* context, uint8_t* dest, uint32_t size) {
+  auto& input = *static_cast<JpegInput*>(context);
+  size = std::min(size_t(size), input.remaining);
+  if (dest) memcpy(dest, input.data, size);
+  input.data += size;
+  input.remaining -= size;
+  return size;
+}
+
+uint32_t drawArtworkJpeg(void* context, void* bitmap, JRECT* bounds) {
+  auto& input = *static_cast<JpegInput*>(context);
+  input.sprite.pushImage(bounds->left, bounds->top, bounds->right - bounds->left + 1,
+                         bounds->bottom - bounds->top + 1, static_cast<lgfx::bgr888_t*>(bitmap));
+  return 1;
+}
+
+bool decodeArtwork(Artwork& art) {
+  const auto& image = art.image;
+  if (image.size < 4 || image.bytes[0] != 0xff || image.bytes[1] != 0xd8 ||
+      image.bytes[image.size - 2] != 0xff || image.bytes[image.size - 1] != 0xd9) return false;
+  JpegInput input{image.bytes, image.size, art.thumbnail};
+  lgfxJdec decoder{};
+  return lgfx_jd_prepare(&decoder, readArtworkJpeg, art.jpegPool, sizeof(art.jpegPool), &input) == JDR_OK &&
+         decoder.width == thumbnailSide && decoder.height == thumbnailSide &&
+         lgfx_jd_decomp(&decoder, drawArtworkJpeg, 0) == JDR_OK;
+}
+
+void logArtwork(const Artwork& art, const char* result) {
+  Serial.printf("[ART UDP] %s bytes=%u chunks=%u rejected=%u retries=%u heap_before=%u heap_sample_low=%u "
+                "heap_now=%u largest=%u heap_boot_min=%u\n", result, unsigned(art.image.size),
+                art.accepted, art.rejected, art.retransmitted, art.heapBefore, art.heapLowest,
+                unsigned(heap_caps_get_free_size(internalCaps)), unsigned(heap_caps_get_largest_free_block(internalCaps)),
+                unsigned(heap_caps_get_minimum_free_size(internalCaps)));
+}
+
+void selectArtwork(const uint8_t* id, uint32_t track) {
+  if (!artwork) return;
+  auto& art = *artwork;
+  const uint8_t empty[udpArtwork::idSize] = {};
+  if (!id) id = empty;
+  if (art.hasTrack && art.track == track && !memcmp(id, art.image.id, sizeof(empty))) return;
+  if (art.stage != ArtworkStage::Idle) logArtwork(art, "cancelled");
+  art.hasTrack = true;
+  art.track = track;
+  art.visible = false;
+  art.discardFile = art.file >= 0;
+  art.image.reset(id, art.image.nonce + 1);
+  art.heapBefore = art.heapLowest = 0;
+  art.accepted = art.rejected = art.retransmitted = art.attempts = 0;
+  art.offset = 0;
+  art.crc = 0;
+  art.fromCache = false;
+  art.stage = ArtworkStage::Idle;
+  if (!memcmp(id, empty, sizeof(empty))) return;
+  constexpr char hex[] = "0123456789abcdef";
+  constexpr char prefix[] = "/sd/station-logos/u";
+  memcpy(art.path, prefix, sizeof(prefix) - 1);
+  char* out = art.path + sizeof(prefix) - 1;
+  for (size_t i = 0; i < sizeof(empty); ++i) {
+    *out++ = hex[id[i] >> 4];
+    *out++ = hex[id[i] & 15];
+  }
+  memcpy(out, ".bin", 5);
+  art.stage = ArtworkStage::Lookup;
+}
+
+// Artwork grants one packet at a time. SD uses the existing mount on the display
+// task. POSIX descriptors avoid stdio buffers and hold no SPI transaction between calls.
+void serviceArtwork(const NowPlayingRequest& request, int socket, uint32_t token, uint8_t* packet) {
+  if (!artwork || !request.current()) return;
+  auto& art = *artwork;
+  if (art.stage == ArtworkStage::Idle && !art.discardFile) return;
+  const uint32_t now = millis();
+  const bool saving = art.stage == ArtworkStage::Save || art.stage == ArtworkStage::Write ||
+                      art.stage == ArtworkStage::Commit || art.discardFile;
+  const auto playback = request.playbackGate(request.station, false);
+  const unsigned heap = heap_caps_get_free_size(internalCaps);
+  const unsigned largest = heap_caps_get_largest_free_block(internalCaps);
+  const unsigned required = saving ? artworkWriteHeap : artworkHeap;
+  if (art.heapBefore) art.heapLowest = std::min(art.heapLowest, heap);
+  const char* reason = heap < required ? "heap" : largest < artworkLargest ? "largest-block" : playback.reason;
+  if (!reason && playback.compressed < 24576) reason = "compressed-reserve";
+  if (!reason && playback.pcm < 3072) reason = "pcm-reserve";
+  if (reason) {
+    if (now - art.lastLog >= 5000) {
+      Serial.printf("[ART UDP] paused=%s stage=%u heap=%u/%u largest=%u/%u compressed=%u/24576 pcm=%u/3072 min=%u\n",
+                    reason, unsigned(art.stage), heap, required, largest, artworkLargest, playback.compressed,
+                    playback.pcm, unsigned(heap_caps_get_minimum_free_size(internalCaps)));
+      art.lastLog = now;
+    }
+    return;
+  }
+  if (!art.heapBefore && art.stage != ArtworkStage::Idle) {
+    art.heapBefore = art.heapLowest = heap;
+    logArtwork(art, "begin");
+  }
+  if (art.discardFile) {
+    ::close(art.file);
+    art.file = -1;
+    art.discardFile = false;
+    return;
+  }
+  auto& image = art.image;
+  uint8_t header[4];
+  switch (art.stage) {
+    case ArtworkStage::Idle:
+      break;
+    case ArtworkStage::Lookup: {
+      if (!displayCacheReady()) {
+        art.stage = ArtworkStage::Download;
+        break;
+      }
+      art.file = ::open(art.path, O_RDONLY);
+      if (art.file < 0) {
+        art.stage = errno == ENOENT ? ArtworkStage::Download : ArtworkStage::Idle;
+        logArtwork(art, art.stage == ArtworkStage::Download ? "cache-miss" : "cache-open-failed");
+        break;
+      }
+      struct stat info{};
+      if (::fstat(art.file, &info) == 0 && info.st_size >= 8 &&
+          info.st_size <= static_cast<off_t>(udpArtwork::limit + sizeof(header)) &&
+          ::read(art.file, header, sizeof(header)) == sizeof(header)) {
+        image.size = info.st_size - sizeof(header);
+        image.crc = metadataUdp::read32(header);
+        art.fromCache = true;
+        art.stage = ArtworkStage::Read;
+      } else {
+        ::close(art.file);
+        art.file = -1;
+        art.stage = ArtworkStage::Download;
+        logArtwork(art, "cache-invalid");
+      }
+      break;
+    }
+    case ArtworkStage::Read: {
+      const size_t size = std::min(udpArtwork::chunkSize, image.size - art.offset);
+      if (::read(art.file, image.bytes + art.offset, size) == static_cast<ssize_t>(size)) {
+        art.offset += size;
+        if (art.offset != image.size) break;
+        art.offset = 0;
+        art.stage = ArtworkStage::Verify;
+      } else {
+        art.stage = ArtworkStage::Idle;
+        logArtwork(art, "cache-read-failed");
+      }
+      ::close(art.file);
+      art.file = -1;
+      break;
+    }
+    case ArtworkStage::Download: {
+      const unsigned index = image.missing();
+      if (index == udpArtwork::maxChunks) {
+        art.stage = ArtworkStage::Verify;
+        break;
+      }
+      if (now - art.lastCredit < (art.attempts ? 650u : 250u)) break;
+      if (art.attempts >= 8) {
+        art.stage = ArtworkStage::Idle;
+        logArtwork(art, "timed-out");
+        break;
+      }
+      memcpy(packet, "AWR1", 4);
+      metadataUdp::write32(packet + 4, token);
+      memcpy(packet + 8, image.id, udpArtwork::idSize);
+      metadataUdp::write32(packet + 24, image.nonce);
+      packet[28] = index;
+      if (art.attempts) ++art.retransmitted;
+      ++art.attempts;
+      art.lastCredit = now;
+      ::send(socket, packet, udpArtwork::requestSize, MSG_DONTWAIT);
+      break;
+    }
+    case ArtworkStage::Verify: {
+      const size_t size = std::min(udpArtwork::chunkSize, image.size - art.offset);
+      art.crc = udpArtwork::crc32(art.crc, image.bytes + art.offset, size);
+      art.offset += size;
+      if (art.offset != image.size) break;
+      art.stage = art.crc == image.crc ? ArtworkStage::Decode : ArtworkStage::Idle;
+      if (art.stage == ArtworkStage::Decode) break;
+      logArtwork(art, "crc-failed");
+      if (art.fromCache) {
+        image.size = image.crc = 0;
+        art.fromCache = false;
+        art.offset = art.crc = 0;
+        art.stage = ArtworkStage::Download;
+      }
+      break;
+    }
+    case ArtworkStage::Decode: {
+      const uint32_t started = millis();
+      art.visible = decodeArtwork(art) && request.currentStation();
+      art.offset = 0;
+      art.stage = art.visible && !art.fromCache ? ArtworkStage::Save : ArtworkStage::Idle;
+      logArtwork(art, art.visible ? (art.fromCache ? "cache-hit" : "verified") : "jpeg-rejected");
+      Serial.printf("[ART UDP] jpeg_ms=%u\n", unsigned(millis() - started));
+      break;
+    }
+    case ArtworkStage::Save:
+      art.stage = ArtworkStage::Idle;
+      if (displayCacheReady()) art.file = ::open(pendingArtwork, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+      if (art.file < 0) break;
+      metadataUdp::write32(header, image.crc);
+      if (::write(art.file, header, sizeof(header)) == sizeof(header)) {
+        art.stage = ArtworkStage::Write;
+      } else {
+        ::close(art.file);
+        art.file = -1;
+        logArtwork(art, "cache-write-failed");
+      }
+      break;
+    case ArtworkStage::Write: {
+      const size_t size = std::min(udpArtwork::chunkSize, image.size - art.offset);
+      if (::write(art.file, image.bytes + art.offset, size) == static_cast<ssize_t>(size)) {
+        art.offset += size;
+        if (art.offset != image.size) break;
+        art.stage = ArtworkStage::Commit;
+      } else {
+        art.stage = ArtworkStage::Idle;
+        logArtwork(art, "cache-write-failed");
+      }
+      if (::close(art.file) != 0) art.stage = ArtworkStage::Idle;
+      art.file = -1;
+      break;
+    }
+    case ArtworkStage::Commit:
+      // FatFS rename may require the invalid previous cache entry to be removed.
+      ::unlink(art.path);
+      logArtwork(art, ::rename(pendingArtwork, art.path) == 0 ? "cached" : "cache-rename-failed");
+      art.stage = ArtworkStage::Idle;
+      break;
+  }
+}
+
 struct UdpMetadata {
-  uint8_t bytes[metadataUdp::packetLimit + 1];
+  static constexpr size_t packetCapacity = metadataUdp::packetLimit > udpArtwork::packetLimit
+      ? metadataUdp::packetLimit : udpArtwork::packetLimit;
+  uint8_t bytes[packetCapacity + 1];
   int fd = -1;
   unsigned stationGeneration = 0;
   unsigned station = 0;
@@ -574,6 +857,8 @@ struct UdpMetadata {
   unsigned sent = 0, received = 0, missed = 0, rejected = 0, socketErrors = 0, heapDeferred = 0;
   bool active = false;
   bool hasSequence = false;
+  bool legacyFirst = false;
+  bool extended = false;
 };
 
 // Created in setup before A2DP and then owned exclusively by the display task.
@@ -603,6 +888,8 @@ bool serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char
     udp.station = request.station;
     udp.active = true;
     udp.hasSequence = false;
+    udp.legacyFirst = false;
+    udp.extended = false;
     udp.nextSend = now;
   }
 
@@ -610,11 +897,15 @@ bool serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char
     const size_t length = strlen(stationName);
     if (!length || length > 127) return false;
     if (canSendUdpMetadata()) {
-      memcpy(udp.bytes, "AWQ1", 4);
+      const bool offerArtwork = artwork && (udp.hasSequence ? udp.extended : !udp.legacyFirst);
+      memcpy(udp.bytes, offerArtwork ? "AWQ2" : "AWQ1", 4);
       metadataUdp::write32(udp.bytes + 4, udp.token);
       memcpy(udp.bytes + 8, stationName, length);
       const int count = ::send(udp.fd, udp.bytes, 8 + length, MSG_DONTWAIT);
-      if (count == int(8 + length)) ++udp.sent;
+      if (count == int(8 + length)) {
+        ++udp.sent;
+        udp.legacyFirst = !udp.legacyFirst;
+      }
       else ++udp.socketErrors;
       udp.nextSend = now + (udp.hasSequence ? 10000 : 2000);
     } else {
@@ -630,6 +921,18 @@ bool serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char
       if (errno != EAGAIN && errno != EWOULDBLOCK) ++udp.socketErrors;
       break;
     }
+    if (count >= 4 && !memcmp(udp.bytes, "AWA1", 4)) {
+      if (artwork && artwork->stage == ArtworkStage::Download && udp.hasSequence && request.current()) {
+        const unsigned missing = artwork->image.missing();
+        if (artwork->image.accept(udp.bytes, size_t(count), udp.token)) {
+          ++artwork->accepted;
+          if (missing != artwork->image.missing()) artwork->attempts = 0;
+        } else {
+          ++artwork->rejected;
+        }
+      }
+      continue;
+    }
     metadataUdp::Packet packet{};
     if (!metadataUdp::decode(udp.bytes, size_t(count), packet) || packet.token != udp.token ||
         (udp.hasSequence && !metadataUdp::newer(packet.sequence, udp.sequence))) {
@@ -644,6 +947,12 @@ bool serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char
     ++udp.received;
     const bool titleChanged = updateUdpText(view.title, packet.title, packet.titleSize);
     const bool artistChanged = updateUdpText(view.artist, packet.artist, packet.artistSize);
+    if (packet.artwork) {
+      udp.extended = true;
+      selectArtwork(packet.artwork, packet.track);
+    } else if (!udp.extended) {
+      selectArtwork(nullptr, 0);
+    }
     redraw = redraw || !view.hasMetadata || titleChanged || artistChanged;
     view.hasMetadata = true;
   }
@@ -692,6 +1001,19 @@ void prepareNowPlayingMetadata() {
   }
   udp->token = esp_random();
   udpMetadata = udp;
+  void* artStorage = heap_caps_malloc(sizeof(Artwork), psramCaps);
+  if (artStorage) {
+    auto* art = new (artStorage) Artwork;
+    if (allocateSprite(art->thumbnail, thumbnailSide, thumbnailSide)) {
+      art->image.nonce = esp_random();
+      artwork = art;
+    } else {
+      art->~Artwork();
+      free(artStorage);
+    }
+  }
+  Serial.printf("[ART UDP] workspace=%d compressed_capacity=%u psram=%u\n", artwork != nullptr,
+                unsigned(udpArtwork::limit), unsigned(heap_caps_get_free_size(psramCaps)));
   Serial.printf("[NOW UDP] boot socket ready internal_before=%u internal_after=%u min=%u\n",
                 unsigned(before), unsigned(heap_caps_get_free_size(internalCaps)),
                 unsigned(heap_caps_get_minimum_free_size(internalCaps)));
@@ -728,11 +1050,20 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   }();
   if (!view || !request.currentStation()) return;
   spectrumInput.store(&view->capture, std::memory_order_release);
+#if AWC_UDP_METADATA
+  const bool previouslyHadArtwork = artwork && artwork->visible;
+#endif
   if (view->station != request.station || view->stationGeneration != request.stationGeneration) {
     view->station = request.station;
     view->stationGeneration = request.stationGeneration;
     view->title[0] = view->artist[0] = '\0';
     view->hasMetadata = false;
+#if AWC_UDP_METADATA
+    if (artwork) {
+      selectArtwork(nullptr, 0);
+      artwork->hasTrack = false;
+    }
+#endif
     memset(view->heights, 0, sizeof(view->heights));
     for (auto& bar : view->bars) bar.reset(0, millis());
     view->nextPoll = millis();
@@ -760,10 +1091,20 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     redraw = true;
   }
   serviceSpectrum(*view, request, redraw);
+#if AWC_UDP_METADATA
+  if (udpMetadata && udpMetadata->hasSequence && udpMetadata->extended) {
+    serviceArtwork(request, udpMetadata->fd, udpMetadata->token, udpMetadata->bytes);
+  }
+  if (artwork && artwork->visible) logo = &artwork->thumbnail;
+#endif
   if (redraw) {
     render(*view, request, stationName, logo);
   } else {
 #if AWC_UDP_METADATA
+    if (artwork && previouslyHadArtwork != artwork->visible && request.current()) {
+      drawArtwork(*view, logo);
+      pushRegion(*view, request, artworkLeft, artworkTop, artworkSide, artworkSide);
+    }
     if (metadataChanged && request.current()) {
       drawMetadata(*view, stationName);
       pushRegion(*view, request, metadataLeft, metadataTop, screenWidth - metadataLeft,
