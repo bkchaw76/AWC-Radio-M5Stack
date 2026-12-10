@@ -19,12 +19,13 @@ constexpr int artworkSide = 116;
 constexpr int metadataLeft = 140;
 constexpr int metadataTop = 38;
 constexpr int metadataBottom = 126;
-// Preserve the original Now Playing spectrum geometry and dark-theme colors.
 constexpr int metadataWidth = 176;
+// Keep the original horizontal spectrum geometry.
 constexpr int spectrumLeft = 12;
-constexpr int spectrumTop = 172;
+constexpr int spectrumTop = 152;
+constexpr int spectrumBaseline = 232;
 constexpr int spectrumWidth = 288;
-constexpr int spectrumHeight = 40;
+constexpr int spectrumHeight = spectrumBaseline - spectrumTop;
 constexpr int bandCount = 8;
 constexpr uint32_t spectrumInterval = 80;
 constexpr uint16_t background = 0x1083;
