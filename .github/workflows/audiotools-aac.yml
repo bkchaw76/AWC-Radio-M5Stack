@@ -20,3 +20,25 @@ jobs:
             .pio/build/*/firmware.bin
             .pio/build/*/bootloader.bin
             .pio/build/*/partitions.bin
+      - name: Analyze IRAM linker map
+        if: always()
+        run: |
+          python - <<'PY'
+          import glob,re,collections
+          for p in glob.glob('.pio/build/**/*.map',recursive=True):
+              print('MAP:',p)
+              totals=collections.Counter()
+              active=False
+              for line in open(p,errors='replace'):
+                  if line.startswith('.iram0.text'): active=True
+                  elif active and re.match(r'^\.[\w.]',line): break
+                  if active:
+                      m=re.search(r'0x[0-9a-fA-F]+\s+0x([0-9a-fA-F]+)\s+(\S+\.(?:o|obj)(?:\))?)',line)
+                      if m: totals[m.group(2)]+=int(m.group(1),16)
+              for obj,n in totals.most_common(80): print(n,obj)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iram-linker-map-030
+          path: .pio/build/**/*.map
