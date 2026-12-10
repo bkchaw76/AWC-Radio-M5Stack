@@ -55,8 +55,10 @@ static uint32_t holdStart=0,lastVolumeStep=0,lastTouchPoll=0;
 static bool touchGesture=false;
 static constexpr unsigned MAX_STATIONS=128;
 static char (*stationUrls)[512]=nullptr;
+static char* stationNames[MAX_STATIONS]={};
 static unsigned stationCount=0;
 static std::atomic<unsigned> requestedStation{0};
+static constexpr char DEFAULT_STATION_NAME[]="Emotion 98.3";
 static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
 static void loadStationCatalog(){
  stationUrls=(char (*)[512])heap_caps_malloc(MAX_STATIONS*512,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -84,7 +86,11 @@ static void loadStationCatalog(){
        }
        url+="/stream?codec=aac&bitrate=128";
        if(url.length()>=512)continue;
-       if(strcmp(name,"Emotion 98.3")==0)requestedStation=stationCount;
+       size_t nameSize=strlen(name)+1;
+       char* displayName=(char*)heap_caps_malloc(nameSize,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+       if(displayName)memcpy(displayName,name,nameSize);
+       stationNames[stationCount]=displayName;
+       if(strcmp(name,DEFAULT_STATION_NAME)==0)requestedStation=stationCount;
        strlcpy(stationUrls[stationCount++],url.c_str(),512);
      }
    }
@@ -93,6 +99,40 @@ static void loadStationCatalog(){
  }
  catalog.end();client.stop();
  Serial.printf("[STATIONS] loaded=%u\n",stationCount);
+}
+static void updateStationDisplay(){
+ static unsigned displayedStation=MAX_STATIONS;
+ unsigned station=requestedStation.load();
+ if(station==displayedStation)return;
+ displayedStation=station;
+
+ auto& display=M5.Display;
+ const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
+ display.fillScreen(TFT_BLACK);
+ if(!name)return;
+
+ display.setFont(&fonts::Font0);
+ display.setTextColor(TFT_WHITE,TFT_BLACK);
+ display.setTextDatum(middle_center);
+ int availableWidth=display.width()-16;
+ int scale=4;
+ display.setTextSize(scale);
+ while(scale>1 && display.textWidth(name)>availableWidth){
+   display.setTextSize(--scale);
+ }
+
+ char shortened[512];
+ if(display.textWidth(name)>availableWidth){
+   size_t length=strlen(name);
+   memcpy(shortened,name,length+1);
+   // Remove whole UTF-8 characters until the ellipsis fits.
+   do{
+     do{--length;}while(length>0 && (shortened[length]&0xC0)==0x80);
+     memcpy(shortened+length,"...",4);
+   }while(length>0 && display.textWidth(shortened)>availableWidth);
+   name=shortened;
+ }
+ display.drawString(name,display.width()/2,display.height()/2);
 }
 static void changeStation(int delta){
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
@@ -293,6 +333,7 @@ void setup(){
  WiFi.setSleep(true);
  mem("WiFi connected (modem sleep enabled)");
  loadStationCatalog();
+ updateStationDisplay();
  mem("before A2DP constructor");
  static A2DPStream a2dp;
  mem("after A2DP constructor");
@@ -338,6 +379,7 @@ void setup(){
 void loop(){
  if(!ready){delay(100);return;}
  serviceVolume();
+ updateStationDisplay();
  sampleMedia();
  bool btConnected=a2dpPtr->isConnected();
  if(btConnected!=btWasConnected){
