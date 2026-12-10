@@ -29,7 +29,6 @@ constexpr char serverHost[] = "192.168.8.8:8088";
 constexpr char serverPrefix[] = "http://192.168.8.8:8088";
 constexpr char artworkPrefix[] = "/api/artwork/";
 constexpr char cacheDir[] = "/album-art";
-constexpr char exportDir[] = "/artwork";
 constexpr char temporary[] = "/album-art/pending.tmp";
 const IPAddress server(192, 168, 8, 8);
 
@@ -162,11 +161,6 @@ struct JpegInput {
   const uint8_t* data;
   size_t remaining;
   M5Canvas& sprite;
-  int x = 0;
-  int y = 0;
-
-  JpegInput(const uint8_t* data, size_t size, M5Canvas& sprite)
-      : data(data), remaining(size), sprite(sprite) {}
 };
 
 uint32_t readJpeg(void* context, uint8_t* dest, uint32_t size) {
@@ -180,29 +174,21 @@ uint32_t readJpeg(void* context, uint8_t* dest, uint32_t size) {
 
 uint32_t drawJpegBlock(void* context, void* bitmap, JRECT* bounds) {
   auto& input = *static_cast<JpegInput*>(context);
-  input.sprite.pushImage(input.x + bounds->left, input.y + bounds->top, bounds->right - bounds->left + 1,
+  input.sprite.pushImage(bounds->left, bounds->top, bounds->right - bounds->left + 1,
                          bounds->bottom - bounds->top + 1, static_cast<lgfx::bgr888_t*>(bitmap));
   return 1;
 }
 
-bool decodeThumbnail(View& view, const uint8_t* data, size_t size, bool fromExport = false) {
+bool decodeThumbnail(View& view, const uint8_t* data, size_t size) {
   if (size < 4 || data[0] != 0xff || data[1] != 0xd8 ||
       data[size - 2] != 0xff || data[size - 1] != 0xd9) return false;
   if (!view.jpegPool) view.jpegPool = static_cast<uint8_t*>(heap_caps_malloc(jpegPoolBytes, psramCaps));
   if (!view.jpegPool || !allocateSprite(view.thumbnail, thumbnailSide, thumbnailSide)) return false;
   JpegInput input{data, size, view.thumbnail};
   lgfxJdec decoder{};
-  if (lgfx_jd_prepare(&decoder, readJpeg, view.jpegPool, jpegPoolBytes, &input) != JDR_OK ||
-      !decoder.width || !decoder.height || decoder.width > thumbnailSide ||
-      decoder.height > thumbnailSide) return false;
-  if (decoder.width != thumbnailSide || decoder.height != thumbnailSide) {
-    // The server ZIP preserves the image's aspect ratio within a 160px box.
-    if (!fromExport) return false;
-    view.thumbnail.fillScreen(TFT_BLACK);
-    input.x = (thumbnailSide - decoder.width) / 2;
-    input.y = (thumbnailSide - decoder.height) / 2;
-  }
-  return lgfx_jd_decomp(&decoder, drawJpegBlock, 0) == JDR_OK;
+  return lgfx_jd_prepare(&decoder, readJpeg, view.jpegPool, jpegPoolBytes, &input) == JDR_OK &&
+         decoder.width == thumbnailSide && decoder.height == thumbnailSide &&
+         lgfx_jd_decomp(&decoder, drawJpegBlock, 0) == JDR_OK;
 }
 
 struct Glyph {
@@ -322,19 +308,7 @@ void checkCache(View& view, const NowPlayingRequest& request) {
   snprintf(path, sizeof(path), "%s/%s.jpg", cacheDir, view.artworkKey);
   const size_t cached = readDisplayCache(path, view.response, artworkLimit);
   view.hasThumbnail = cached && decodeThumbnail(view, view.response, cached);
-  if (view.hasThumbnail) {
-    logFetch("cache", "hit", cached, started);
-    return;
-  }
-  if (!request.current() || heap_caps_get_free_size(internalCaps) < 4096) {
-    view.cacheChecked = false;
-    return;
-  }
-  snprintf(path, sizeof(path), "%s/%s.jpg", exportDir, view.artworkKey);
-  const size_t exported = readDisplayCache(path, view.response, artworkLimit);
-  view.hasThumbnail = exported && decodeThumbnail(view, view.response, exported, true);
-  logFetch("cache", view.hasThumbnail ? "sd-export-hit" : (cached || exported) ? "invalid" : "miss",
-           exported ? exported : cached, started);
+  logFetch("cache", view.hasThumbnail ? "hit" : cached ? "invalid" : "miss", cached, started);
 }
 
 void pollMetadata(View& view, const NowPlayingRequest& request, const char* streamUrl,
