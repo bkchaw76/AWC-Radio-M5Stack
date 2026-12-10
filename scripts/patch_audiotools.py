@@ -168,3 +168,20 @@ if not local_sections.exists() or local_sections.read_text() != sections:
 env.Prepend(LIBPATH=[str(local_sections.parent.resolve())])
 env.Depends("$BUILD_DIR/$PROGNAME$PROGSUFFIX", str(local_sections))
 print("AWC: strftime code and literals moved from IRAM to flash")
+
+# Apply optimization to Helix library only via its library manifest.
+import json
+manifests = list(root.glob("*/library.json"))
+helix = [p for p in manifests if "helix" in p.parent.name.lower()]
+if len(helix) != 1:
+    raise RuntimeError(f"Expected one Helix library manifest: {helix}")
+p = helix[0]
+manifest = json.loads(p.read_text())
+build = manifest.setdefault("build", {})
+flags = build.get("flags", [])
+if isinstance(flags, str):
+    flags = flags.split()
+flags = [f for f in flags if f not in ("-Os", "-O0", "-O1", "-O2", "-O3", "-Og")]
+build["flags"] = flags + ["-O3"]
+p.write_text(json.dumps(manifest, indent=2) + "\n")
+print("AWC: Helix library manifest requests -O3")
