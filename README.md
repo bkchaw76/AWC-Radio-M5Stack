@@ -5,14 +5,15 @@ To build the experimental Now Playing firmware locally, install PlatformIO and
 Pillow, run `python scripts/inter_fonts.py` to generate the Inter font assets,
 then run `pio run`.
 
-## 03.1.21 UDP metadata experiment
+## 03.1.22 UDP metadata experiment
 
 Use the companion server branch `feature/core2-udp-metadata` with UDP port
 8089 reachable on the LAN. This firmware enables UDP metadata with
 `AWC_UDP_METADATA=1` and uses that transport exclusively. Setting the flag
 to `0` restores the 03.1.20 HTTP metadata client. Audio still uses TCP 8088.
-The Core2 subscribes while Now Playing is visible. The server pushes changes
-and refreshes the current text every three seconds. `[NOW UDP]` reports
+The Core2 keeps its station subscription active across both display pages and
+caches the latest title and artist in PSRAM. The server pushes changes and
+refreshes the current text every three seconds. `[NOW UDP]` reports
 delivery, sequence gaps, rejected packets, socket errors, and internal heap.
 Compare it with the existing `[PCM]` diagnostics during hardware testing.
 

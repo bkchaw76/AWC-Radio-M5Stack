@@ -44,10 +44,6 @@ constexpr uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 constexpr uint32_t psramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 constexpr char serverHost[] = "192.168.8.8:8088";
 constexpr char serverPrefix[] = "http://192.168.8.8:8088";
-#ifndef AWC_UDP_METADATA
-#define AWC_UDP_METADATA 0
-#endif
-
 sockaddr_in metadataServer(uint16_t port) {
   sockaddr_in peer{};
   peer.sin_family = AF_INET;
@@ -92,7 +88,8 @@ struct View {
   SpectrumFrame capture;
   SpectrumAnalyzer spectrum;
   MetadataWorkspace* metadata = nullptr;
-  unsigned generation = 0;
+  unsigned station = ~0u;
+  unsigned stationGeneration = 0;
   uint32_t nextPoll = 0;
   uint32_t deferredDelay = 1000;
   uint32_t lastSpectrum = 0;
@@ -102,6 +99,7 @@ struct View {
   char title[512] = {};
   char artist[512] = {};
   bool hasMetadata = false;
+  bool visible = false;
 };
 
 bool allocateSprite(M5Canvas& sprite, int width, int height) {
@@ -444,11 +442,10 @@ void render(View& view, const NowPlayingRequest& request, const char* stationNam
   pushRegion(view, request, 0, 0, screenWidth, screenHeight);
 }
 
-void serviceSpectrum(View& view, const NowPlayingRequest& request) {
+bool serviceSpectrum(View& view, const NowPlayingRequest& request) {
   const uint32_t now = millis();
   const uint32_t elapsed = now - view.lastSpectrum;
-  if (!request.current() || elapsed < spectrumInterval) return;
-  view.lastSpectrum = now;
+  if (!request.current() || elapsed < spectrumInterval) return false;
   float targets[bandCount] = {};
   auto& capture = view.capture;
   if (capture.ready.load(std::memory_order_acquire)) {
@@ -460,20 +457,20 @@ void serviceSpectrum(View& view, const NowPlayingRequest& request) {
     if (currentFrame) {
       view.lastPcm = now;
       view.spectrum.measure(rate, targets);
-    }
+    } else return false;
   } else if (now - view.lastPcm < 2 * spectrumInterval) {
-    return;
+    return false;
   }
+  view.lastSpectrum = now;
   int heights[bandCount];
   for (int band = 0; band < bandCount; ++band) {
     float& level = view.displayLevels[band];
     level = spectrumDisplayResponse(level, spectrumDisplayTarget(targets[band]), elapsed);
     heights[band] = int(level * spectrumHeight + 0.5f);
   }
-  if (memcmp(heights, view.heights, sizeof(heights)) == 0 || !request.current()) return;
+  if (memcmp(heights, view.heights, sizeof(heights)) == 0 || !request.current()) return false;
   memcpy(view.heights, heights, sizeof(heights));
-  drawSpectrum(view);
-  pushRegion(view, request, spectrumLeft, spectrumTop, spectrumWidth, spectrumHeight);
+  return true;
 }
 
 bool setText(char (&text)[512], const char* value) {
@@ -543,7 +540,7 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
 struct UdpMetadata {
   uint8_t bytes[metadataUdp::packetLimit + 1];
   int fd = -1;
-  unsigned generation = 0;
+  unsigned stationGeneration = 0;
   unsigned station = 0;
   uint32_t token = 0;
   uint32_t sequence = 0;
@@ -571,14 +568,14 @@ bool updateUdpText(char (&text)[512], const uint8_t* bytes, size_t size) {
   return true;
 }
 
-void serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char* stationName) {
-  if (!udpMetadata || !request.current()) return;
+bool serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char* stationName) {
+  if (!udpMetadata || !request.currentStation()) return false;
   auto& udp = *udpMetadata;
   const uint32_t now = millis();
-  if (!udp.active || udp.generation != request.generation || udp.station != request.station ||
+  if (!udp.active || udp.stationGeneration != request.stationGeneration || udp.station != request.station ||
       (udp.hasSequence && now - udp.lastReceived >= 12000)) {
     ++udp.token;
-    udp.generation = request.generation;
+    udp.stationGeneration = request.stationGeneration;
     udp.station = request.station;
     udp.active = true;
     udp.hasSequence = false;
@@ -587,7 +584,7 @@ void serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char
 
   if (due(now, udp.nextSend)) {
     const size_t length = strlen(stationName);
-    if (!length || length > 127) return;
+    if (!length || length > 127) return false;
     if (canSendUdpMetadata()) {
       memcpy(udp.bytes, "AWQ1", 4);
       metadataUdp::write32(udp.bytes + 4, udp.token);
@@ -603,7 +600,7 @@ void serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char
   }
 
   bool redraw = false;
-  for (unsigned i = 0; i < 3 && request.current(); ++i) {
+  for (unsigned i = 0; i < 3 && request.currentStation(); ++i) {
     const int count = ::recv(udp.fd, udp.bytes, sizeof(udp.bytes), MSG_DONTWAIT);
     if (count < 0) {
       if (errno != EAGAIN && errno != EWOULDBLOCK) ++udp.socketErrors;
@@ -626,11 +623,6 @@ void serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char
     redraw = redraw || !view.hasMetadata || titleChanged || artistChanged;
     view.hasMetadata = true;
   }
-  if (redraw && request.current()) {
-    drawMetadata(view, stationName);
-    pushRegion(view, request, metadataLeft, metadataTop, screenWidth - metadataLeft,
-               metadataBottom - metadataTop);
-  }
   if (now - udp.lastLog >= 10000) {
     Serial.printf("[NOW UDP] station=%u tx=%u rx=%u gaps=%u rejected=%u socket_errors=%u heap_deferred=%u "
                   "subscribed=%d internal=%u largest=%u min=%u psram=%u\n",
@@ -641,6 +633,7 @@ void serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char
                   unsigned(heap_caps_get_free_size(psramCaps)));
     udp.lastLog = now;
   }
+  return redraw;
 }
 #endif
 
@@ -681,22 +674,6 @@ void prepareNowPlayingMetadata() {
 #endif
 }
 
-void suspendNowPlayingMetadata() {
-#if AWC_UDP_METADATA
-  if (!udpMetadata || !udpMetadata->active) return;
-  auto& udp = *udpMetadata;
-  if (canSendUdpMetadata()) {
-    memcpy(udp.bytes, "AWX1", 4);
-    metadataUdp::write32(udp.bytes + 4, udp.token);
-    if (::send(udp.fd, udp.bytes, 8, MSG_DONTWAIT) == 8) ++udp.sent;
-    else ++udp.socketErrors;
-  } else {
-    ++udp.heapDeferred;
-  }
-  udp.active = false;
-#endif
-}
-
 void captureNowPlayingPcm(const uint8_t* data, size_t bytes, unsigned channels,
                           unsigned rate, unsigned generation) {
   auto* capture = spectrumInput.load(std::memory_order_acquire);
@@ -717,15 +694,19 @@ void captureNowPlayingPcm(const uint8_t* data, size_t bytes, unsigned channels,
 }
 
 void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
-                       const char* stationName, M5Canvas* logo, bool redraw) {
+                       const char* stationName, M5Canvas* logo, bool visible, bool redraw) {
+#if !AWC_UDP_METADATA
+  if (!visible) return;
+#endif
   static View* view = []() -> View* {
     void* storage = heap_caps_malloc(sizeof(View), psramCaps);
     return storage ? new (storage) View : nullptr;
   }();
-  if (!request.current() || !view || !allocateSprite(view->frame, screenWidth, screenHeight)) return;
+  if (!view || !request.currentStation()) return;
   spectrumInput.store(&view->capture, std::memory_order_release);
-  if (view->generation != request.generation) {
-    view->generation = request.generation;
+  if (view->station != request.station || view->stationGeneration != request.stationGeneration) {
+    view->station = request.station;
+    view->stationGeneration = request.stationGeneration;
     view->title[0] = view->artist[0] = '\0';
     view->hasMetadata = false;
     memset(view->heights, 0, sizeof(view->heights));
@@ -734,11 +715,40 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     view->deferredDelay = 1000;
     redraw = true;
   }
-  if (redraw) render(*view, request, stationName, logo);
-  serviceSpectrum(*view, request);
 #if AWC_UDP_METADATA
-  serviceUdpMetadata(*view, request, stationName);
-#else
+  const bool metadataChanged = serviceUdpMetadata(*view, request, stationName);
+#endif
+  if (!request.current()) return;
+  if (!visible) {
+    view->visible = false;
+    return;
+  }
+  if (!allocateSprite(view->frame, screenWidth, screenHeight)) return;
+  if (!view->visible || redraw) {
+    const uint32_t now = millis();
+    // Draw cached levels while the first PCM frame for this page is collected.
+    view->lastPcm = now;
+    view->lastSpectrum = now - spectrumInterval;
+    view->visible = true;
+    redraw = true;
+  }
+  const bool spectrumChanged = serviceSpectrum(*view, request);
+  if (redraw) {
+    render(*view, request, stationName, logo);
+  } else {
+#if AWC_UDP_METADATA
+    if (metadataChanged && request.current()) {
+      drawMetadata(*view, stationName);
+      pushRegion(*view, request, metadataLeft, metadataTop, screenWidth - metadataLeft,
+                 metadataBottom - metadataTop);
+    }
+#endif
+    if (spectrumChanged && request.current()) {
+      drawSpectrum(*view);
+      pushRegion(*view, request, spectrumLeft, spectrumTop, spectrumWidth, spectrumHeight);
+    }
+  }
+#if !AWC_UDP_METADATA
   if (!request.current() || strncmp(streamUrl, serverPrefix, sizeof(serverPrefix) - 1) ||
       streamUrl[sizeof(serverPrefix) - 1] != '/') return;
   if (due(millis(), view->nextPoll)) {

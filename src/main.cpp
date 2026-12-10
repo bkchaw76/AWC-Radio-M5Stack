@@ -17,6 +17,7 @@ static uint32_t pcmWriteUs=0;
 static uint32_t pcmDelivered=0;
 static std::atomic<bool> nowPlayingPage{false};
 static std::atomic<unsigned> displayRevision{0};
+static std::atomic<unsigned> stationRevision{0};
 // Keep the Bluetooth PCM format stereo even when Helix decodes mono AAC.
 class StereoPcmOutput : public Print {
  public:
@@ -241,36 +242,41 @@ static void stationDisplayTask(void*){
  unsigned logoStation=MAX_STATIONS, shownRevision=0;
  bool redraw=false;
  for(;;){
-   ulTaskNotifyTake(pdTRUE,nowPlayingPage.load()?pdMS_TO_TICKS(40):portMAX_DELAY);
+   const TickType_t hiddenWait=AWC_UDP_METADATA?pdMS_TO_TICKS(120):portMAX_DELAY;
+   ulTaskNotifyTake(pdTRUE,nowPlayingPage.load()?pdMS_TO_TICKS(40):hiddenWait);
    unsigned station=logoRequest.load();
    const unsigned grantRevision=displayRevision.load();
    if(station!=MAX_STATIONS && logoDone.load()!=station){
      if(requestedStation.load()==station){
-       if(!nowPlayingPage.load())drawStationName(station);
+       if(!nowPlayingPage.load() && shownRevision!=grantRevision){
+         drawStationName(station);
+         shownRevision=grantRevision;
+       }
        logoStation=loadStationLogo(logo,stationCount ? stationUrls[station] : DEFAULT_URL,
                                    requestedStation,station)?station:MAX_STATIONS;
-       if(!nowPlayingPage.load() && logoStation==station && requestedStation.load()==station){
+       if(!nowPlayingPage.load() && displayRevision.load()==grantRevision &&
+          logoStation==station && requestedStation.load()==station){
          showStationLogo(logo);
+         shownRevision=grantRevision;
        }
-       if(!nowPlayingPage.load())shownRevision=grantRevision;
        redraw=true;
      }
      logoDone.store(station,std::memory_order_release);
    }
    const unsigned revision=displayRevision.load();
+   const unsigned stationGeneration=stationRevision.load();
    station=requestedStation.load();
-   if(nowPlayingPage.load()){
-     const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
-     serviceNowPlaying({displayRevision,revision,station,nowPlayingPlaybackGate},
-                       stationCount ? stationUrls[station] : DEFAULT_URL,
-                       name ? name : "",logoStation==station ? &logo : nullptr,redraw);
-   }else{
-     suspendNowPlayingMetadata();
-     if(shownRevision!=revision){
-       if(logoStation==station)showStationLogo(logo);
-       else drawStationName(station);
-     }
+   const bool nowPlaying=nowPlayingPage.load();
+   const NowPlayingRequest request{displayRevision,revision,stationRevision,stationGeneration,
+                                   requestedStation,station,nowPlayingPlaybackGate};
+   if(!nowPlaying && shownRevision!=revision && request.current()){
+     if(logoStation==station)showStationLogo(logo);
+     else drawStationName(station);
    }
+   const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
+   serviceNowPlaying(request,stationCount ? stationUrls[station] : DEFAULT_URL,
+                     name ? name : "",logoStation==station ? &logo : nullptr,
+                     nowPlaying,redraw || shownRevision!=revision);
    redraw=false;
    shownRevision=revision;
  }
@@ -279,8 +285,9 @@ static void changeStation(int delta){
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  requestedStation.store(next);
+ ++stationRevision;
  ++displayRevision;
- if(logoWorker && nowPlayingPage.load())xTaskNotifyGive(logoWorker);
+ if(logoWorker)xTaskNotifyGive(logoWorker);
  saveCandidate=MAX_STATIONS;
  if(!logoWorker)drawStationName(next);
  Serial.printf("[STATION] tap=%c requested=%u/%u %s\n",delta<0?'A':'C',next+1,stationCount,stationUrls[next]);
@@ -505,7 +512,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.21 - AAC-LC 128kbps - Core2 UDP metadata experiment");
+ Serial.println("AudioTools AAC 03.1.22 - AAC-LC 128kbps - Core2 UDP metadata experiment");
 
  mem("setup entry");
  auto m5cfg=M5.config();

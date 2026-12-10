@@ -3,8 +3,11 @@
 #include <M5Unified.h>
 #include <atomic>
 
+#ifndef AWC_UDP_METADATA
+#define AWC_UDP_METADATA 0
+#endif
+
 void prepareNowPlayingMetadata();
-void suspendNowPlayingMetadata();
 
 struct MetadataPlaybackGate {
   const char* reason;
@@ -15,18 +18,22 @@ struct MetadataPlaybackGate {
   int rssi;
 };
 
-// Called only by the display task. The revision invalidates work on navigation.
+// Screen revisions cancel paints. Station revisions invalidate cached content.
 struct NowPlayingRequest {
   const std::atomic<unsigned>& revision;
   unsigned generation;
+  const std::atomic<unsigned>& stationRevision;
+  unsigned stationGeneration;
+  const std::atomic<unsigned>& selection;
   unsigned station;
   MetadataPlaybackGate (*playbackGate)(unsigned station, bool opening);
 
-  bool current() const { return revision.load() == generation; }
+  bool currentStation() const { return stationRevision.load() == stationGeneration && selection.load() == station; }
+  bool current() const { return revision.load() == generation && currentStation(); }
 };
 
 void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
-                       const char* stationName, M5Canvas* logo, bool redraw);
+                       const char* stationName, M5Canvas* logo, bool visible, bool redraw);
 
 // Call after handing decoded PCM to the audio output. Copies at most one frame.
 void captureNowPlayingPcm(const uint8_t* data, size_t bytes, unsigned channels,
