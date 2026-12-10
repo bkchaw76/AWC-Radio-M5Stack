@@ -12,8 +12,7 @@
 #include <memory>
 
 namespace {
-constexpr size_t maxLogoBytes = 96 * 1024;
-constexpr uint32_t maxPngSide = 512;
+constexpr size_t maxLogoBytes = 256 * 1024;
 constexpr int logoSide = 240;
 constexpr int sdCs = 4;
 constexpr char cacheDir[] = "/station-logos";
@@ -125,10 +124,10 @@ bool decodeLogo(M5Canvas& canvas, const uint8_t* data, size_t size) {
   if (size < 33 || memcmp(data, pngHeader, sizeof(pngHeader))) return false;
   const uint32_t width = pngWord(data + 16);
   const uint32_t height = pngWord(data + 20);
-  if (!width || !height || width > maxPngSide || height > maxPngSide) return false;
+  if (width != logoSide || height != logoSide) return false;
   canvas.fillScreen(TFT_BLACK);
   return canvas.drawPng(data, size, 0, 0, logoSide, logoSide,
-                        0, 0, 0.0f, 0.0f, middle_center);
+                        0, 0, 1.0f, 1.0f, middle_center);
 }
 
 void pushLogo(M5Canvas& canvas) {
@@ -159,7 +158,7 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
   const char* end = strchr(name, '/');
   if (!end || end == name) return;
   char route[512];
-  const int routeSize = snprintf(route, sizeof(route), "/api/logo/%.*s?size=128",
+  const int routeSize = snprintf(route, sizeof(route), "/api/logo/%.*s?size=240",
                                  int(end - name), name);
   if (routeSize <= 0 || size_t(routeSize) >= sizeof(route)) return;
   unsigned char digest[32];
