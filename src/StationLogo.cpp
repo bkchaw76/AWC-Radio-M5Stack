@@ -119,12 +119,15 @@ uint32_t pngWord(const uint8_t* p) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
 }
 
-bool decodeLogo(M5Canvas& canvas, const uint8_t* data, size_t size) {
+bool decodeLogo(M5Canvas& canvas, const uint8_t* data, size_t size,
+                unsigned station, const char* source) {
   static constexpr uint8_t pngHeader[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
                                           'I', 'H', 'D', 'R'};
   if (size < 33 || memcmp(data, pngHeader, sizeof(pngHeader))) return false;
   const uint32_t width = pngWord(data + 16);
   const uint32_t height = pngWord(data + 20);
+  Serial.printf("[LOGO] station=%u source=%s png=%ux%u\n", station, source,
+                unsigned(width), unsigned(height));
   if (!width || !height || width > maxPngSide || height > maxPngSide) return false;
   canvas.fillScreen(TFT_BLACK);
   return canvas.drawPng(data, size, 0, 0, logoSide, logoSide,
@@ -182,7 +185,7 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
   const uint32_t readStarted = millis();
   size_t size = readCache(path, data.get());
   const uint32_t sdReadMs = millis() - readStarted;
-  const bool hit = size && decodeLogo(canvas, data.get(), size);
+  const bool hit = size && decodeLogo(canvas, data.get(), size, station, "cache");
   bool decoded = hit;
   bool saved = false;
   uint32_t downloadMs = 0, sdWriteMs = 0, lcdMs = 0;
@@ -190,7 +193,8 @@ void drawStationLogo(const char* streamUrl, const std::atomic<unsigned>& selecti
     const uint32_t start = millis();
     size = downloadLogo(route, data.get(), selection, station);
     downloadMs = millis() - start;
-    decoded = size && selection.load() == station && decodeLogo(canvas, data.get(), size);
+    decoded = size && selection.load() == station &&
+              decodeLogo(canvas, data.get(), size, station, "download");
     if (decoded && selection.load() == station) {
       const uint32_t writeStarted = millis();
       if (!SD.exists(path) || SD.remove(path)) saved = saveCache(path, data.get(), size);
