@@ -1,6 +1,10 @@
 # AWC-Radio-M5Stack
 AWC Radio Bluetooth car player for M5Stack Core2
 
+To build the experimental Now Playing firmware locally, install PlatformIO and
+Pillow, run `python scripts/inter_fonts.py` to generate the Inter font assets,
+then run `pio run`.
+
 ## 03.1.1 Core2 bench test
 
 Use a FAT-formatted microSD card. With the radio server available, tune to a

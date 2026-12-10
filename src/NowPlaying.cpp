@@ -1,4 +1,5 @@
 #include "NowPlaying.h"
+#include "InterFonts.generated.h"
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -7,6 +8,7 @@
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
+#include <lgfx/v1/misc/DataWrapper.hpp>
 #include <new>
 #include <unistd.h>
 
@@ -18,17 +20,17 @@ constexpr int artworkTop = 28;
 constexpr int artworkSide = 116;
 constexpr int metadataLeft = 140;
 constexpr int metadataTop = 38;
-constexpr int metadataBottom = 126;
+constexpr int metadataBottom = 132;
 constexpr int metadataWidth = 176;
 // Keep the original horizontal spectrum geometry.
 constexpr int spectrumLeft = 12;
-constexpr int spectrumTop = 152;
+constexpr int spectrumTop = artworkTop + artworkSide;
 constexpr int spectrumBaseline = 232;
 constexpr int spectrumWidth = 288;
 constexpr int spectrumHeight = spectrumBaseline - spectrumTop;
 constexpr int bandCount = 8;
 constexpr uint32_t spectrumInterval = 80;
-constexpr uint16_t background = 0x1083;
+constexpr uint16_t background = 0x1083;  // Original Now Playing dark theme.
 constexpr uint16_t panelColor = 0x2128;
 constexpr uint16_t blue = 0x045f;
 constexpr size_t headerLimit = 2048;
@@ -59,6 +61,7 @@ struct View {
   uint32_t lastSpectrum = 0;
   uint32_t lastPcm = 0;
   int heights[bandCount] = {};
+  float smoothHeights[bandCount] = {};
   char title[512] = {};
   char artist[512] = {};
   bool hasMetadata = false;
@@ -212,8 +215,27 @@ Response fetchMetadata(const NowPlayingRequest& request, const char* route, uint
 
 class MixedFont : public lgfx::IFont {
  public:
+  MixedFont() = default;
+
+  MixedFont(const uint8_t* data, size_t size) : interData(data, size) {
+    // VLW indexes use PSRAM. Keep an ample contiguous reserve so the driver
+    // does not need its internal-heap fallback while audio is playing.
+    if (heap_caps_get_largest_free_block(psramCaps) >= 16 * 1024) {
+      interLoaded = inter.loadFont(&interData);
+      if (!interLoaded) inter.unloadFont();
+    }
+  }
+
   void getDefaultMetric(lgfx::FontMetrics* metrics) const override {
     fonts::efontTW_16.getDefaultMetric(metrics);
+    if (interLoaded) {
+      lgfx::FontMetrics latin{};
+      inter.getDefaultMetric(&latin);
+      const int descent = std::max(latin.height - latin.baseline, metrics->height - metrics->baseline);
+      metrics->baseline = std::max(latin.baseline, metrics->baseline);
+      metrics->height = metrics->y_advance = metrics->baseline + descent;
+    }
+    metrics->y_offset = 0;
   }
 
   bool updateFontMetric(lgfx::FontMetrics* metrics, uint16_t code) const override {
@@ -224,21 +246,32 @@ class MixedFont : public lgfx::IFont {
   size_t drawChar(lgfx::LGFXBase* gfx, int32_t x, int32_t y, uint16_t code,
                   const lgfx::TextStyle* style, lgfx::FontMetrics* metrics, int32_t& filled) const override {
     const auto& font = select(metrics, code);
-    return font.drawChar(gfx, x, y, code, style, metrics, filled);
+    lgfx::FontMetrics glyph{};
+    font.getDefaultMetric(&glyph);
+    font.updateFontMetric(&glyph, code);
+    const int top = y + metrics->baseline - glyph.baseline - glyph.y_offset;
+    return font.drawChar(gfx, x, top, code, style, &glyph, filled);
   }
 
  private:
-  static const lgfx::IFont& select(lgfx::FontMetrics* metrics, uint16_t& code) {
-    // The two bundled fonts share their 16px height and baseline.
+  const lgfx::IFont& select(lgfx::FontMetrics* metrics, uint16_t& code) const {
+    if (interLoaded && inter.updateFontMetric(metrics, code)) return inter;
     if (fonts::efontTW_16.updateFontMetric(metrics, code)) return fonts::efontTW_16;
     if (fonts::efontCN_16.updateFontMetric(metrics, code)) return fonts::efontCN_16;
     code = '?';
+    if (interLoaded && inter.updateFontMetric(metrics, code)) return inter;
     fonts::efontTW_16.updateFontMetric(metrics, code);
     return fonts::efontTW_16;
   }
+  lgfx::PointerWrapper interData;
+  lgfx::VLWfont inter;
+  bool interLoaded = false;
 };
 
-const MixedFont mixedFont;
+struct MetadataFonts {
+  MixedFont station{inter16, sizeof(inter16)};
+  MixedFont song{inter13, sizeof(inter13)};
+};
 
 void nextGlyph(const char*& text, char (&glyph)[5]) {
   const auto first = uint8_t(*text);
@@ -260,10 +293,10 @@ void nextGlyph(const char*& text, char (&glyph)[5]) {
   text += length;
 }
 
-const char* drawLine(M5Canvas& canvas, const char* text, int x, int y, float scale,
+const char* drawLine(M5Canvas& canvas, const lgfx::IFont& font, const char* text, int x, int y,
                      uint16_t color, bool wrap = false) {
   canvas.setTextDatum(top_left);
-  canvas.setTextSize(scale);
+  canvas.setTextSize(1);
   canvas.setTextColor(color);
   canvas.setAttribute(lgfx::utf8_switch, 1);
   char line[192] = {};
@@ -274,7 +307,7 @@ const char* drawLine(M5Canvas& canvas, const char* text, int x, int y, float sca
     char glyph[5] = {};
     nextGlyph(next, glyph);
     const size_t size = strlen(glyph);
-    const int glyphWidth = canvas.textWidth(glyph, &mixedFont);
+    const int glyphWidth = canvas.textWidth(glyph, &font);
     if (width + glyphWidth > metadataWidth || used + size + 4 > sizeof(line)) break;
     memcpy(line + used, glyph, size);
     used += size;
@@ -283,12 +316,12 @@ const char* drawLine(M5Canvas& canvas, const char* text, int x, int y, float sca
   }
   if (*text && !wrap) {
     memcpy(line + used, "...", 4);
-    while (used && canvas.textWidth(line, &mixedFont) > metadataWidth) {
+    while (used && canvas.textWidth(line, &font) > metadataWidth) {
       do { --used; } while (used && (uint8_t(line[used]) & 0xc0) == 0x80);
       memcpy(line + used, "...", 4);
     }
   }
-  canvas.drawString(line, x, y, &mixedFont);
+  canvas.drawString(line, x, y, &font);
   while (*text == ' ') ++text;
   return text;
 }
@@ -308,16 +341,26 @@ void pushRegion(View& view, const NowPlayingRequest& request, int x, int y, int 
 }
 
 void drawMetadata(View& view, const char* stationName) {
+  static const MetadataFonts* fonts = []() -> MetadataFonts* {
+    void* storage = heap_caps_malloc(sizeof(MetadataFonts), psramCaps);
+    return storage ? new (storage) MetadataFonts : nullptr;
+  }();
+  static const MixedFont fallback;
+  const auto& stationFont = fonts ? fonts->station : fallback;
+  const auto& songFont = fonts ? fonts->song : fallback;
+  view.frame.setClipRect(metadataLeft, metadataTop, screenWidth - metadataLeft,
+                         metadataBottom - metadataTop);
   view.frame.fillRect(metadataLeft, metadataTop, screenWidth - metadataLeft,
                       metadataBottom - metadataTop, background);
-  const char* rest = drawLine(view.frame, stationName, metadataLeft, 40, 1.125f, TFT_WHITE, true);
-  if (*rest) drawLine(view.frame, rest, metadataLeft, 59, 1.125f, TFT_WHITE);
-  const char* title = *view.title ? view.title : view.hasMetadata ? "Title unavailable" : "Waiting for song info";
-  drawLine(view.frame, title, metadataLeft, 82, 1.0f, TFT_WHITE);
+  const char* rest = drawLine(view.frame, stationFont, stationName, metadataLeft, 40, TFT_WHITE, true);
+  if (*rest) drawLine(view.frame, stationFont, rest, metadataLeft, 59, TFT_WHITE);
   if (view.hasMetadata) {
-    drawLine(view.frame, *view.artist ? view.artist : "Artist unavailable", metadataLeft, 104,
-             0.875f, TFT_LIGHTGREY);
+    drawLine(view.frame, songFont, *view.title ? view.title : "Title unavailable", metadataLeft,
+             79, TFT_WHITE);
+    drawLine(view.frame, songFont, *view.artist ? view.artist : "Artist unavailable", metadataLeft,
+             100, TFT_LIGHTGREY);
   }
+  view.frame.clearClipRect();
 }
 
 void drawSpectrum(View& view) {
@@ -355,7 +398,7 @@ void serviceSpectrum(View& view, const NowPlayingRequest& request) {
   const uint32_t now = millis();
   if (!request.current() || now - view.lastSpectrum < spectrumInterval) return;
   view.lastSpectrum = now;
-  int heights[bandCount] = {};
+  float targets[bandCount] = {};
   auto& capture = view.capture;
   if (capture.ready.load(std::memory_order_acquire)) {
     if (capture.generation == request.generation) {
@@ -370,14 +413,26 @@ void serviceSpectrum(View& view, const NowPlayingRequest& request) {
           q1 = q;
         }
         const float power = sqrtf(std::max(0.0f, q1*q1 + q2*q2 - coefficient*q1*q2)) / capture.count;
-        const int level = int(std::min(24.0f, 8 * log10f(1 + power / 20)));
-        heights[band] = level * spectrumHeight / 24;
+        const float level = std::min(24.0f, 8 * log10f(1 + power / 20));
+        constexpr float gain = 1.5f;
+        constexpr float knee = 0.72f;
+        const float amplified = gain * level / 24;
+        const float compressed = amplified <= knee ? amplified :
+            knee + (amplified - knee) * ((0.98f - knee) / (gain - knee));
+        targets[band] = compressed * spectrumHeight;
       }
     }
     capture.count = 0;
     capture.ready.store(false, std::memory_order_release);
   } else if (now - view.lastPcm < 3 * spectrumInterval) {
     return;
+  }
+  int heights[bandCount];
+  for (int band = 0; band < bandCount; ++band) {
+    float& height = view.smoothHeights[band];
+    const float delta = targets[band] - height;
+    height += delta * (delta > 0 ? 0.78f : 0.36f);
+    heights[band] = int(height + 0.5f);
   }
   if (memcmp(heights, view.heights, sizeof(heights)) == 0 || !request.current()) return;
   memcpy(view.heights, heights, sizeof(heights));
@@ -481,6 +536,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     view->title[0] = view->artist[0] = '\0';
     view->hasMetadata = false;
     memset(view->heights, 0, sizeof(view->heights));
+    memset(view->smoothHeights, 0, sizeof(view->smoothHeights));
     view->nextPoll = millis();
     view->deferredDelay = 1000;
     redraw = true;
