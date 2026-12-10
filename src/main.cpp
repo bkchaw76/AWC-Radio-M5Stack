@@ -13,6 +13,7 @@
 #include "StationLogo.h"
 
 static uint32_t pcmWriteUs=0;
+static uint32_t pcmDelivered=0;
 // Keep the Bluetooth PCM format stereo even when Helix decodes mono AAC.
 class StereoPcmOutput : public Print {
  public:
@@ -54,7 +55,7 @@ class StereoPcmOutput : public Print {
     return consumed;
   }
  private:
-  size_t timedWrite(const uint8_t* data,size_t len){uint32_t start=micros();size_t n=output_.write(data,len);pcmWriteUs+=micros()-start;return n;}
+  size_t timedWrite(const uint8_t* data,size_t len){uint32_t start=micros();size_t n=output_.write(data,len);pcmWriteUs+=micros()-start;pcmDelivered+=n;return n;}
   A2DPStream& output_;
   AACDecoderHelix& decoder_;
   int channels_ = 0, rate_ = 0;
@@ -143,7 +144,6 @@ static void loadStationCatalog(){
        char* displayName=(char*)heap_caps_malloc(nameSize,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
        if(displayName)memcpy(displayName,name,nameSize);
        stationNames[stationCount]=displayName;
-       if(strcmp(name,DEFAULT_STATION_NAME)==0)requestedStation=stationCount;
        strlcpy(stationUrls[stationCount++],url.c_str(),512);
      }
    }
@@ -152,6 +152,47 @@ static void loadStationCatalog(){
  }
  catalog.end();client.stop();
  Serial.printf("[STATIONS] loaded=%u\n",stationCount);
+}
+static unsigned savedStation=MAX_STATIONS;
+static unsigned saveCandidate=MAX_STATIONS;
+static uint32_t candidateSince=0, candidatePcm=0;
+static std::atomic<unsigned> streamStation{MAX_STATIONS};
+static void restoreStation(){
+ requestedStation=0;
+ if(!stationCount)return;
+ Preferences p;
+ if(!p.begin("awc-radio",true))return;
+ String saved=p.getString("lastStation","");
+ p.end();
+ for(unsigned i=0;i<stationCount;++i){
+   if(saved==stationUrls[i]){
+     requestedStation=i;savedStation=i;
+     Serial.printf("[RESUME] restored station=%u/%u\n",i+1,stationCount);
+     return;
+   }
+ }
+ Serial.println("[RESUME] using first catalog station");
+}
+static void saveLastStation(bool playing){
+ unsigned station=requestedStation.load();
+ if(!playing || streamStation.load()!=station || station>=stationCount){
+   saveCandidate=MAX_STATIONS;return;
+ }
+ if(station==savedStation)return;
+ if(saveCandidate!=station){
+   saveCandidate=station;candidateSince=millis();candidatePcm=pcmDelivered;return;
+ }
+ if(millis()-candidateSince<5000 || pcmDelivered-candidatePcm<44100u*4u)return;
+ Preferences p;
+ if(p.begin("awc-radio",false)){
+   size_t n=p.putString("lastStation",stationUrls[station]);
+   p.end();
+   if(n==strlen(stationUrls[station])){
+     savedStation=station;
+     Serial.printf("[RESUME] saved station=%u/%u\n",station+1,stationCount);
+   }
+ }
+ saveCandidate=MAX_STATIONS;
 }
 static void drawStationName(unsigned station){
  auto& display=M5.Display;
@@ -201,6 +242,7 @@ static void changeStation(int delta){
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  requestedStation.store(next);
+ saveCandidate=MAX_STATIONS;
  if(!logoWorker)drawStationName(next);
  Serial.printf("[STATION] tap=%c requested=%u/%u %s\n",delta<0?'A':'C',next+1,stationCount,stationUrls[next]);
 }
@@ -344,6 +386,7 @@ static void networkTask(void*){
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
      Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
      mem("after HTTP open");
+     streamStation.store(opened?currentStation:MAX_STATIONS);
      netOnline=opened;last=retry=millis();deadPending=false;
      Serial.printf("[NET] open=%d\n",opened);
      if(!opened){
@@ -385,7 +428,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.9 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
+ Serial.println("AudioTools AAC 03.1.10 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
 
  mem("setup entry");
  auto m5cfg=M5.config();
@@ -410,6 +453,7 @@ void setup(){
  WiFi.setSleep(true);
  mem("WiFi connected (modem sleep enabled)");
  loadStationCatalog();
+ restoreStation();
  drawStationName(requestedStation.load());
  mem("before A2DP constructor");
  static A2DPStream a2dp;
@@ -526,6 +570,7 @@ void loop(){
  }
  streamActive=netOnline.load();recoveries=netRecoveries.load();
  auto mediaState=sampleMedia();
+ saveLastStation(btConnected && mediaState==ESP_A2D_AUDIO_STATE_STARTED && streamActive && !boundary.load() && !recoveryPrefill);
  uint32_t now=millis();
  if(now-lastLogMs>=5000){
    Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState),(unsigned)recoveries,(unsigned)now);
