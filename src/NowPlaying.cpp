@@ -2,9 +2,11 @@
 #include "InterFonts.generated.h"
 #include "SpectrumAnalyzer.h"
 #include "SpectrumDisplay.h"
+#include "MetadataUdpPacket.h"
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
 #include <lwip/sockets.h>
 #include <algorithm>
 #include <cerrno>
@@ -42,6 +44,17 @@ constexpr uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 constexpr uint32_t psramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 constexpr char serverHost[] = "192.168.8.8:8088";
 constexpr char serverPrefix[] = "http://192.168.8.8:8088";
+#ifndef AWC_UDP_METADATA
+#define AWC_UDP_METADATA 0
+#endif
+
+sockaddr_in metadataServer(uint16_t port) {
+  sockaddr_in peer{};
+  peer.sin_family = AF_INET;
+  peer.sin_port = htons(port);
+  peer.sin_addr.s_addr = htonl(0xc0a80808u);  // 192.168.8.8
+  return peer;
+}
 
 struct SpectrumFrame {
   static constexpr unsigned samples = SpectrumAnalyzer::sampleCount;
@@ -188,10 +201,7 @@ Response fetchMetadata(const NowPlayingRequest& request, uint8_t* buffer, size_t
   const int fd = socket.fd;
   if (fd < 0 || ::fcntl(fd, F_SETFL, O_NONBLOCK) != 0) return {nullptr, 0, "socket-failed"};
   if (!metadataAllowed(request, false, "connect", gate)) return {};
-  sockaddr_in peer{};
-  peer.sin_family = AF_INET;
-  peer.sin_port = htons(8088);
-  peer.sin_addr.s_addr = htonl(0xc0a80808u);  // 192.168.8.8
+  const sockaddr_in peer = metadataServer(8088);
   if (::connect(fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0) {
     if (errno != EINPROGRESS) return {nullptr, 0, "connect-failed"};
     fd_set writable;
@@ -529,10 +539,163 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   }
 }
 
+#if AWC_UDP_METADATA
+struct UdpMetadata {
+  uint8_t bytes[metadataUdp::packetLimit + 1];
+  int fd = -1;
+  unsigned generation = 0;
+  unsigned station = 0;
+  uint32_t token = 0;
+  uint32_t sequence = 0;
+  uint32_t nextSend = 0;
+  uint32_t lastReceived = 0;
+  uint32_t lastLog = 0;
+  unsigned sent = 0, received = 0, missed = 0, rejected = 0, socketErrors = 0, heapDeferred = 0;
+  bool active = false;
+  bool hasSequence = false;
+};
+
+// Created in setup before A2DP and then owned exclusively by the display task.
+UdpMetadata* udpMetadata = nullptr;
+
+bool canSendUdpMetadata() {
+  // Leave internal heap for the shared Wi-Fi and Bluetooth drivers.
+  return heap_caps_get_free_size(internalCaps) >= 2048 &&
+         heap_caps_get_largest_free_block(internalCaps) >= 1024;
+}
+
+bool updateUdpText(char (&text)[512], const uint8_t* bytes, size_t size) {
+  if (strlen(text) == size && memcmp(text, bytes, size) == 0) return false;
+  memcpy(text, bytes, size);
+  text[size] = '\0';
+  return true;
+}
+
+void serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char* stationName) {
+  if (!udpMetadata || !request.current()) return;
+  auto& udp = *udpMetadata;
+  const uint32_t now = millis();
+  if (!udp.active || udp.generation != request.generation || udp.station != request.station ||
+      (udp.hasSequence && now - udp.lastReceived >= 12000)) {
+    ++udp.token;
+    udp.generation = request.generation;
+    udp.station = request.station;
+    udp.active = true;
+    udp.hasSequence = false;
+    udp.nextSend = now;
+  }
+
+  if (due(now, udp.nextSend)) {
+    const size_t length = strlen(stationName);
+    if (!length || length > 127) return;
+    if (canSendUdpMetadata()) {
+      memcpy(udp.bytes, "AWQ1", 4);
+      metadataUdp::write32(udp.bytes + 4, udp.token);
+      memcpy(udp.bytes + 8, stationName, length);
+      const int count = ::send(udp.fd, udp.bytes, 8 + length, MSG_DONTWAIT);
+      if (count == int(8 + length)) ++udp.sent;
+      else ++udp.socketErrors;
+      udp.nextSend = now + (udp.hasSequence ? 10000 : 2000);
+    } else {
+      ++udp.heapDeferred;
+      udp.nextSend = now + 1000;
+    }
+  }
+
+  bool redraw = false;
+  for (unsigned i = 0; i < 3 && request.current(); ++i) {
+    const int count = ::recv(udp.fd, udp.bytes, sizeof(udp.bytes), MSG_DONTWAIT);
+    if (count < 0) {
+      if (errno != EAGAIN && errno != EWOULDBLOCK) ++udp.socketErrors;
+      break;
+    }
+    metadataUdp::Packet packet{};
+    if (!metadataUdp::decode(udp.bytes, size_t(count), packet) || packet.token != udp.token ||
+        (udp.hasSequence && !metadataUdp::newer(packet.sequence, udp.sequence))) {
+      ++udp.rejected;
+      continue;
+    }
+    if (udp.hasSequence) udp.missed += packet.sequence - udp.sequence - 1;
+    else udp.nextSend = now + 10000;
+    udp.hasSequence = true;
+    udp.sequence = packet.sequence;
+    udp.lastReceived = now;
+    ++udp.received;
+    const bool titleChanged = updateUdpText(view.title, packet.title, packet.titleSize);
+    const bool artistChanged = updateUdpText(view.artist, packet.artist, packet.artistSize);
+    redraw = redraw || !view.hasMetadata || titleChanged || artistChanged;
+    view.hasMetadata = true;
+  }
+  if (redraw && request.current()) {
+    drawMetadata(view, stationName);
+    pushRegion(view, request, metadataLeft, metadataTop, screenWidth - metadataLeft,
+               metadataBottom - metadataTop);
+  }
+  if (now - udp.lastLog >= 10000) {
+    Serial.printf("[NOW UDP] station=%u tx=%u rx=%u gaps=%u rejected=%u socket_errors=%u heap_deferred=%u "
+                  "subscribed=%d internal=%u largest=%u min=%u psram=%u\n",
+                  request.station + 1, udp.sent, udp.received, udp.missed, udp.rejected,
+                  udp.socketErrors, udp.heapDeferred, udp.hasSequence, unsigned(heap_caps_get_free_size(internalCaps)),
+                  unsigned(heap_caps_get_largest_free_block(internalCaps)),
+                  unsigned(heap_caps_get_minimum_free_size(internalCaps)),
+                  unsigned(heap_caps_get_free_size(psramCaps)));
+    udp.lastLog = now;
+  }
+}
+#endif
+
 int16_t readSample(const uint8_t* data) {
   return int16_t(uint16_t(data[0]) | (uint16_t(data[1]) << 8));
 }
 }  // namespace
+
+void prepareNowPlayingMetadata() {
+#if AWC_UDP_METADATA
+  const size_t before = heap_caps_get_free_size(internalCaps);
+  if (before < 5632 || heap_caps_get_largest_free_block(internalCaps) < 2048) {
+    Serial.println("[NOW UDP] boot socket skipped: low internal heap");
+    return;
+  }
+  void* storage = heap_caps_malloc(sizeof(UdpMetadata), psramCaps);
+  if (!storage) {
+    Serial.println("[NOW UDP] PSRAM allocation failed");
+    return;
+  }
+  auto* udp = new (storage) UdpMetadata;
+  udp->fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  const sockaddr_in peer = metadataServer(8089);
+  if (udp->fd < 0 || ::fcntl(udp->fd, F_SETFL, O_NONBLOCK) != 0 ||
+      ::connect(udp->fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0) {
+    const int error = errno;
+    if (udp->fd >= 0) ::close(udp->fd);
+    udp->~UdpMetadata();
+    free(storage);
+    Serial.printf("[NOW UDP] boot socket failed errno=%d\n", error);
+    return;
+  }
+  udp->token = esp_random();
+  udpMetadata = udp;
+  Serial.printf("[NOW UDP] boot socket ready internal_before=%u internal_after=%u min=%u\n",
+                unsigned(before), unsigned(heap_caps_get_free_size(internalCaps)),
+                unsigned(heap_caps_get_minimum_free_size(internalCaps)));
+#endif
+}
+
+void suspendNowPlayingMetadata() {
+#if AWC_UDP_METADATA
+  if (!udpMetadata || !udpMetadata->active) return;
+  auto& udp = *udpMetadata;
+  if (canSendUdpMetadata()) {
+    memcpy(udp.bytes, "AWX1", 4);
+    metadataUdp::write32(udp.bytes + 4, udp.token);
+    if (::send(udp.fd, udp.bytes, 8, MSG_DONTWAIT) == 8) ++udp.sent;
+    else ++udp.socketErrors;
+  } else {
+    ++udp.heapDeferred;
+  }
+  udp.active = false;
+#endif
+}
 
 void captureNowPlayingPcm(const uint8_t* data, size_t bytes, unsigned channels,
                           unsigned rate, unsigned generation) {
@@ -573,6 +736,9 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   }
   if (redraw) render(*view, request, stationName, logo);
   serviceSpectrum(*view, request);
+#if AWC_UDP_METADATA
+  serviceUdpMetadata(*view, request, stationName);
+#else
   if (!request.current() || strncmp(streamUrl, serverPrefix, sizeof(serverPrefix) - 1) ||
       streamUrl[sizeof(serverPrefix) - 1] != '/') return;
   if (due(millis(), view->nextPoll)) {
@@ -594,4 +760,5 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     }
     pollMetadata(*view, request, streamUrl, stationName);
   }
+#endif
 }

@@ -3,6 +3,9 @@
 #include <M5Unified.h>
 #include <atomic>
 
+void prepareNowPlayingMetadata();
+void suspendNowPlayingMetadata();
+
 struct MetadataPlaybackGate {
   const char* reason;
   unsigned compressed;

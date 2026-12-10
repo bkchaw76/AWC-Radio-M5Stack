@@ -1,7 +1,7 @@
-name: AudioTools AAC 03.1.20 Now Playing spectrum
+name: AudioTools AAC 03.1.21 UDP metadata
 on:
   push:
-    branches: [test/audiotools-aac-03111-album-art]
+    branches: [test/audiotools-aac-03121-udp-metadata]
   workflow_dispatch:
 jobs:
   build:
@@ -16,6 +16,8 @@ jobs:
         run: python scripts/inter_fonts.py
       - name: Check spectrum analysis with PCM test signals
         run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/spectrum.cpp -o /tmp/core2-spectrum-test && /tmp/core2-spectrum-test
+      - name: Check UDP metadata packet decoder
+        run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/metadata_udp.cpp -o /tmp/core2-udp-test && /tmp/core2-udp-test
       - run: pio run
       - name: Create full recovery image (flash at 0x0)
         run: |
@@ -27,11 +29,11 @@ jobs:
           cp "$boot_app" "$build/boot_app0.bin"
           python "$esptool" --chip esp32 image_info "$build/bootloader.bin"
           python "$esptool" --chip esp32 image_info "$build/firmware.bin"
-          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.20-NowPlaying-Test-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
+          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.21-UDP-Metadata-Test-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
           python - <<'PY'
           from pathlib import Path
           p = Path('.pio/build/m5stack-core2')
-          data = (p / 'AWC-Radio-Core2-03.1.20-NowPlaying-Test-Full.bin').read_bytes()
+          data = (p / 'AWC-Radio-Core2-03.1.21-UDP-Metadata-Test-Full.bin').read_bytes()
           assert data[0x1000] == 0xe9 and data[0x10000] == 0xe9
           for offset, name in [(0x8000, 'partitions.bin'), (0xe000, 'boot_app0.bin'), (0x10000, 'firmware.bin')]:
               source = (p / name).read_bytes()
@@ -41,15 +43,15 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: AWC-Radio-Core2-03.1.20-NowPlaying-Test-Full
+          name: AWC-Radio-Core2-03.1.21-UDP-Metadata-Test-Full
           include-hidden-files: true
           if-no-files-found: error
           path: |
-            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.20-NowPlaying-Test-Full.bin
+            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.21-UDP-Metadata-Test-Full.bin
             Inter-OFL.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: audiotools-aac-03.1.20-now-playing-test
+          name: audiotools-aac-03.1.21-udp-metadata-test
           include-hidden-files: true
           if-no-files-found: error
           path: |
@@ -82,7 +84,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: firmware-symbols-03.1.20
+          name: firmware-symbols-03.1.21
           include-hidden-files: true
           path: |
             .pio/build/**/*.map

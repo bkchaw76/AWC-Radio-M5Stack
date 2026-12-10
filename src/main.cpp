@@ -264,9 +264,12 @@ static void stationDisplayTask(void*){
      serviceNowPlaying({displayRevision,revision,station,nowPlayingPlaybackGate},
                        stationCount ? stationUrls[station] : DEFAULT_URL,
                        name ? name : "",logoStation==station ? &logo : nullptr,redraw);
-   }else if(shownRevision!=revision){
-     if(logoStation==station)showStationLogo(logo);
-     else drawStationName(station);
+   }else{
+     suspendNowPlayingMetadata();
+     if(shownRevision!=revision){
+       if(logoStation==station)showStationLogo(logo);
+       else drawStationName(station);
+     }
    }
    redraw=false;
    shownRevision=revision;
@@ -502,7 +505,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.20 - AAC-LC 128kbps - Core2 Now Playing spectrum");
+ Serial.println("AudioTools AAC 03.1.21 - AAC-LC 128kbps - Core2 UDP metadata experiment");
 
  mem("setup entry");
  auto m5cfg=M5.config();
@@ -529,6 +532,7 @@ void setup(){
  loadStationCatalog();
  restoreStation();
  drawStationName(requestedStation.load());
+ prepareNowPlayingMetadata();
  mem("before A2DP constructor");
  static A2DPStream a2dp;
  mem("after A2DP constructor");
