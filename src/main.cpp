@@ -12,6 +12,7 @@
 #include "AudioTools/Communication/A2DPStream.h"
 #include "StationLogo.h"
 
+static uint32_t pcmWriteUs=0;
 // Keep the Bluetooth PCM format stereo even when Helix decodes mono AAC.
 class StereoPcmOutput : public Print {
  public:
@@ -26,8 +27,16 @@ class StereoPcmOutput : public Print {
       Serial.printf("[PCM FORMAT] %d Hz, %d channels -> stereo, %d bits\n",
                     rate_, channels_, info.bits_per_sample);
     }
-    if (info.channels != 1 || info.bits_per_sample != 16)
-      return output_.write(data, len);
+    if (info.channels != 1 || info.bits_per_sample != 16) {
+      size_t consumed=0;
+      while(consumed<len){
+        size_t count=min(len-consumed,size_t(512));
+        size_t written=timedWrite(data+consumed,count);
+        consumed+=written;
+        if(written!=count)break;
+      }
+      return consumed;
+    }
     // Helix supplies complete 16-bit samples. Expand in bounded chunks.
     uint8_t stereo[512];
     size_t consumed = 0;
@@ -38,13 +47,14 @@ class StereoPcmOutput : public Print {
         stereo[4*i] = stereo[4*i+2] = sample[0];
         stereo[4*i+1] = stereo[4*i+3] = sample[1];
       }
-      size_t written = output_.write(stereo, samples * 4);
+      size_t written = timedWrite(stereo, samples * 4);
       consumed += (written / 4) * 2;
       if (written != samples * 4) break;
     }
     return consumed;
   }
  private:
+  size_t timedWrite(const uint8_t* data,size_t len){uint32_t start=micros();size_t n=output_.write(data,len);pcmWriteUs+=micros()-start;return n;}
   A2DPStream& output_;
   AACDecoderHelix& decoder_;
   int channels_ = 0, rate_ = 0;
@@ -77,6 +87,7 @@ class BoundedWiFiClient : public WiFiClient {
 };
 static BoundedWiFiClient* httpClientPtr=nullptr;
 static uint32_t recoveries=0;
+static uint32_t pcmOutputUs=0;
 static uint32_t decodeUs=0,decodeCalls=0,decodeAccepted=0,decodeMaxUs=0;
 static uint32_t btLosses=0,btDownSince=0,maxCopyMs=0,microStalls=0;
 static bool btConnectedThisBoot=false;
@@ -171,38 +182,26 @@ static void drawStationName(unsigned station){
  }
  display.drawString(name,display.width()/2,display.height()/2);
 }
-static bool logoAudioReady();
+// Network task grants one logo attempt only after closing the audio socket.
+static std::atomic<unsigned> logoRequest{MAX_STATIONS},logoDone{MAX_STATIONS};
 static void stationDisplayTask(void*){
- unsigned displayed=MAX_STATIONS;
  for(;;){
    ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
-   const unsigned station=requestedStation.load();
-   if(station==displayed)continue;
-   displayed=station;
-   drawStationName(station);
-   bool checked=false;
-   uint32_t lastAttempt=millis()-10000;
-   while(requestedStation.load()==station){
-     const bool download=logoAudioReady();
-     if((!checked || (download && millis()-lastAttempt>=10000)) &&
-        heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=12288 &&
-        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=6144){
-       lastAttempt=millis();
-       const bool hit=drawStationLogo(stationCount ? stationUrls[station] : DEFAULT_URL,
-                                      requestedStation,station,download,!checked);
-       checked=true;
-       if(hit) break;
-     }
-     delay(200);
+   unsigned station=logoRequest.load();
+   if(station==MAX_STATIONS)continue;
+   if(requestedStation.load()==station){
+     drawStationName(station);
+     drawStationLogo(stationCount ? stationUrls[station] : DEFAULT_URL,
+                     requestedStation,station,true,true);
    }
+   logoDone.store(station,std::memory_order_release);
  }
 }
 static void changeStation(int delta){
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  requestedStation.store(next);
- if(logoWorker)xTaskNotifyGive(logoWorker);
- else drawStationName(next);
+ if(!logoWorker)drawStationName(next);
  Serial.printf("[STATION] tap=%c requested=%u/%u %s\n",delta<0?'A':'C',next+1,stationCount,stationUrls[next]);
 }
 // M5Unified owns the touch controller and PMIC.
@@ -292,15 +291,13 @@ static uint8_t* netData=nullptr;
 static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
 static std::atomic<bool> netWanted{false},netOnline{false},boundary{false},stationBoundary{false};
 static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std::memory_order_acquire);}
-static std::atomic<unsigned> onlineStation{MAX_STATIONS};
-static std::atomic<uint32_t> onlineSince{0};
-static bool logoAudioReady(){return netOnline.load() && !boundary.load() && onlineStation.load()==requestedStation.load() && millis()-onlineSince.load()>=5000 && netFill()>=32768 && heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)>=12288;}
 static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
  uint32_t last=0,deadSince=0,retry=0,attempts=0;
  uint32_t lastWifiReconnect=millis()-10000;
  unsigned currentStation=requestedStation.load();
+ unsigned preparedStation=MAX_STATIONS;
  for(;;){
    uint32_t now=millis();
    if(!netWanted.load()){
@@ -328,6 +325,18 @@ static void networkTask(void*){
        }
        delay(200);continue;
      }
+     if(preparedStation!=currentStation){
+       if(boundary.load()){delay(5);continue;}
+       if(logoWorker){
+         logoDone.store(MAX_STATIONS);
+         logoRequest.store(currentStation);
+         xTaskNotifyGive(logoWorker);
+         // Do not open audio until the logo worker has released its socket and buffers.
+         while(logoDone.load(std::memory_order_acquire)!=currentStation)delay(10);
+       }
+       preparedStation=currentStation;
+       if(requestedStation.load()!=currentStation || !netWanted.load())continue;
+     }
      uint32_t started=millis();
      Serial.printf("[NET] attempt=%u station=%u start=%u\n",(unsigned)++attempts,stationCount?currentStation+1:0,(unsigned)started);
      mem("before HTTP open");
@@ -335,7 +344,7 @@ static void networkTask(void*){
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
      Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
      mem("after HTTP open");
-     onlineStation=currentStation;onlineSince=millis();netOnline=opened;last=retry=millis();deadPending=false;
+     netOnline=opened;last=retry=millis();deadPending=false;
      Serial.printf("[NET] open=%d\n",opened);
      if(!opened){
        urlPtr->end();httpClientPtr->stop();
@@ -376,7 +385,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.7 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
+ Serial.println("AudioTools AAC 03.1.8 mono compatibility - AAC-LC 128kbps - Core2 station logo cache");
 
  mem("setup entry");
  auto m5cfg=M5.config();
@@ -441,15 +450,15 @@ void setup(){
  Serial.println("[VOLUME] 100% - hold A/C to adjust");
  if(!resetCodec()){Serial.println("[AAC] decoder init failed");return;}
  if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){Serial.println("[NET] task creation failed");return;}
- ready=true;netWanted=true;
+ ready=true;
  lastLogMs=millis();
  mem("after network task");
  if(xTaskCreatePinnedToCore(stationDisplayTask,"awc-logo",6144,nullptr,1,&logoWorker,0)==pdPASS){
-   xTaskNotifyGive(logoWorker);
  }else{
    logoWorker=nullptr;
    Serial.println("[LOGO] task unavailable; displaying station names");
  }
+ netWanted=true;
 }
 void loop(){
  if(!ready){delay(100);return;}
@@ -504,8 +513,10 @@ void loop(){
      memcpy(chunk,netData+pos,first);memcpy(chunk+first,netData,n-first);
      uint32_t start=millis();
      uint32_t decodeStart=micros();
+     pcmWriteUs=0;
      decodeAccepted+=decoderPtr->write(chunk,n);
      uint32_t cost=micros()-decodeStart;
+     pcmOutputUs+=pcmWriteUs;
      decodeUs+=cost; ++decodeCalls; if(cost>decodeMaxUs)decodeMaxUs=cost;
      nt.store(t+n,std::memory_order_release);bytesCopied+=n;
      uint32_t elapsed=millis()-start;
@@ -522,8 +533,8 @@ void loop(){
    Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
    auto pcm=audio_tools::awc_pcm_snapshot();
    Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",(unsigned)a2dpPtr->buffer().available(),(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
-   Serial.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u\\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs);
-   decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=0;
+   Serial.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u output_us=%u non_output_us=%u\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs,(unsigned)pcmOutputUs,(unsigned)(decodeUs>=pcmOutputUs?decodeUs-pcmOutputUs:0));
+   decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;mem("runtime");
  }
  delay(btConnected?1:100);
