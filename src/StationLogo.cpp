@@ -16,6 +16,7 @@ constexpr size_t imageLimit = 128 * 1024;
 constexpr size_t metadataLimit = 4096;
 constexpr unsigned maxCacheEntries = 64; // At most 8 MiB of newly cached images.
 constexpr unsigned side = 240;
+constexpr char artworkQuery[] = "?size=240";
 constexpr uint32_t internalCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 constexpr uint32_t psramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 constexpr char cacheDir[] = "/station-logos"; // Reuse existing logo hashes.
@@ -128,7 +129,8 @@ size_t download(const char* path, uint8_t* data, size_t limit,
   // payload, and total elapsed time, including slow or interrupted responses.
   char line[512];
   size_t lineUsed = 0, headers = 0, expected = 0, received = 0;
-  bool body = false;
+  bool body = false, thumbnail = false;
+  const bool requireThumbnail = strstr(path, artworkQuery) != nullptr;
   while (millis() - started < 3000 && canContinue(control, revision)) {
     int available = client.available();
     if (available <= 0) {
@@ -157,8 +159,10 @@ size_t download(const char* path, uint8_t* data, size_t limit,
       if (strncmp(line, "HTTP/1.", 7) || lineUsed < 12 || strncmp(line + 8, " 200", 4) ||
           (lineUsed > 12 && line[12] != ' ')) return 0;
     } else if (!lineUsed) {
-      if (!expected) return 0;
+      if (!expected || (requireThumbnail && !thumbnail)) return 0;
       body = true;
+    } else if (!strcasecmp(line, "X-AWC-Artwork-Size: 240")) {
+      thumbnail = true;
     } else if (!strncasecmp(line, "Content-Length:", 15)) {
       char* end = nullptr;
       const unsigned long size = strtoul(line + 15, &end, 10);
@@ -195,7 +199,8 @@ struct PsramJsonAllocator : ArduinoJson::Allocator {
 };
 
 constexpr char artworkPrefix[] = "/api/artwork/";
-constexpr size_t artRouteSize = sizeof(artworkPrefix) + 64 + sizeof("?size=160");
+constexpr size_t originalArtRouteSize = sizeof(artworkPrefix) + 64;
+constexpr size_t artRouteSize = originalArtRouteSize + sizeof(artworkQuery) - 1;
 
 void readArtworkRoute(const uint8_t* data, size_t size, char (&route)[artRouteSize]) {
   route[0] = '\0';
@@ -215,7 +220,7 @@ void readArtworkRoute(const uint8_t* data, size_t size, char (&route)[artRouteSi
   if (strncmp(path, artworkPrefix, prefixLength)) return;
   const char* id = path + prefixLength;
   if (strlen(id) != 64 || !hexId(id)) return;
-  snprintf(route, sizeof(route), "%s?size=160", path);
+  snprintf(route, sizeof(route), "%s%s", path, artworkQuery);
 }
 
 uint32_t pngWord(const uint8_t* p) {
@@ -250,10 +255,11 @@ bool imageSize(const uint8_t* data, size_t size, bool album, unsigned& width, un
   return false;
 }
 
-uint32_t decode(M5Canvas& canvas, const uint8_t* data, size_t size, bool album) {
+uint32_t decode(M5Canvas& canvas, const uint8_t* data, size_t size, bool album,
+                unsigned maxDimension) {
   unsigned width = 0, height = 0;
   if (!imageSize(data, size, album, width, height) || !width || !height ||
-      width > 512 || height > 512) return 0;
+      width > maxDimension || height > maxDimension) return 0;
   const float scale = float(side) / std::max(width, height);
   const unsigned fittedWidth = std::max(1u, unsigned(width * scale + 0.5f));
   const unsigned fittedHeight = std::max(1u, unsigned(height * scale + 0.5f));
@@ -267,23 +273,31 @@ uint32_t decode(M5Canvas& canvas, const uint8_t* data, size_t size, bool album) 
 
 enum class ImageResult { shown, unavailable, deferred };
 
-ImageResult showImage(const char* route, bool album, bool cacheReady, M5Canvas& canvas,
-                      uint8_t* data, ArtworkControl& control, uint32_t revision,
-                      uint32_t& lastDownload, bool cacheOnly = false) {
-  if (!hasHeadroom() || control.revision.load() != revision) return ImageResult::deferred;
+constexpr size_t cachePathSize = sizeof(cacheDir) + 69;
+
+bool imageCachePath(const char* route, bool album, char (&path)[cachePathSize]) {
   unsigned char digest[32];
   if (mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(route),
-                         strlen(route), digest, 0)) return ImageResult::unavailable;
-  char path[sizeof(cacheDir) + 69];
+                         strlen(route), digest, 0)) return false;
   const int prefix = snprintf(path, sizeof(path), "%s/", cacheDir);
   for (size_t i = 0; i < sizeof(digest); ++i)
     snprintf(path + prefix + 2 * i, 3, "%02x", unsigned(digest[i]));
   strcpy(path + prefix + 64, album ? ".jpg" : ".png");
+  return true;
+}
+
+ImageResult showImage(const char* route, bool album, bool cacheReady, M5Canvas& canvas,
+                      uint8_t* data, ArtworkControl& control, uint32_t revision,
+                      uint32_t& lastDownload, bool cacheOnly = false) {
+  if (!hasHeadroom() || control.revision.load() != revision) return ImageResult::deferred;
+  char path[cachePathSize];
+  if (!imageCachePath(route, album, path)) return ImageResult::unavailable;
 
   const uint32_t started = millis();
+  const unsigned maxDimension = album ? side : 512;
   size_t size = cacheReady ? readCache(path, data) : 0;
-  uint32_t bounds = size ? decode(canvas, data, size, album) : 0;
-  const bool hit = bounds != 0;
+  uint32_t bounds = size ? decode(canvas, data, size, album, maxDimension) : 0;
+  bool hit = bounds != 0;
   if (!hit) {
     if (cacheOnly || !canContinue(control, revision) ||
         millis() - lastDownload < 3000 || !hasHeadroom()) return ImageResult::deferred;
@@ -291,7 +305,26 @@ ImageResult showImage(const char* route, bool album, bool cacheReady, M5Canvas& 
     size = fetch(route, data, imageLimit, control, revision);
     if (!canContinue(control, revision)) return ImageResult::deferred;
     if (size && !hasHeadroom()) return ImageResult::deferred;
-    bounds = size ? decode(canvas, data, size, album) : 0;
+    bounds = size ? decode(canvas, data, size, album, maxDimension) : 0;
+    if (!bounds && album) {
+      // Older servers may ignore the query and return the original. Download
+      // through its own URL and retain the existing byte and decoder limits.
+      char original[originalArtRouteSize];
+      memcpy(original, route, sizeof(original) - 1);
+      original[sizeof(original) - 1] = '\0';
+      if (!imageCachePath(original, true, path)) return ImageResult::unavailable;
+      if (!canContinue(control, revision) || !hasHeadroom()) return ImageResult::deferred;
+      size = cacheReady ? readCache(path, data) : 0;
+      bounds = size ? decode(canvas, data, size, true, 512) : 0;
+      hit = bounds != 0;
+      if (!hit) {
+        lastDownload = millis();
+        size = fetch(original, data, imageLimit, control, revision);
+        if (!canContinue(control, revision) || (size && !hasHeadroom()))
+          return ImageResult::deferred;
+        bounds = size ? decode(canvas, data, size, true, 512) : 0;
+      }
+    }
     if (!bounds) {
       diagnostics(album ? "album unavailable" : "logo unavailable", size, started);
       return ImageResult::unavailable;
