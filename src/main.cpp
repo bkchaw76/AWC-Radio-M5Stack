@@ -16,6 +16,7 @@
 #include "NowPlaying.h"
 #include "Core2SpeakerPcm.h"
 #include "SingaporeMetadata.h"
+#include "VolumeOverlay.h"
 
 static uint32_t pcmWriteUs=0;
 static uint32_t pcmDelivered=0;
@@ -166,7 +167,10 @@ static bool switchOutput(PlaybackOutput next);
 static bool saveOutput(PlaybackOutput output);
 static void pausePcm();
 static void resumePcm();
-static int volumePercent=100;
+static int volumePercent=volumeUi::maxLevel;
+static volumeUi::Preference volumePreference;
+static constexpr char volumeKey[]="volumePercent";
+static std::atomic<uint32_t> volumeNotice{volumeUi::hidden};
 static int heldButton=-1;
 static uint32_t holdStart=0,lastVolumeStep=0,lastTouchPoll=0;
 static bool touchGesture=false;
@@ -330,6 +334,7 @@ static MetadataPlaybackGate nowPlayingPlaybackGate(unsigned station, bool openin
 
 static void stationDisplayTask(void*){
  M5Canvas logo(&M5.Display);
+ VolumeOverlay volumeOverlay;
  unsigned logoStation=MAX_STATIONS, shownRevision=0;
  bool redraw=false;
  TickType_t lastWake=xTaskGetTickCount();
@@ -339,15 +344,23 @@ static void stationDisplayTask(void*){
      const TickType_t frameTicks=pdMS_TO_TICKS(spectrumFrameInterval);
      const TickType_t elapsed=xTaskGetTickCount()-lastWake;
      wait=elapsed<frameTicks?frameTicks-elapsed:1;
+   }else{
+     const uint32_t state=volumeNotice.load(std::memory_order_relaxed);
+     if(state!=volumeUi::hidden){
+       const TickType_t expiry=std::max<TickType_t>(1,pdMS_TO_TICKS(volumeUi::timeLeft(state,millis())));
+       if(expiry<wait)wait=expiry;
+     }
    }
    ulTaskNotifyTake(pdTRUE,wait);
    lastWake=xTaskGetTickCount();
+   bool pageRepainted=false;
    unsigned station=logoRequest.load();
    const unsigned grantRevision=displayRevision.load();
    if(station!=MAX_STATIONS && logoDone.load()!=station){
      if(requestedStation.load()==station){
        if(!setupPage.load() && !nowPlayingPage.load() && shownRevision!=grantRevision){
          drawStationName(station);
+         pageRepainted=true;
          shownRevision=grantRevision;
        }
        logoStation=loadStationLogo(logo,stationCount ? stationUrls[station] : DEFAULT_URL,
@@ -355,6 +368,7 @@ static void stationDisplayTask(void*){
        if(!setupPage.load() && !nowPlayingPage.load() && displayRevision.load()==grantRevision &&
           logoStation==station && requestedStation.load()==station){
          showStationLogo(logo);
+         pageRepainted=true;
          shownRevision=grantRevision;
        }
        redraw=true;
@@ -373,11 +387,23 @@ static void stationDisplayTask(void*){
      if(showingSetup)drawSetup();
      else if(logoStation==station)showStationLogo(logo);
      else drawStationName(station);
+     pageRepainted=true;
    }
    const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
+   const bool redrawNowPlaying=redraw || shownRevision!=revision;
    serviceNowPlaying(request,stationCount ? stationUrls[station] : DEFAULT_URL,
                      name ? name : "",logoStation==station ? &logo : nullptr,
-                     nowPlaying,redraw || shownRevision!=revision);
+                     nowPlaying,redrawNowPlaying);
+   if(request.current()){
+     uint32_t state=volumeNotice.load(std::memory_order_relaxed);
+     if(state!=volumeUi::hidden && !volumeUi::timeLeft(state,millis())){
+       if(volumeNotice.compare_exchange_strong(state,volumeUi::hidden,std::memory_order_relaxed))
+         state=volumeUi::hidden;
+     }
+     M5Canvas* backdrop=!nowPlaying && !showingSetup && logoStation==station ? &logo : nullptr;
+     volumeOverlay.update(showingSetup?volumeUi::hidden:volumeUi::levelOf(state),backdrop,
+                          TFT_BLACK,pageRepainted || (nowPlaying && redrawNowPlaying));
+   }
    redraw=false;
    shownRevision=revision;
  }
@@ -403,11 +429,25 @@ static int readVolumeButton(){
  if(M5.BtnB.isPressed() || M5.Touch.getCount()>0) return 0;
  return -1;
 }
+static void saveVolumeIfIdle(uint32_t now){
+ const unsigned level=volumePercent;
+ if(!volumePreference.due(level,now,M5.BtnA.isPressed() || M5.BtnC.isPressed()))return;
+ Preferences p;
+ bool saved=false;
+ if(p.begin("awc-radio",false)){
+   saved=p.getUChar(volumeKey,0xff)==level ||
+         p.putUChar(volumeKey,static_cast<uint8_t>(level))==sizeof(uint8_t);
+   p.end();
+ }
+ volumePreference.finished(level,now,saved);
+ if(!saved)Serial.println("[VOLUME] could not save setting");
+}
 static void serviceVolume(){
  uint32_t now=millis();
  if(now-lastTouchPoll<20) return;
  lastTouchPoll=now;
  M5.update();
+ saveVolumeIfIdle(now);
  if(M5.BtnB.wasHold()){
    if(setupPage.load()){
      nowPlayingPage.store(resumeNowPlaying);
@@ -417,6 +457,7 @@ static void serviceVolume(){
      nowPlayingPage.store(false);
      setupChoice.store(playbackOutput.load());
      setupStatus.store(SetupStatus::None);
+     volumeNotice.store(volumeUi::hidden,std::memory_order_relaxed);
      setupPage.store(true);
    }
    touchGesture=false;
@@ -459,6 +500,12 @@ static void serviceVolume(){
    else a2dpPtr->setVolume(volumePercent/100.0f);
    Serial.printf("[VOLUME] %d%%\n",volumePercent);
  }
+ volumePreference.adjusted(now);
+ const uint32_t previous=volumeNotice.exchange(volumeUi::notice(volumePercent,now),
+                                               std::memory_order_relaxed);
+ // Now Playing picks up the notice at its next spectrum frame.
+ if(logoWorker && !nowPlayingPage.load() && volumeUi::levelOf(previous)!=unsigned(volumePercent))
+   xTaskNotifyGive(logoWorker);
 }
 struct MediaSnapshot {
  esp_a2d_audio_state_t state;
@@ -777,7 +824,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.38 - AAC-LC 128kbps - Core2 Unicode glyph lookup");
+ Serial.println("AudioTools AAC 03.1.39 - AAC-LC 128kbps - Core2 volume persistence and overlay");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -800,8 +847,9 @@ void setup(){
  Preferences p;
  p.begin("awc-radio",true);
  String ssid=p.getString("ssid",""),password=p.getString("password","");
- const auto savedOutput=p.getUChar("audioOutput",0)==static_cast<uint8_t>(PlaybackOutput::Speaker)
-                        ?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
+ const auto savedOutput=p.getUChar("audioOutput",0)==static_cast<uint8_t>(PlaybackOutput::Speaker)                         ?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
+ volumePercent=volumeUi::restoredLevel(p.getUChar(volumeKey,volumeUi::maxLevel));
+ volumePreference.saved=volumePercent;
  p.end();
  if(ssid.isEmpty()){Serial.println("No saved WiFi");return;}
  mem("before WiFi");
@@ -864,7 +912,7 @@ void setup(){
    const auto fallback=savedOutput==PlaybackOutput::Bluetooth?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
    switchOutput(fallback);
  }
- Serial.println("[VOLUME] 100% - hold A/C to adjust");
+ Serial.printf("[VOLUME] %d%% - hold A/C to adjust\n",volumePercent);
  if(!resetCodec()){Serial.println("[AAC] decoder init failed");return;}
  // A saved speaker output can already want the stream. Keep the HTTP task
  // idle until the logo worker is published, so it cannot skip the first logo.
