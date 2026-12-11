@@ -6,6 +6,7 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
 #include "AudioTools.h"
 #include "AudioTools/Communication/AudioHttp.h"
 #include "AudioTools/AudioCodecs/CodecAACHelix.h"
@@ -519,7 +520,8 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.26 - AAC-LC 128kbps - Core2 UDP metadata experiment");
+ Serial.println("AudioTools AAC 03.1.27 - AAC-LC 128kbps - Core2 Bluetooth heap diagnostics");
+ Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
  auto m5cfg=M5.config();
@@ -574,8 +576,9 @@ void setup(){
  url.setConnectionClose(true);
  a2dp.source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
  mem("before A2DP begin");
- if(!a2dp.begin(cfg)){Serial.println("[A2DP] begin failed");return;}
+ const bool a2dpStarted=a2dp.begin(cfg);
  mem("after A2DP begin");
+ if(!a2dpStarted){Serial.println("[A2DP] begin failed");return;}
  WiFi.setSleep(true);
  Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
  urlPtr=&url;
