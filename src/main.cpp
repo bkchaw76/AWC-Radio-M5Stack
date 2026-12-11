@@ -696,7 +696,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.31 - AAC-LC 128kbps - Core2 shared PCM buffer");
+ Serial.println("AudioTools AAC 03.1.32 - AAC-LC 128kbps - Core2 startup station logo");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -776,15 +776,19 @@ void setup(){
  }
  Serial.println("[VOLUME] 100% - hold A/C to adjust");
  if(!resetCodec()){Serial.println("[AAC] decoder init failed");return;}
+ // A saved speaker output can already want the stream. Keep the HTTP task
+ // idle until the logo worker is published, so it cannot skip the first logo.
+ const bool startupWantsNetwork=netWanted.load();
+ netWanted.store(false);
  if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){Serial.println("[NET] task creation failed");return;}
- ready=true;
  lastLogMs=millis();
  mem("after network task");
- if(xTaskCreatePinnedToCore(stationDisplayTask,"awc-logo",6144,nullptr,1,&logoWorker,0)==pdPASS){
- }else{
+ if(xTaskCreatePinnedToCore(stationDisplayTask,"awc-logo",6144,nullptr,1,&logoWorker,0)!=pdPASS){
    logoWorker=nullptr;
    Serial.println("[LOGO] task unavailable; displaying station names");
  }
+ netWanted.store(startupWantsNetwork,std::memory_order_release);
+ ready=true;
 }
 void loop(){
  if(!ready){delay(100);return;}
