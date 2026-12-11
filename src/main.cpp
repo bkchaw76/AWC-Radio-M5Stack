@@ -435,13 +435,37 @@ struct MediaSnapshot {
  esp_a2d_audio_state_t state;
  uint32_t tsMs;
  uint32_t sequence;
+ uint32_t connectionGeneration;
+ uint32_t startedGeneration;
+ bool connected;
 };
 static portMUX_TYPE mediaMux=portMUX_INITIALIZER_UNLOCKED;
-static MediaSnapshot media={ESP_A2D_AUDIO_STATE_STOPPED,0,0};
-static void onA2dpAudioState(esp_a2d_audio_state_t state,void*){
- uint32_t now=millis();
+static MediaSnapshot media={ESP_A2D_AUDIO_STATE_STOPPED,0,0,0,0,false};
+static void onA2dpConnectionState(esp_a2d_connection_state_t state){
+ const bool connected=state==ESP_A2D_CONNECTION_STATE_CONNECTED;
+ const uint32_t now=millis();
  portENTER_CRITICAL(&mediaMux);
- media.state=state;media.tsMs=now;++media.sequence;
+ if(connected || media.connected){
+   // A CONNECTED event opens a generation. Link and audio events arrive
+   // in order on the same Bluetooth task.
+   media.connected=connected;
+   if(connected)++media.connectionGeneration;
+   media.state=ESP_A2D_AUDIO_STATE_STOPPED;
+   media.startedGeneration=0;
+   media.tsMs=now;
+   ++media.sequence;
+ }
+ portEXIT_CRITICAL(&mediaMux);
+}
+static void onA2dpAudioState(esp_a2d_audio_state_t state,void*){
+ const uint32_t now=millis();
+ portENTER_CRITICAL(&mediaMux);
+ if(media.connected){
+   media.state=state;
+   media.startedGeneration=state==ESP_A2D_AUDIO_STATE_STARTED?media.connectionGeneration:0;
+   media.tsMs=now;
+   ++media.sequence;
+ }
  portEXIT_CRITICAL(&mediaMux);
 }
 static MediaSnapshot readMedia(){
@@ -449,6 +473,10 @@ static MediaSnapshot readMedia(){
  MediaSnapshot snap=media;
  portEXIT_CRITICAL(&mediaMux);
  return snap;
+}
+static bool mediaStarted(const MediaSnapshot& snap,uint32_t generation){
+ return snap.connected && snap.state==ESP_A2D_AUDIO_STATE_STARTED &&
+        snap.connectionGeneration==generation && snap.startedGeneration==generation;
 }
 static bool btWasConnected=false;
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
@@ -462,14 +490,14 @@ static const char* mediaName(esp_a2d_audio_state_t state){
  default: return "UNKNOWN";
  }
 }
-static esp_a2d_audio_state_t sampleMedia(){
+static MediaSnapshot sampleMedia(){
  auto snap=readMedia();
  static uint32_t previous=UINT32_MAX;
  if(previous!=snap.sequence){
    previous=snap.sequence;
    Serial.printf("[%u] [A2DP] media=%s event=%u observed=%u\n",(unsigned)snap.tsMs,mediaName(snap.state),(unsigned)snap.sequence,(unsigned)millis());
  }
- return snap.state;
+ return snap;
 }
 static void mem(const char* stage){
  Serial.printf("[%s] internal free=%u int_min=%u largest=%u PSRAM free=%u largest=%u\n",stage,
@@ -624,6 +652,7 @@ static bool startBluetooth(){
  cfg.wait_for_connection=false;
  cfg.auto_reconnect=true;
  cfg.tx_write_timeout_ms=1000;
+ audio_tools::awc_a2dp_connection_observer=onA2dpConnectionState;
  a2dpPtr->source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
  mem("before A2DP begin");
  bluetoothStarted=a2dpPtr->begin(cfg);
@@ -696,7 +725,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.34 - AAC-LC 128kbps - Core2 speaker loudness");
+ Serial.println("AudioTools AAC 03.1.35 - AAC-LC 128kbps - Core2 Bluetooth media gate");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -795,9 +824,9 @@ void setup(){
 void loop(){
  if(!ready){delay(100);return;}
  serviceVolume();
- sampleMedia();
+ const auto link=sampleMedia();
  const bool usingBluetooth=playbackOutput.load()==PlaybackOutput::Bluetooth;
- const bool btConnected=bluetoothStarted && a2dpPtr->isConnected();
+ const bool btConnected=bluetoothStarted && link.connected;
  if(usingBluetooth && btConnected!=btWasConnected){
    btWasConnected=btConnected;
    Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
@@ -825,9 +854,14 @@ void loop(){
    }
  }
  const bool outputReady=usingBluetooth?btConnected:speakerPcm.active();
- if(boundary.load() && (stationPcmPaused || !outputReady || stationBoundary.load() || nt.load()==boundaryAt.load())){
-   if(stationPcmPaused || stationBoundary.load() || !outputReady)
-     nt.store(boundaryAt.load(),std::memory_order_release);
+ // A2DP transport can start with an empty PCM ring. Leave netWanted tied
+ // to the connection so HTTP can fill the AAC ring while media starts.
+ const bool decodeReady=usingBluetooth?btConnected && mediaStarted(link,link.connectionGeneration):outputReady;
+ const bool hasBoundary=boundary.load(std::memory_order_acquire);
+ const bool discardEndedSession=stationPcmPaused || stationBoundary.load() || !decodeReady;
+ if(hasBoundary && (discardEndedSession || nt.load()==boundaryAt.load())){
+   // The producer holds the new session behind boundary until reset succeeds.
+   if(discardEndedSession)nt.store(boundaryAt.load(),std::memory_order_release);
    if(resetCodec()){
      stationBoundary=false;
      recoveryPrefill=true;
@@ -845,10 +879,10 @@ void loop(){
    stationPcmPaused=false;
    resumePcm();
  }
- if(!stationPcmPaused && outputReady && codecStarted && (!recoveryPrefill || boundary.load())){
+ if(!stationPcmPaused && decodeReady && codecStarted && (!recoveryPrefill || boundary.load())){
    uint32_t t=nt.load(std::memory_order_relaxed);
    uint32_t available=nh.load(std::memory_order_acquire)-t;
-   if(available){
+   if(available && (!usingBluetooth || mediaStarted(readMedia(),link.connectionGeneration))){
      uint8_t chunk[384];
      uint32_t n=min(available,(uint32_t)sizeof(chunk));
      uint32_t pos=t&(NET_CAP-1),first=min(n,NET_CAP-pos);
@@ -863,18 +897,18 @@ void loop(){
      nt.store(t+n,std::memory_order_release);bytesCopied+=n;
      uint32_t elapsed=millis()-start;
      if(elapsed>maxCopyMs)maxCopyMs=elapsed;
-     if(elapsed>=200 && usingBluetooth && readMedia().state==ESP_A2D_AUDIO_STATE_STARTED)++microStalls;
+     if(elapsed>=200 && usingBluetooth && mediaStarted(readMedia(),link.connectionGeneration))++microStalls;
    }
  }
  streamActive=netOnline.load();recoveries=netRecoveries.load();
- auto mediaState=sampleMedia();
- const bool playing=outputReady && (!usingBluetooth || mediaState==ESP_A2D_AUDIO_STATE_STARTED)
+ const auto mediaNow=sampleMedia();
+ const bool playing=outputReady && (!usingBluetooth || mediaStarted(mediaNow,link.connectionGeneration))
                     && streamActive && !stationPcmPaused && !boundary.load() && !recoveryPrefill;
  saveLastStation(playing);
  uint32_t now=millis();
  sampleDisplayAudio(playing,now);
  if(now-lastLogMs>=5000){
-   Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaState),(unsigned)recoveries,(unsigned)now);
+   Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaNow.state),(unsigned)recoveries,(unsigned)now);
    Serial.printf("[NET] rx=%u B/s fill=%u/%u boundary=%d stack_free=%u\n",(unsigned)((uint64_t)netBytes.exchange(0)*1000/(now-lastLogMs)),(unsigned)netFill(),(unsigned)NET_CAP,(int)boundary.load(),(unsigned)stackFree.load());
    Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
    auto pcm=audio_tools::awc_pcm_snapshot();

@@ -189,6 +189,21 @@ s = replace_once(s, '            LOGD("a2dp_stream_source_sound_data: %d -> %d",
 p.write_text(s)
 print("AWC: shared PSRAM PCM buffer and exclusive readers")
 
+# Observe transport changes alongside the existing TX connection callback.
+# Do not replace AudioTools' callback or change the A2DP start policy.
+s = p.read_text()
+s = replace_once(s, "static std::atomic<bool> is_a2dp_active{false};", """static std::atomic<bool> is_a2dp_active{false};
+static void (*awc_a2dp_connection_observer)(esp_a2d_connection_state_t) = nullptr;""")
+s = replace_once(s, """        static void a2dp_state_callback(esp_a2d_connection_state_t state, void *caller){
+            TRACED();
+            A2DPStream *self = (A2DPStream*)caller;""", """        static void a2dp_state_callback(esp_a2d_connection_state_t state, void *caller){
+            TRACED();
+            A2DPStream *self = (A2DPStream*)caller;
+            if (self->config.mode == TX_MODE && awc_a2dp_connection_observer)
+                awc_a2dp_connection_observer(state);""")
+p.write_text(s)
+print("AWC: TX connection events feed the decoder media gate")
+
 # Bluetooth-only radio does not need hardware RTC initialization or clock sync.
 # Remove the references at compile time so unused libc time code can be collected.
 matches = list(root.glob("*/src/M5Unified.inl"))
