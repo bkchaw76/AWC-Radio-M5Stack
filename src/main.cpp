@@ -7,6 +7,7 @@
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <esp_wifi.h>
 #include "AudioTools.h"
 #include "AudioTools/Communication/AudioHttp.h"
 #include "AudioTools/AudioCodecs/CodecAACHelix.h"
@@ -374,6 +375,29 @@ static esp_a2d_audio_state_t sampleMedia(){
  }
  return snap.state;
 }
+static void disableWifiModemSleep(const char* stage){
+ WiFi.setSleep(false);
+ wifi_ps_type_t mode;
+ esp_err_t readStatus=esp_wifi_get_ps(&mode);
+ // Arduino can skip the driver update when its cached setting is already off.
+ if(readStatus==ESP_OK && mode!=WIFI_PS_NONE){
+   const esp_err_t setStatus=esp_wifi_set_ps(WIFI_PS_NONE);
+   if(setStatus!=ESP_OK)Serial.printf("[WIFI] %s: disabling modem sleep failed (%s)\n",stage,esp_err_to_name(setStatus));
+   readStatus=esp_wifi_get_ps(&mode);
+ }
+ if(readStatus!=ESP_OK){
+   Serial.printf("[WIFI] %s: power-save mode unavailable (%s)\n",stage,esp_err_to_name(readStatus));
+   return;
+ }
+ const char* name="unknown";
+ switch(mode){
+ case WIFI_PS_NONE: name="WIFI_PS_NONE"; break;
+ case WIFI_PS_MIN_MODEM: name="WIFI_PS_MIN_MODEM"; break;
+ case WIFI_PS_MAX_MODEM: name="WIFI_PS_MAX_MODEM"; break;
+ }
+ Serial.printf("[WIFI] %s: power-save mode=%s (%d)\n",stage,name,(int)mode);
+}
+
 static void mem(const char* stage){
  Serial.printf("[%s] internal free=%u int_min=%u largest=%u PSRAM free=%u largest=%u\n",stage,
  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
@@ -522,7 +546,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.28 - AAC-LC 128kbps - Core2 256 KiB PSRAM buffer");
+ Serial.println("AudioTools AAC 03.1.29 - AAC-LC 128kbps - Core2 Wi-Fi modem sleep test");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -540,13 +564,18 @@ void setup(){
  p.end();
  if(ssid.isEmpty()){Serial.println("No saved WiFi");return;}
  mem("before WiFi");
+ WiFi.setSleep(false);
+ WiFi.onEvent([](WiFiEvent_t){
+   static bool hadIp=false;
+   disableWifiModemSleep(hadIp?"reconnection":"initial connection");
+   hadIp=true;
+ },ARDUINO_EVENT_WIFI_STA_GOT_IP);
  WiFi.mode(WIFI_STA);
  WiFi.begin(ssid.c_str(),password.c_str());
  uint32_t start=millis();
  while(WiFi.status()!=WL_CONNECTED && millis()-start<20000)delay(200);
  if(WiFi.status()!=WL_CONNECTED){Serial.println("WiFi failed");return;}
- WiFi.setSleep(true);
- mem("WiFi connected (modem sleep enabled)");
+ mem("WiFi connected");
  loadStationCatalog();
  restoreStation();
  drawStationName(requestedStation.load());
@@ -587,7 +616,7 @@ void setup(){
  const bool a2dpStarted=a2dp.begin(cfg);
  mem("after A2DP begin");
  if(!a2dpStarted){Serial.println("[A2DP] begin failed");return;}
- WiFi.setSleep(true);
+ disableWifiModemSleep("after A2DP startup");
  Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
  urlPtr=&url;
  aacPtr=&aac;
