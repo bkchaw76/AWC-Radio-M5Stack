@@ -5,6 +5,7 @@
 #include <atomic>
 #include <esp_heap_caps.h>
 #include "AudioTools/Communication/A2DPStream.h"
+#include "Core2SpeakerDsp.h"
 
 class Core2SpeakerPcm {
  public:
@@ -12,6 +13,8 @@ class Core2SpeakerPcm {
     unsigned queued;
     uint32_t underruns;
     uint32_t enqueueFailures;
+    uint32_t sourceRailFrames;
+    uint32_t limitedFrames;
   };
 
   // Lifecycle methods run on the decode task with both PCM readers paused.
@@ -65,6 +68,7 @@ class Core2SpeakerPcm {
       if (!flush()) return false;
     }
     sampleRate_ = rate;
+    dsp_.reset(rate);
     audio_tools::awc_pcm_resume(audio_tools::AwcPcmReader::Speaker);
     return true;
   }
@@ -88,7 +92,9 @@ class Core2SpeakerPcm {
   Diagnostics snapshot() {
     return {static_cast<unsigned>(M5.Speaker.isPlaying(channel)),
             underruns_.exchange(0, std::memory_order_relaxed),
-            enqueueFailures_.exchange(0, std::memory_order_relaxed)};
+            enqueueFailures_.exchange(0, std::memory_order_relaxed),
+            sourceRailFrames_.exchange(0, std::memory_order_relaxed),
+            limitedFrames_.exchange(0, std::memory_order_relaxed)};
   }
 
  private:
@@ -108,7 +114,9 @@ class Core2SpeakerPcm {
   bool priming_ = true;
   size_t block_ = 0;
   unsigned sampleRate_ = 0;
+  Core2SpeakerDsp dsp_;
   std::atomic<uint32_t> underruns_{0}, enqueueFailures_{0};
+  std::atomic<uint32_t> sourceRailFrames_{0}, limitedFrames_{0};
 
   void resetBlocks() {
     // Called after end() joins the mixer. Cancelled requests may have no callback.
@@ -158,6 +166,8 @@ class Core2SpeakerPcm {
 
     int16_t stereo[framesPerRead * 2];
     auto& block = blocks_[block_];
+    uint32_t sourceRailFrames = 0;
+    uint32_t limitedFrames = 0;
     // The only reader holds the claim and the complete stereo block was
     // available before the first read. No reset can occur between reads.
     for (size_t i = 0; i < framesPerBlock; i += framesPerRead) {
@@ -167,10 +177,15 @@ class Core2SpeakerPcm {
         return;
       }
       for (size_t j = 0; j < framesPerRead; ++j) {
-        const int32_t sum = static_cast<int32_t>(stereo[2*j]) + stereo[2*j+1];
-        block.samples[i+j] = sum / 2;
+        const int16_t left = stereo[2*j];
+        const int16_t right = stereo[2*j+1];
+        sourceRailFrames += left == INT16_MIN || left == INT16_MAX ||
+                            right == INT16_MIN || right == INT16_MAX;
+        block.samples[i+j] = dsp_.process(left, right, limitedFrames);
       }
     }
+    if (sourceRailFrames) sourceRailFrames_.fetch_add(sourceRailFrames, std::memory_order_relaxed);
+    if (limitedFrames) limitedFrames_.fetch_add(limitedFrames, std::memory_order_relaxed);
     busy_[block_].store(true, std::memory_order_release);
     if (!M5.Speaker.playRaw(block.samples, framesPerBlock, sampleRate_, false, 1, channel)) {
       busy_[block_].store(false, std::memory_order_release);

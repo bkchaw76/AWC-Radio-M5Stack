@@ -696,7 +696,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.32 - AAC-LC 128kbps - Core2 startup station logo");
+ Serial.println("AudioTools AAC 03.1.33 - AAC-LC 128kbps - Core2 speaker gain");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -709,6 +709,9 @@ void setup(){
  // Keep the Core2 pins and amplifier callback from M5Unified. Limit DMA
  // memory so the built-in speaker can run with an initialized BT stack.
  auto speakerConfig=M5.Speaker.config();
+ // M5Unified sums dual-mono samples. A magnification of 8 gives near-unity
+ // digital gain at full volume with this Core2 output configuration.
+ speakerConfig.magnification=8;
  speakerConfig.dma_buf_len=128;
  speakerConfig.dma_buf_count=4;
  M5.Speaker.config(speakerConfig);
@@ -881,8 +884,10 @@ void loop(){
    if(!usingBluetooth){
      const auto speaker=speakerPcm.snapshot();
      if(speaker.underruns || speaker.enqueueFailures)uiStableSince=0;
-     Serial.printf("[SPEAKER] queued_blocks=%u/2 underruns=%u enqueue_failures=%u\n",
-                   speaker.queued,(unsigned)speaker.underruns,(unsigned)speaker.enqueueFailures);
+     Serial.printf("[SPEAKER] queued_blocks=%u/2 underruns=%u enqueue_failures=%u "
+                   "source_rail_frames=%u limited_frames=%u\n",
+                   speaker.queued,(unsigned)speaker.underruns,(unsigned)speaker.enqueueFailures,
+                   (unsigned)speaker.sourceRailFrames,(unsigned)speaker.limitedFrames);
    }
    Serial.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u output_us=%u non_output_us=%u\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs,(unsigned)pcmOutputUs,(unsigned)(decodeUs>=pcmOutputUs?decodeUs-pcmOutputUs:0));
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;
