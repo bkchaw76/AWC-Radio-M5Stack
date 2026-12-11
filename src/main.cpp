@@ -385,9 +385,11 @@ static void mem(const char* stage){
 }
 // Single producer HTTP task, single consumer decoder. One pending session
 // boundary at a time; reconnect can open before old compressed data drains.
-static constexpr uint32_t NET_CAP=65536;
+static constexpr uint32_t NET_CAP=262144;
 static constexpr uint32_t RECOVERY_PREFILL=32768;
-static bool recoveryPrefill=false; // decoder task only
+static_assert(NET_CAP && !(NET_CAP & (NET_CAP-1)), "AAC ring capacity must be a power of two");
+static_assert(RECOVERY_PREFILL <= NET_CAP, "AAC prefill must fit in the ring");
+static bool recoveryPrefill=true; // startup and recovery prefill, decoder task only
 static uint8_t* netData=nullptr;
 static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
 static std::atomic<bool> netWanted{false},netOnline{false},boundary{false},stationBoundary{false};
@@ -520,7 +522,7 @@ static bool resetCodec(){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.27 - AAC-LC 128kbps - Core2 Bluetooth heap diagnostics");
+ Serial.println("AudioTools AAC 03.1.28 - AAC-LC 128kbps - Core2 256 KiB PSRAM buffer");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -570,8 +572,14 @@ void setup(){
  static EncodedAudioStream decoder((Print*)&pcm,&aac);
  mem("after decoder constructor");
  netData=(uint8_t*)heap_caps_malloc(NET_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
- if(!netData || !esp_ptr_external_ram(netData)){Serial.println("[NET] PSRAM allocation failed");return;}
- Serial.println("[NET] PSRAM verified: 65536 bytes");
+ if(!netData || !esp_ptr_external_ram(netData) || !esp_ptr_external_ram(netData+NET_CAP-1)){
+   heap_caps_free(netData);
+   netData=nullptr;
+   Serial.println("[NET] PSRAM allocation failed");
+   return;
+ }
+ Serial.printf("[NET] PSRAM verified: %u bytes; PSRAM free=%u bytes\n",
+               (unsigned)NET_CAP,(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
  url.setPowerSave(true);
  url.setConnectionClose(true);
  a2dp.source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
