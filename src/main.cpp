@@ -776,7 +776,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.36 - AAC-LC 128kbps - Core2 Singapore playback metadata");
+ Serial.println("AudioTools AAC 03.1.37 - AAC-LC 128kbps - Core2 Now Playing row updates");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");

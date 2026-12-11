@@ -27,6 +27,13 @@ constexpr int metadataLeft = 140;
 constexpr int metadataTop = 38;
 constexpr int metadataBottom = 132;
 constexpr int metadataWidth = 176;
+constexpr int metadataPanelWidth = screenWidth - metadataLeft;
+constexpr int titleY = 79;
+constexpr int artistY = 100;
+constexpr int songRowHeight = 20;
+// The second station line can extend into the first pixels of the title row.
+constexpr int stationOverlapHeight = 4;
+constexpr size_t metadataRowBytes = metadataPanelWidth * sizeof(uint16_t);
 // Keep the original horizontal spectrum geometry.
 constexpr int spectrumLeft = 12;
 constexpr int spectrumTop = artworkTop + artworkSide;
@@ -84,6 +91,13 @@ struct MetadataWorkspace {
   }
 };
 
+struct MetadataTiming {
+  uint32_t drawUs = 0;
+  uint32_t lcdUs = 0;
+  uint32_t totalUs = 0;
+  unsigned pixels = 0;
+};
+
 struct View {
   M5Canvas frame{&M5.Display};
   SpectrumFrame capture;
@@ -103,6 +117,10 @@ struct View {
   bool hasMetadata = false;
   bool positionedText = false;
   bool visible = false;
+  char paintedTitle[sizeof(title)] = {};
+  char paintedArtist[sizeof(artist)] = {};
+  uint8_t stationUnderTitle[stationOverlapHeight][metadataRowBytes];
+  MetadataTiming pendingTiming;
 };
 
 bool allocateSprite(M5Canvas& sprite, int width, int height) {
@@ -379,38 +397,66 @@ const char* drawLine(M5Canvas& canvas, const lgfx::IFont& font, const char* text
   return text;
 }
 
-void pushRegion(View& view, const NowPlayingRequest& request, int x, int y, int width, int height) {
+void pushRegion(View& view, const NowPlayingRequest& request, int x, int y, int width, int height,
+                MetadataTiming* timing = nullptr) {
   if (!request.current()) return;
   auto& display = M5.Display;
   const int bottom = y + height;
   // Bound each LCD transaction and yield to the audio network task on core 0.
   for (; y < bottom && request.current(); y += 32) {
-    display.setClipRect(x, y, width, std::min(32, bottom - y));
+    const int rows = std::min(32, bottom - y);
+    const uint32_t started = timing ? micros() : 0;
+    display.setClipRect(x, y, width, rows);
     view.frame.pushSprite(0, 0);
     display.waitDMA();
+    if (timing) {
+      timing->lcdUs += micros() - started;
+      timing->pixels += unsigned(rows * width);
+    }
     delay(1);
   }
   display.clearClipRect();
 }
 
-void drawMetadata(View& view, const char* stationName) {
+const MetadataFonts* metadataFonts() {
   static const MetadataFonts* fonts = []() -> MetadataFonts* {
     void* storage = heap_caps_malloc(sizeof(MetadataFonts), psramCaps);
     return storage ? new (storage) MetadataFonts : nullptr;
   }();
+  return fonts;
+}
+
+const MixedFont& metadataFont(bool station) {
   static const MixedFont fallback{};
-  const auto& stationFont = fonts ? fonts->station : fallback;
-  const auto& songFont = fonts ? fonts->song : fallback;
+  const auto* fonts = metadataFonts();
+  return fonts ? (station ? fonts->station : fonts->song) : fallback;
+}
+
+// The backing sprite is a contiguous, unrotated RGB565 buffer. Preserve
+// station pixels intersecting the title instead of rasterizing the station again.
+void copyStationOverlap(View& view, bool save) {
+  auto* pixels = static_cast<uint8_t*>(view.frame.getBuffer());
+  for (int i = 0; i < stationOverlapHeight; ++i) {
+    auto* row = pixels + ((titleY + i) * screenWidth + metadataLeft) * sizeof(uint16_t);
+    if (save) memcpy(view.stationUnderTitle[i], row, metadataRowBytes);
+    else memcpy(row, view.stationUnderTitle[i], metadataRowBytes);
+  }
+}
+
+void drawMetadata(View& view, const char* stationName) {
+  const auto& stationFont = metadataFont(true);
+  const auto& songFont = metadataFont(false);
   view.frame.setClipRect(metadataLeft, metadataTop, screenWidth - metadataLeft,
                          metadataBottom - metadataTop);
   view.frame.fillRect(metadataLeft, metadataTop, screenWidth - metadataLeft,
                       metadataBottom - metadataTop, background);
   const char* rest = drawLine(view.frame, stationFont, stationName, metadataLeft, 40, TFT_WHITE, true);
   if (*rest) drawLine(view.frame, stationFont, rest, metadataLeft, 59, TFT_WHITE);
-  if (view.hasMetadata) {
-    if (*view.title) drawLine(view.frame, songFont, view.title, metadataLeft, 79, TFT_WHITE);
-    if (*view.artist) drawLine(view.frame, songFont, view.artist, metadataLeft, 100, TFT_LIGHTGREY);
-  }
+  copyStationOverlap(view, true);
+  strlcpy(view.paintedTitle, view.hasMetadata ? view.title : "", sizeof(view.paintedTitle));
+  strlcpy(view.paintedArtist, view.hasMetadata ? view.artist : "", sizeof(view.paintedArtist));
+  if (*view.paintedTitle) drawLine(view.frame, songFont, view.paintedTitle, metadataLeft, titleY, TFT_WHITE);
+  if (*view.paintedArtist) drawLine(view.frame, songFont, view.paintedArtist, metadataLeft, artistY, TFT_LIGHTGREY);
   view.frame.clearClipRect();
 }
 
@@ -499,14 +545,65 @@ void serviceSpectrum(View& view, const NowPlayingRequest& request, bool redraw) 
   display.endWrite();
 }
 
+void repaintSongRow(View& view, const NowPlayingRequest& request, const char* text,
+                    int y, uint16_t color, MetadataTiming& timing) {
+  const uint32_t started = micros();
+  view.frame.setClipRect(metadataLeft, y, metadataPanelWidth, songRowHeight);
+  view.frame.fillRect(metadataLeft, y, metadataPanelWidth, songRowHeight, background);
+  if (y == titleY) copyStationOverlap(view, false);
+  if (*text) drawLine(view.frame, metadataFont(false), text, metadataLeft, y, color);
+  view.frame.clearClipRect();
+  timing.drawUs += micros() - started;
+  pushRegion(view, request, metadataLeft, y, metadataPanelWidth, songRowHeight, &timing);
+}
+
+void repaintMetadata(View& view, const NowPlayingRequest& request) {
+  const char* title = view.hasMetadata ? view.title : "";
+  const char* artist = view.hasMetadata ? view.artist : "";
+  const bool titleChanged = strcmp(title, view.paintedTitle) != 0;
+  const bool artistChanged = strcmp(artist, view.paintedArtist) != 0;
+  if ((!titleChanged && !artistChanged) || !request.current()) return;
+
+  const uint32_t started = micros();
+  MetadataTiming timing;
+  if (titleChanged) {
+    repaintSongRow(view, request, title, titleY, TFT_WHITE, timing);
+    strlcpy(view.paintedTitle, title, sizeof(view.paintedTitle));
+  }
+  // The first row's transfer and clip are finished. Use the ordinary
+  // refresh gate before painting the second row if the spectrum is due.
+  if (titleChanged && artistChanged) serviceSpectrum(view, request, false);
+  if (artistChanged && request.current()) {
+    repaintSongRow(view, request, artist, artistY, TFT_LIGHTGREY, timing);
+    strlcpy(view.paintedArtist, artist, sizeof(view.paintedArtist));
+  }
+
+  if (request.current()) {
+    timing.totalUs = micros() - started;
+    view.pendingTiming = timing;
+  }
+}
+
+void reportMetadataTiming(View& view) {
+  auto& timing = view.pendingTiming;
+  if (!timing.pixels || Serial.availableForWrite() < 96) return;
+  char line[96];
+  const int count = snprintf(line, sizeof(line), "[NOW DRAW] rows=%u draw_us=%u lcd_us=%u total_us=%u px=%u\n",
+      timing.pixels / (metadataPanelWidth * songRowHeight), unsigned(timing.drawUs),
+      unsigned(timing.lcdUs), unsigned(timing.totalUs), timing.pixels);
+  if (count > 0 && count < int(sizeof(line)) && Serial.availableForWrite() >= count) {
+    Serial.write(reinterpret_cast<const uint8_t*>(line), size_t(count));
+    timing.pixels = 0;
+  }
+}
+
 bool setText(char (&text)[512], const char* value) {
   if (!strncmp(text, value, sizeof(text) - 1)) return false;
   strlcpy(text, value, sizeof(text));
   return true;
 }
 
-void pollMetadata(View& view, const NowPlayingRequest& request, const char* streamUrl,
-                  const char* stationName) {
+void pollMetadata(View& view, const NowPlayingRequest& request, const char* streamUrl) {
   const uint32_t started = millis();
   view.nextPoll = started + 6000;
   const char* originalPath = streamUrl + sizeof(serverPrefix) - 1;
@@ -556,9 +653,7 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
   if (!view.hasMetadata || titleChanged || artistChanged) {
     view.hasMetadata = true;
     logFetch("metadata", "updated", response.size, started);
-    drawMetadata(view, stationName);
-    pushRegion(view, request, metadataLeft, metadataTop, screenWidth - metadataLeft,
-               metadataBottom - metadataTop);
+    repaintMetadata(view, request);
   }
 }
 
@@ -788,14 +883,13 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     redraw = true;
   }
   serviceSpectrum(*view, request, redraw);
+  if (!redraw) reportMetadataTiming(*view);
   if (redraw) {
     render(*view, request, stationName, logo);
   } else {
 #if AWC_UDP_METADATA
     if (metadataChanged && request.current()) {
-      drawMetadata(*view, stationName);
-      pushRegion(*view, request, metadataLeft, metadataTop, screenWidth - metadataLeft,
-                 metadataBottom - metadataTop);
+      repaintMetadata(*view, request);
     }
 #endif
   }
@@ -819,7 +913,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
         return;
       }
     }
-    pollMetadata(*view, request, streamUrl, stationName);
+    pollMetadata(*view, request, streamUrl);
   }
 #endif
 }
