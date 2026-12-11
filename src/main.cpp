@@ -696,7 +696,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.33 - AAC-LC 128kbps - Core2 speaker gain");
+ Serial.println("AudioTools AAC 03.1.34 - AAC-LC 128kbps - Core2 speaker loudness");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -709,9 +709,8 @@ void setup(){
  // Keep the Core2 pins and amplifier callback from M5Unified. Limit DMA
  // memory so the built-in speaker can run with an initialized BT stack.
  auto speakerConfig=M5.Speaker.config();
- // M5Unified sums dual-mono samples. A magnification of 8 gives near-unity
- // digital gain at full volume with this Core2 output configuration.
- speakerConfig.magnification=8;
+ // Use the same downstream gain the speaker limiter budgets for.
+ speakerConfig.magnification=Core2SpeakerDsp::mixerMagnification;
  speakerConfig.dma_buf_len=128;
  speakerConfig.dma_buf_count=4;
  M5.Speaker.config(speakerConfig);

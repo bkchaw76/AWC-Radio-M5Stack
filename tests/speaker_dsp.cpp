@@ -23,6 +23,7 @@ static double measureGain(unsigned sampleRate, unsigned frequency) {
 }
 
 int main() {
+  static_assert(Core2SpeakerDsp::i2sPeakLimit < INT16_MAX, "Reserve I2S headroom");
   const unsigned rates[] = {22050, 32000, 44100, 48000};
   for (unsigned rate : rates) {
     assert(measureGain(rate, 50) < 0.30);
@@ -40,9 +41,11 @@ int main() {
     for (unsigned i = 0; i < rate; ++i) {
       const int16_t sample = i < rate / 2 ? INT16_MAX : INT16_MIN;
       const int16_t output = dsp.process(sample, sample, limited);
-      assert(output <= 28672 && output >= -28672);
-      if (i == 0) assert(output > 24576);
-      if (i == rate / 2) assert(output < -24576);
+      const int magnitude = std::abs(int(output));
+      assert(magnitude <= Core2SpeakerDsp::pcmPeakLimit);
+      assert(magnitude * Core2SpeakerDsp::mixerMagnification <= 8 * Core2SpeakerDsp::i2sPeakLimit);
+      if (i == 0) assert(output > 0 && limited == 1);
+      if (i == rate / 2) assert(output < 0);
       if (i == rate - 1) assert(std::abs(int(output)) <= 1);
     }
     assert(limited > 0);
