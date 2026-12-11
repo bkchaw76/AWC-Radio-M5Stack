@@ -281,7 +281,7 @@ print(f"AWC: Helix O3 pragma applied to {len(sources)} C sources")
 # callback. Accepted input includes lookahead; the unconsumed frame buffer
 # includes both the current frame and that lookahead.
 common, = (helix[0] / "src").rglob("CommonHelix.h")
-decoder, = (helix[0] / "src").rglob("HelixAAC.h")
+decoder, = (helix[0] / "src").rglob("AACDecoderHelix.h")
 s = common.read_text(encoding="latin-1")
 s = replace_once(s, "    frame_counter = 0;", "    frame_counter = 0;\n    awc_input_bytes = 0;")
 s = replace_once(s, "  bool active = false;", """  uint32_t awc_input_bytes = 0;
