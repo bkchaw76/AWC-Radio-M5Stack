@@ -860,7 +860,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.40 - AAC-LC 128kbps - Core2 optional UDP album artwork");
+ Serial.println("AudioTools AAC 03.1.41 - AAC-LC 128kbps - Core2 optional UDP album artwork");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");

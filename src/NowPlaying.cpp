@@ -950,6 +950,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
                                             view->positionedText);
   albumImage = album.image();
   if (!redraw && artworkChanged && request.current()) {
+    const uint32_t regionStart = micros();
     view->frame.fillRect(artworkLeft, artworkTop, artworkSide, artworkSide, background);
     drawArtwork(*view, logo, albumImage);
     for (int row = 0; row < artworkSide && request.current(); row += 32) {
@@ -957,6 +958,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
                  std::min(32, artworkSide - row));
       serviceSpectrum(*view, request, false);
     }
+    if (albumImage && request.current()) album.displayed(micros() - regionStart);
   }
 #endif
   if (redraw) {

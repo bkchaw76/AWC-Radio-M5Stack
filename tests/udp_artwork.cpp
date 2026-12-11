@@ -1,9 +1,28 @@
 #include "UdpArtwork.h"
 #include <assert.h>
+#include "ArtworkBudget.h"
 
 using namespace artworkUdp;
 
 int main() {
+  albumArtwork::Budget budget;
+  const uint32_t start = 0xffffff00u;
+  for (unsigned i = 0; i < 3; ++i)
+    assert(!budget.ready(start + i * 200, 11200, 5000, 2992));
+  assert(budget.ready(start + 600, 11200, 5000, 2992));
+  assert(!budget.ready(start + 800, 11200, 5000, 356));
+  for (unsigned i = 1; i <= 4; ++i)
+    assert(budget.ready(start + 800 + i * 200, 11200, 5000, 356) == (i == 4));
+  assert(!budget.ready(start + 1800, 10239, 5000, 356));
+  assert(!budget.ready(start + 2000, 11200, 4095, 356));
+  assert(!budget.ready(start + 2200, 11200, 5000, 356));
+  assert(!budget.ready(start + 2210, 11200, 5000, 356));
+  assert(!budget.ready(start + 2400, 11200, 5000, 356));
+  assert(!budget.ready(start + 2600, 11200, 5000, 356));
+  assert(!budget.ready(start + 3200, 11200, 5000, 356));
+  budget.reset();
+  assert(!budget.ready(start + 3400, 11200, 5000, 356));
+
   assert(newer(1, 0xffffffffu) && !newer(2, 2) && !newer(8, 9));
   const uint8_t blank[idSize] = {};
   uint8_t id[idSize] = {42};
