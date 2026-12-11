@@ -1,7 +1,7 @@
-name: AudioTools AAC 03.1.29 Wi-Fi modem sleep disabled
+name: AudioTools AAC 03.1.28 256 KiB PSRAM buffer
 on:
   push:
-    branches: [test/audiotools-aac-03129-wifi-no-sleep]
+    branches: [test/audiotools-aac-03128-psram-buffer]
   workflow_dispatch:
 jobs:
   build:
@@ -29,11 +29,11 @@ jobs:
           cp "$boot_app" "$build/boot_app0.bin"
           python "$esptool" --chip esp32 image_info "$build/bootloader.bin"
           python "$esptool" --chip esp32 image_info "$build/firmware.bin"
-          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.29-UDP-Metadata-Test-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
+          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.28-UDP-Metadata-Test-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
           python - <<'PY'
           from pathlib import Path
           p = Path('.pio/build/m5stack-core2')
-          data = (p / 'AWC-Radio-Core2-03.1.29-UDP-Metadata-Test-Full.bin').read_bytes()
+          data = (p / 'AWC-Radio-Core2-03.1.28-UDP-Metadata-Test-Full.bin').read_bytes()
           assert data[0x1000] == 0xe9 and data[0x10000] == 0xe9
           for offset, name in [(0x8000, 'partitions.bin'), (0xe000, 'boot_app0.bin'), (0x10000, 'firmware.bin')]:
               source = (p / name).read_bytes()
@@ -43,15 +43,15 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: AWC-Radio-Core2-03.1.29-UDP-Metadata-Test-Full
+          name: AWC-Radio-Core2-03.1.28-UDP-Metadata-Test-Full
           include-hidden-files: true
           if-no-files-found: error
           path: |
-            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.29-UDP-Metadata-Test-Full.bin
+            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.28-UDP-Metadata-Test-Full.bin
             Inter-OFL.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: audiotools-aac-03.1.29-udp-metadata-test
+          name: audiotools-aac-03.1.28-udp-metadata-test
           include-hidden-files: true
           if-no-files-found: error
           path: |
@@ -84,7 +84,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: firmware-symbols-03.1.29
+          name: firmware-symbols-03.1.28
           include-hidden-files: true
           path: |
             .pio/build/**/*.map
