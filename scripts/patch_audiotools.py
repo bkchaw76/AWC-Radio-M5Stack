@@ -68,6 +68,8 @@ s = replace_once(s, "                result_len = a2dp_buffer.readArray((uint8_t
                 uint32_t fill=a2dp_buffer.available();
                 result_len = a2dp_buffer.readArray((uint8_t*)data, len);
                 uint32_t elapsed=millis()-started;
+                if (result_len > 0)
+                    awc_pcm_played.store(awc_pcm_note_pull(result_len), std::memory_order_release);
                 portENTER_CRITICAL(&awc_pcm_mux);
                 ++awc_pcm.calls;
                 if(fill<awc_pcm.min_fill) awc_pcm.min_fill=fill;
@@ -189,6 +191,22 @@ s = replace_once(s, '            LOGD("a2dp_stream_source_sound_data: %d -> %d",
 p.write_text(s)
 print("AWC: shared PSRAM PCM buffer and exclusive readers")
 
+# Observe real PCM at the existing reader boundary. Counters wrap modulo 2^32.
+# Only the selected reader advances the pull cursor, and clears hold its lease.
+s = p.read_text()
+s = replace_once(s, "static std::atomic<uint32_t> awc_pcm_owner{0};", """static std::atomic<uint32_t> awc_pcm_owner{0};
+static uint32_t awc_pcm_pulled = 0, awc_pcm_cut = 0;
+static std::atomic<uint32_t> awc_pcm_played{0};
+static inline uint32_t awc_pcm_note_pull(size_t count) {
+    return awc_pcm_pulled += count;
+}
+static inline void awc_pcm_discard_ring() {
+    awc_pcm_note_pull(a2dp_buffer.available());
+    ++awc_pcm_cut;
+}""")
+p.write_text(s)
+print("AWC: playback byte cursor for positioned metadata")
+
 # Observe transport changes alongside the existing TX connection callback.
 # Do not replace AudioTools' callback or change the A2DP start policy.
 s = p.read_text()
@@ -258,3 +276,27 @@ for p in sources:
     if not s.startswith(marker):
         p.write_text(marker + s, encoding="latin-1")
 print(f"AWC: Helix O3 pragma applied to {len(sources)} C sources")
+
+# Record the first compressed byte of each successful AAC frame before its PCM
+# callback. Accepted input includes lookahead; the unconsumed frame buffer
+# includes both the current frame and that lookahead.
+common, = (helix[0] / "src").rglob("CommonHelix.h")
+decoder, = (helix[0] / "src").rglob("HelixAAC.h")
+s = common.read_text(encoding="latin-1")
+s = replace_once(s, "    frame_counter = 0;", "    frame_counter = 0;\n    awc_input_bytes = 0;")
+s = replace_once(s, "  bool active = false;", """  uint32_t awc_input_bytes = 0;
+  uint32_t awc_frame_offset() { return awc_input_bytes - decodableBytes(); }
+  bool active = false;""")
+s = replace_once(s, "      result += frame_buffer.writeArray(data + result, in_size - result);", """      const size_t appended = frame_buffer.writeArray(data + result, in_size - result);
+      awc_input_bytes += appended;
+      result += appended;""")
+common.write_text(s, encoding="latin-1")
+s = decoder.read_text(encoding="latin-1")
+s = replace_once(s, "namespace libhelix {", "extern void awcAacFramePosition(uint32_t offset);\n\nnamespace libhelix {")
+s = replace_once(s, "      provideResult(info);", """      if (info.outputSamps > 0) {
+        const int prefix = findSynchWord();
+        ::awcAacFramePosition(awc_frame_offset() + (prefix > 0 ? prefix : 0));
+      }
+      provideResult(info);""")
+decoder.write_text(s, encoding="latin-1")
+print("AWC: Helix frame position observer applied")

@@ -7,6 +7,8 @@
 #define AWC_UDP_METADATA 0
 #endif
 
+class SingaporeMetadata;
+
 void prepareNowPlayingMetadata();
 
 constexpr uint32_t spectrumFrameInterval = 33;
@@ -29,6 +31,7 @@ struct NowPlayingRequest {
   const std::atomic<unsigned>& selection;
   unsigned station;
   MetadataPlaybackGate (*playbackGate)(unsigned station, bool opening);
+  SingaporeMetadata* singaporeMetadata;
 
   bool currentStation() const { return stationRevision.load() == stationGeneration && selection.load() == station; }
   bool current() const { return revision.load() == generation && currentStation(); }

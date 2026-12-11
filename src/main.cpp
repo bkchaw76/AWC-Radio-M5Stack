@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <atomic>
+#include <new>
 #include <soc/soc_memory_layout.h>
 #include <WiFi.h>
 #include <M5Unified.h>
@@ -14,9 +15,14 @@
 #include "StationLogo.h"
 #include "NowPlaying.h"
 #include "Core2SpeakerPcm.h"
+#include "SingaporeMetadata.h"
 
 static uint32_t pcmWriteUs=0;
 static uint32_t pcmDelivered=0;
+static SingaporeMetadata* singaporeMetadata=nullptr;
+static bool decodeSingapore=false; // Decoder task only.
+static uint32_t pcmCut=0, aacSessionStart=0;
+static std::atomic<bool> singaporeLegacy{false};
 enum class PlaybackOutput : uint8_t { Bluetooth, Speaker };
 enum class SetupStatus : uint8_t { None, StartFailed, SaveFailed };
 static std::atomic<PlaybackOutput> playbackOutput{PlaybackOutput::Bluetooth};
@@ -29,6 +35,19 @@ static Core2SpeakerPcm speakerPcm;
 static std::atomic<bool> nowPlayingPage{false};
 static std::atomic<unsigned> displayRevision{0};
 static std::atomic<unsigned> stationRevision{0};
+
+void awcAacFramePosition(uint32_t offset){
+ if(decodeSingapore)
+   singaporeMetadata->frame(aacSessionStart+offset,stationRevision.load(),singaporeLegacy.load());
+}
+
+static void observePcmCut(){
+ const auto cut=audio_tools::awc_pcm_cut;
+ if(cut!=pcmCut){
+   pcmCut=cut;
+   if(singaporeMetadata)singaporeMetadata->discardPcm();
+ }
+}
 // The ring always contains signed 16-bit stereo frames in decoder order.
 class RadioPcmOutput : public Print, public AudioInfoSupport {
  public:
@@ -48,7 +67,11 @@ class RadioPcmOutput : public Print, public AudioInfoSupport {
                     rate_, channels_, internal ? "mono" : "stereo", info.bits_per_sample);
     }
     if (info.bits_per_sample != 16 || (info.channels != 1 && info.channels != 2)) return 0;
-    if (internal && !speakerPcm.prepareRate(info.sample_rate)) return 0;
+    if (internal) {
+      const bool ready = speakerPcm.prepareRate(info.sample_rate);
+      observePcmCut();
+      if (!ready) return 0;
+    }
     len -= len % (info.channels * sizeof(int16_t));
     if (info.channels == 2) {
       size_t consumed=0;
@@ -87,6 +110,7 @@ class RadioPcmOutput : public Print, public AudioInfoSupport {
     const uint32_t start = micros();
     const size_t n = internal ? speakerPcm.write(data, len) : output_.write(data, len);
     pcmWriteUs += micros()-start;
+    if (decodeSingapore && n) singaporeMetadata->wrotePcm(pcmDelivered);
     pcmDelivered += n;
     return n;
   }
@@ -150,6 +174,7 @@ static constexpr unsigned MAX_STATIONS=128;
 static char (*stationUrls)[512]=nullptr;
 static char* stationNames[MAX_STATIONS]={};
 static unsigned stationCount=0;
+static bool singaporeStation[MAX_STATIONS]={};
 static std::atomic<unsigned> requestedStation{0};
 static TaskHandle_t logoWorker=nullptr;
 static constexpr char DEFAULT_STATION_NAME[]="Emotion 98.3";
@@ -184,6 +209,9 @@ static void loadStationCatalog(){
        char* displayName=(char*)heap_caps_malloc(nameSize,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
        if(displayName)memcpy(displayName,name,nameSize);
        stationNames[stationCount]=displayName;
+       const char* category=item["category"];
+       singaporeStation[stationCount]=item["native_stream"]==true &&
+         category && strcmp(category,"Singapore Radio")==0;
        strlcpy(stationUrls[stationCount++],url.c_str(),512);
      }
    }
@@ -339,7 +367,8 @@ static void stationDisplayTask(void*){
    const bool showingSetup=setupPage.load();
    const bool nowPlaying=!showingSetup && nowPlayingPage.load();
    const NowPlayingRequest request{displayRevision,revision,stationRevision,stationGeneration,
-                                   requestedStation,station,nowPlayingPlaybackGate};
+                                   requestedStation,station,nowPlayingPlaybackGate,
+                                   singaporeStation[station]?singaporeMetadata:nullptr};
    if(!nowPlaying && shownRevision!=revision && request.current()){
      if(showingSetup)drawSetup();
      else if(logoStation==station)showStationLogo(logo);
@@ -555,6 +584,7 @@ static void sampleDisplayAudio(bool playing, uint32_t now){
 static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
+ bool sessionSingapore=false,sessionLegacy=false;
  uint32_t last=0,deadSince=0,retry=0,attempts=0;
  uint32_t lastWifiReconnect=millis()-10000;
  unsigned currentStation=requestedStation.load();
@@ -601,7 +631,23 @@ static void networkTask(void*){
      uint32_t started=millis();
      Serial.printf("[NET] attempt=%u station=%u start=%u\n",(unsigned)++attempts,stationCount?currentStation+1:0,(unsigned)started);
      mem("before HTTP open");
-     opened=urlPtr->begin(stationCount?stationUrls[currentStation]:DEFAULT_URL,"*/*");
+     const char* stream=stationCount?stationUrls[currentStation]:DEFAULT_URL;
+     sessionSingapore=singaporeMetadata && singaporeStation[currentStation];
+     if(sessionSingapore){
+       auto& request=singaporeMetadata->requestUrl;
+       snprintf(request,sizeof(request),"%s&awc_icy=1",stream);
+       stream=request;
+     }
+     opened=urlPtr->begin(stream,"*/*");
+     if(opened && sessionSingapore){
+       uint32_t interval=0;
+       const char* header=urlPtr->httpRequest().reply().get("X-AWC-ICY-Interval");
+       sessionLegacy=!header;
+       if(header && !SingaporeMetadata::parseInterval(header,interval))opened=false;
+       singaporeMetadata->open(interval);
+       Serial.printf("[SG TEXT] mode=%s interval=%u\n",
+                     !opened?"invalid":sessionLegacy?"legacy":"positioned",(unsigned)interval);
+     }
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
      Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
      mem("after HTTP open");
@@ -620,14 +666,17 @@ static void networkTask(void*){
    uint32_t h=nh.load(std::memory_order_relaxed),free=NET_CAP-(h-nt.load(std::memory_order_acquire));
    if(boundary.load() || free<sizeof(chunk)){last=now;deadPending=false;delay(5);continue;}
    int avail=urlPtr->available();
-   size_t n=avail>0?urlPtr->readBytes(chunk,min((size_t)avail,sizeof(chunk))):0;
+   const size_t wire=avail>0?urlPtr->readBytes(chunk,min((size_t)avail,sizeof(chunk))):0;
+   const size_t n=sessionSingapore?singaporeMetadata->strip(chunk,wire,h):wire;
    now=millis();
+   if(wire){last=now;deadPending=false;}
    if(n){
      uint32_t pos=h&(NET_CAP-1),first=min((uint32_t)n,NET_CAP-pos);
      memcpy(netData+pos,chunk,first);memcpy(netData,chunk+first,n-first);
-     nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);last=now;deadPending=false;
+     if(sessionSingapore)singaporeLegacy.store(sessionLegacy,std::memory_order_relaxed);
+     nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);
    }
-   bool dead=!n && !httpClientPtr->connected() && avail<=0;
+   bool dead=!wire && !httpClientPtr->connected() && avail<=0;
    if(dead){if(!deadPending){deadPending=true;deadSince=now;}}
    else deadPending=false;
    if((deadPending && now-deadSince>=500)||now-last>=5000||WiFi.status()!=WL_CONNECTED){
@@ -636,7 +685,7 @@ static void networkTask(void*){
      boundaryAt=nh.load();boundary=true;retry=millis()-500;
    }
    stackFree=uxTaskGetStackHighWaterMark(nullptr);
-   delay(n?1:5);
+   delay(wire?1:5);
  }
 }
 static bool resetCodec(){
@@ -667,7 +716,9 @@ static bool startBluetooth(){
 }
 static void pausePcm(){
  audio_tools::awc_pcm_pause();
+ audio_tools::awc_pcm_discard_ring();
  a2dpPtr->clear();
+ observePcmCut();
  uiStableSince=0;
 }
 static void resumePcm(){
@@ -725,7 +776,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.35 - AAC-LC 128kbps - Core2 Bluetooth media gate");
+ Serial.println("AudioTools AAC 03.1.36 - AAC-LC 128kbps - Core2 Singapore playback metadata");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -761,6 +812,13 @@ void setup(){
  WiFi.setSleep(true);
  mem("WiFi connected (modem sleep enabled)");
  loadStationCatalog();
+ for(unsigned i=0;i<stationCount;++i){
+   if(!singaporeStation[i])continue;
+   void* storage=heap_caps_malloc(sizeof(SingaporeMetadata),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+   if(storage)singaporeMetadata=new (storage) SingaporeMetadata;
+   else Serial.println("[SG TEXT] PSRAM allocation failed");
+   break;
+ }
  restoreStation();
  drawStationName(requestedStation.load());
  prepareNowPlayingMetadata();
@@ -863,6 +921,8 @@ void loop(){
    // The producer holds the new session behind boundary until reset succeeds.
    if(discardEndedSession)nt.store(boundaryAt.load(),std::memory_order_release);
    if(resetCodec()){
+     if(singaporeMetadata)singaporeMetadata->resetSession();
+     aacSessionStart=nt.load(std::memory_order_relaxed);
      stationBoundary=false;
      recoveryPrefill=true;
      Serial.println("[BUFFER] Waiting for 32768 bytes after recovery");
@@ -890,6 +950,7 @@ void loop(){
      uint32_t start=millis();
      uint32_t decodeStart=micros();
      pcmWriteUs=0;
+     decodeSingapore=singaporeMetadata && singaporeStation[requestedStation.load()];
      decodeAccepted+=decoderPtr->write(chunk,n);
      uint32_t cost=micros()-decodeStart;
      pcmOutputUs+=pcmWriteUs;
@@ -904,6 +965,8 @@ void loop(){
  const auto mediaNow=sampleMedia();
  const bool playing=outputReady && (!usingBluetooth || mediaStarted(mediaNow,link.connectionGeneration))
                     && streamActive && !stationPcmPaused && !boundary.load() && !recoveryPrefill;
+ if(singaporeMetadata && decodeReady && singaporeStation[requestedStation.load()])
+   singaporeMetadata->advance(audio_tools::awc_pcm_played.load(std::memory_order_acquire));
  saveLastStation(playing);
  uint32_t now=millis();
  sampleDisplayAudio(playing,now);

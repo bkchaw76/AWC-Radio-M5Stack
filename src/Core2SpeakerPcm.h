@@ -64,6 +64,7 @@ class Core2SpeakerPcm {
     if (sampleRate_ == rate) return true;
     audio_tools::awc_pcm_pause();
     if (sampleRate_) {
+      audio_tools::awc_pcm_discard_ring();
       audio_tools::a2dp_buffer.clear();
       if (!flush()) return false;
     }
@@ -106,7 +107,10 @@ class Core2SpeakerPcm {
   static constexpr size_t framesPerRead = 128;
   static_assert(framesPerBlock % framesPerRead == 0, "Use whole PCM reads");
 
-  struct Block { int16_t samples[framesPerBlock]; };
+  struct Block {
+    int16_t samples[framesPerBlock];
+    uint32_t endPosition;
+  };
   Block* blocks_ = nullptr;
   std::atomic<bool> busy_[blockCount]{{false}, {false}, {false}};
   TaskHandle_t feeder_ = nullptr;
@@ -130,6 +134,9 @@ class Core2SpeakerPcm {
     auto& self = *static_cast<Core2SpeakerPcm*>(arg);
     for (size_t i = 0; i < blockCount; ++i) {
       if (pcm == self.blocks_[i].samples) {
+        if (self.busy_[i].load(std::memory_order_acquire)) {
+          audio_tools::awc_pcm_played.store(self.blocks_[i].endPosition, std::memory_order_release);
+        }
         self.busy_[i].store(false, std::memory_order_release);
         if (self.feeder_) xTaskNotifyGive(self.feeder_);
         return;
@@ -171,7 +178,9 @@ class Core2SpeakerPcm {
     // The only reader holds the claim and the complete stereo block was
     // available before the first read. No reset can occur between reads.
     for (size_t i = 0; i < framesPerBlock; i += framesPerRead) {
-      if (ring.readArray(reinterpret_cast<uint8_t*>(stereo), sizeof(stereo)) != sizeof(stereo)) {
+      const size_t received = ring.readArray(reinterpret_cast<uint8_t*>(stereo), sizeof(stereo));
+      block.endPosition = audio_tools::awc_pcm_note_pull(received);
+      if (received != sizeof(stereo)) {
         priming_ = true;
         underruns_.fetch_add(1, std::memory_order_relaxed);
         return;

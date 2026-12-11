@@ -3,6 +3,7 @@
 #include "SpectrumAnalyzer.h"
 #include "SpectrumDisplay.h"
 #include "MetadataUdpPacket.h"
+#include "SingaporeMetadata.h"
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -100,6 +101,7 @@ struct View {
   char title[512] = {};
   char artist[512] = {};
   bool hasMetadata = false;
+  bool positionedText = false;
   bool visible = false;
 };
 
@@ -733,6 +735,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     view->stationGeneration = request.stationGeneration;
     view->title[0] = view->artist[0] = '\0';
     view->hasMetadata = false;
+    view->positionedText = false;
     memset(view->heights, 0, sizeof(view->heights));
     for (auto& bar : view->bars) bar.reset(0, millis());
     view->nextPoll = millis();
@@ -740,7 +743,32 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     redraw = true;
   }
 #if AWC_UDP_METADATA
-  const bool metadataChanged = serviceUdpMetadata(*view, request, stationName);
+  bool metadataChanged = false;
+  if (!request.singaporeMetadata) {
+    metadataChanged = serviceUdpMetadata(*view, request, stationName);
+  } else {
+    SingaporeText text{};
+    if (request.singaporeMetadata->snapshot(request.stationGeneration, text)) {
+      if (text.legacy) {
+        if (view->positionedText) {
+          view->title[0] = view->artist[0] = '\0';
+          view->hasMetadata = false;
+          view->positionedText = false;
+          metadataChanged = true;
+        }
+        metadataChanged = serviceUdpMetadata(*view, request, stationName) || metadataChanged;
+      } else {
+        if (!view->positionedText && udpMetadata) udpMetadata->active = false;
+        view->positionedText = true;
+        const bool titleChanged = updateUdpText(view->title,
+            reinterpret_cast<const uint8_t*>(text.title), strlen(text.title));
+        const bool artistChanged = updateUdpText(view->artist,
+            reinterpret_cast<const uint8_t*>(text.artist), strlen(text.artist));
+        metadataChanged = !view->hasMetadata || titleChanged || artistChanged;
+        view->hasMetadata = true;
+      }
+    }
+  }
 #endif
   if (!request.current()) return;
   if (!visible) {
