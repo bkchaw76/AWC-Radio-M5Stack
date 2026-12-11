@@ -26,8 +26,12 @@ static uint32_t pcmCut=0, aacSessionStart=0;
 static std::atomic<bool> singaporeLegacy{false};
 enum class PlaybackOutput : uint8_t { Bluetooth, Speaker };
 enum class SetupStatus : uint8_t { None, StartFailed, SaveFailed };
+enum class SetupItem : uint8_t { Bluetooth, Speaker, Artwork };
 static std::atomic<PlaybackOutput> playbackOutput{PlaybackOutput::Bluetooth};
-static std::atomic<PlaybackOutput> setupChoice{PlaybackOutput::Bluetooth};
+static std::atomic<SetupItem> setupChoice{SetupItem::Bluetooth};
+#if AWC_UDP_ARTWORK
+static std::atomic<bool> artworkEnabled{false};
+#endif
 static std::atomic<SetupStatus> setupStatus{SetupStatus::None};
 static std::atomic<bool> setupPage{false};
 static bool resumeNowPlaying=false;
@@ -313,13 +317,20 @@ static void drawSetup(){
  display.drawString("Audio output",display.width()/2,62);
  for(auto output : {PlaybackOutput::Bluetooth,PlaybackOutput::Speaker}){
    const int y=output==PlaybackOutput::Bluetooth?104:144;
-   if(output==selected)display.drawRoundRect(25,y-15,display.width()-50,30,5,TFT_WHITE);
+   if(static_cast<unsigned>(output)==static_cast<unsigned>(selected))display.drawRoundRect(25,y-15,display.width()-50,30,5,TFT_WHITE);
    display.drawString(outputName(output),display.width()/2,y);
    if(output==active)display.fillCircle(display.width()-43,y,4,TFT_WHITE);
  }
+#if AWC_UDP_ARTWORK
+ if(selected==SetupItem::Artwork)display.drawRoundRect(25,161,display.width()-50,28,5,TFT_WHITE);
+ display.drawString(artworkEnabled.load()?"Album artwork On":"Album artwork Off",display.width()/2,175);
+ constexpr int statusY=198;
+#else
+ constexpr int statusY=177;
+#endif
  display.setTextSize(1);
- if(status==SetupStatus::StartFailed)display.drawString("Could not start requested output",display.width()/2,177);
- if(status==SetupStatus::SaveFailed)display.drawString("Could not save output selection",display.width()/2,177);
+ if(status==SetupStatus::StartFailed)display.drawString("Could not start requested output",display.width()/2,statusY);
+ if(status==SetupStatus::SaveFailed)display.drawString("Could not save setting",display.width()/2,statusY);
  display.drawString("A/C Select   B Apply   Hold B Back",display.width()/2,212);
 }
 static void refreshSetup(){
@@ -382,7 +393,11 @@ static void stationDisplayTask(void*){
    const bool nowPlaying=!showingSetup && nowPlayingPage.load();
    const NowPlayingRequest request{displayRevision,revision,stationRevision,stationGeneration,
                                    requestedStation,station,nowPlayingPlaybackGate,
-                                   singaporeStation[station]?singaporeMetadata:nullptr};
+                                   singaporeStation[station]?singaporeMetadata:nullptr
+#if AWC_UDP_ARTWORK
+                                   ,artworkEnabled
+#endif
+                                   };
    if(!nowPlaying && shownRevision!=revision && request.current()){
      if(showingSetup)drawSetup();
      else if(logoStation==station)showStationLogo(logo);
@@ -455,7 +470,7 @@ static void serviceVolume(){
    }else{
      resumeNowPlaying=nowPlayingPage.load();
      nowPlayingPage.store(false);
-     setupChoice.store(playbackOutput.load());
+     setupChoice.store(static_cast<SetupItem>(playbackOutput.load()));
      setupStatus.store(SetupStatus::None);
      volumeNotice.store(volumeUi::hidden,std::memory_order_relaxed);
      setupPage.store(true);
@@ -467,11 +482,32 @@ static void serviceVolume(){
  }
  if(setupPage.load()){
    if(M5.BtnA.wasClicked() || M5.BtnC.wasClicked()){
-     setupChoice.store(M5.BtnA.wasClicked()?PlaybackOutput::Bluetooth:PlaybackOutput::Speaker);
+#if AWC_UDP_ARTWORK
+     const unsigned direction=M5.BtnA.wasClicked()?2:1;
+     setupChoice.store(static_cast<SetupItem>((static_cast<unsigned>(setupChoice.load())+direction)%3));
+#else
+     setupChoice.store(M5.BtnA.wasClicked()?SetupItem::Bluetooth:SetupItem::Speaker);
+#endif
      setupStatus.store(SetupStatus::None);
      refreshSetup();
    }else if(M5.BtnB.wasClicked()){
-     const auto next=setupChoice.load();
+     const auto selected=setupChoice.load();
+#if AWC_UDP_ARTWORK
+     if(selected==SetupItem::Artwork){
+       const bool enabled=!artworkEnabled.load();
+       artworkEnabled.store(enabled);
+       Preferences p;
+       bool saved=false;
+       if(p.begin("awc-radio",false)){
+         saved=p.getBool("albumArtwork",false)==enabled || p.putBool("albumArtwork",enabled)==1;
+         p.end();
+       }
+       setupStatus.store(saved?SetupStatus::None:SetupStatus::SaveFailed);
+       refreshSetup();
+       return;
+     }
+#endif
+     const auto next=static_cast<PlaybackOutput>(selected);
      if(!switchOutput(next))setupStatus.store(SetupStatus::StartFailed);
      else setupStatus.store(saveOutput(next)?SetupStatus::None:SetupStatus::SaveFailed);
      refreshSetup();
@@ -824,7 +860,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.39 - AAC-LC 128kbps - Core2 volume persistence and overlay");
+ Serial.println("AudioTools AAC 03.1.40 - AAC-LC 128kbps - Core2 optional UDP album artwork");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -850,6 +886,9 @@ void setup(){
  const auto savedOutput=p.getUChar("audioOutput",0)==static_cast<uint8_t>(PlaybackOutput::Speaker)                         ?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
  volumePercent=volumeUi::restoredLevel(p.getUChar(volumeKey,volumeUi::maxLevel));
  volumePreference.saved=volumePercent;
+#if AWC_UDP_ARTWORK
+ artworkEnabled.store(p.getBool("albumArtwork",false));
+#endif
  p.end();
  if(ssid.isEmpty()){Serial.println("No saved WiFi");return;}
  mem("before WiFi");

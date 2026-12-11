@@ -6,6 +6,9 @@
 #ifndef AWC_UDP_METADATA
 #define AWC_UDP_METADATA 0
 #endif
+#ifndef AWC_UDP_ARTWORK
+#define AWC_UDP_ARTWORK 0
+#endif
 
 class SingaporeMetadata;
 
@@ -32,6 +35,9 @@ struct NowPlayingRequest {
   unsigned station;
   MetadataPlaybackGate (*playbackGate)(unsigned station, bool opening);
   SingaporeMetadata* singaporeMetadata;
+#if AWC_UDP_ARTWORK
+  const std::atomic<bool>& artworkEnabled;
+#endif
 
   bool currentStation() const { return stationRevision.load() == stationGeneration && selection.load() == station; }
   bool current() const { return revision.load() == generation && currentStation(); }

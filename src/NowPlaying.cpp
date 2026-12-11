@@ -4,6 +4,7 @@
 #include "SpectrumDisplay.h"
 #include "MetadataUdpPacket.h"
 #include "SingaporeMetadata.h"
+#include "AlbumArtwork.h"
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -470,9 +471,11 @@ void drawSpectrum(View& view) {
   }
 }
 
-void render(View& view, const NowPlayingRequest& request, const char* stationName, M5Canvas* logo) {
-  if (!request.current()) return;
-  view.frame.fillScreen(background);
+void drawArtwork(View& view, M5Canvas* logo, M5Canvas* album) {
+  if (album) {
+    album->pushSprite(&view.frame, artworkLeft, artworkTop);
+    return;
+  }
   view.frame.fillRoundRect(artworkLeft, artworkTop, artworkSide, artworkSide, 8, panelColor);
   if (logo) {
     const float scale = float(artworkSide) / logo->width();
@@ -487,6 +490,13 @@ void render(View& view, const NowPlayingRequest& request, const char* stationNam
     view.frame.drawCircle(x, y, 13, blue);
     view.frame.fillCircle(x, y, 3, TFT_WHITE);
   }
+}
+
+void render(View& view, const NowPlayingRequest& request, const char* stationName,
+            M5Canvas* logo, M5Canvas* album) {
+  if (!request.current()) return;
+  view.frame.fillScreen(background);
+  drawArtwork(view, logo, album);
   drawMetadata(view, stationName);
   drawSpectrum(view);
   pushRegion(view, request, 0, 0, screenWidth, screenHeight);
@@ -782,6 +792,20 @@ bool serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char
 }
 #endif
 
+#if AWC_UDP_ARTWORK
+albumArtwork::Client album;
+
+struct SpectrumDuringArtwork {
+  View& view;
+  const NowPlayingRequest& request;
+};
+
+void artworkSpectrum(void* arg) {
+  auto& frame = *static_cast<SpectrumDuringArtwork*>(arg);
+  serviceSpectrum(frame.view, frame.request, false);
+}
+#endif
+
 int16_t readSample(const uint8_t* data) {
   return int16_t(uint16_t(data[0]) | (uint16_t(data[1]) << 8));
 }
@@ -893,6 +917,9 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   if (!request.current()) return;
   if (!visible) {
     view->visible = false;
+#if AWC_UDP_ARTWORK
+    album.cancel(!request.artworkEnabled.load());
+#endif
 #if AWC_UDP_METADATA
     reportSingaporeCues(*view, request);
 #endif
@@ -915,8 +942,25 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
 #if AWC_UDP_METADATA
   if (!redraw && !metadataChanged) reportSingaporeCues(*view, request);
 #endif
+  M5Canvas* albumImage = nullptr;
+#if AWC_UDP_ARTWORK
+  SpectrumDuringArtwork spectrum{*view, request};
+  const albumArtwork::Job artworkJob{request, redraw ? nullptr : artworkSpectrum, &spectrum};
+  const bool artworkChanged = album.update(artworkJob, stationName, view->title, view->artist,
+                                            view->positionedText);
+  albumImage = album.image();
+  if (!redraw && artworkChanged && request.current()) {
+    view->frame.fillRect(artworkLeft, artworkTop, artworkSide, artworkSide, background);
+    drawArtwork(*view, logo, albumImage);
+    for (int row = 0; row < artworkSide && request.current(); row += 32) {
+      pushRegion(*view, request, artworkLeft, artworkTop + row, artworkSide,
+                 std::min(32, artworkSide - row));
+      serviceSpectrum(*view, request, false);
+    }
+  }
+#endif
   if (redraw) {
-    render(*view, request, stationName, logo);
+    render(*view, request, stationName, logo, albumImage);
   } else {
 #if AWC_UDP_METADATA
     if (metadataChanged && request.current()) {
