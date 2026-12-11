@@ -24,18 +24,21 @@ static std::atomic<PlaybackOutput> setupChoice{PlaybackOutput::Bluetooth};
 static std::atomic<SetupStatus> setupStatus{SetupStatus::None};
 static std::atomic<bool> setupPage{false};
 static bool resumeNowPlaying=false;
+static bool stationPcmPaused=false;
 static Core2SpeakerPcm speakerPcm;
 static std::atomic<bool> nowPlayingPage{false};
 static std::atomic<unsigned> displayRevision{0};
 static std::atomic<unsigned> stationRevision{0};
-// Route decoded PCM from the decoder task to the selected destination.
-class RadioPcmOutput : public Print {
+// The ring always contains signed 16-bit stereo frames in decoder order.
+class RadioPcmOutput : public Print, public AudioInfoSupport {
  public:
-  RadioPcmOutput(A2DPStream& output, AACDecoderHelix& decoder)
-      : output_(output), decoder_(decoder) {}
+  explicit RadioPcmOutput(A2DPStream& output) : output_(output) {}
+  // Helix publishes format changes before writing the first frame in that format.
+  void setAudioInfo(AudioInfo info) override { info_ = info; }
+  AudioInfo audioInfo() override { return info_; }
   size_t write(uint8_t value) override { return write(&value, 1); }
   size_t write(const uint8_t* data, size_t len) override {
-    auto info = decoder_.audioInfo();
+    const auto info = info_;
     const bool internal = playbackOutput.load() == PlaybackOutput::Speaker;
     if (info.channels != channels_ || info.sample_rate != rate_ || internal != internal_) {
       channels_ = info.channels;
@@ -44,22 +47,14 @@ class RadioPcmOutput : public Print {
       Serial.printf("[PCM FORMAT] %d Hz, %d channels -> %s, %d bits\n",
                     rate_, channels_, internal ? "mono" : "stereo", info.bits_per_sample);
     }
-    if (internal) {
-      if (info.bits_per_sample != 16) return 0;
-      const uint32_t start = micros();
-      const size_t consumed = speakerPcm.write(data, len, info.channels, info.sample_rate);
-      pcmWriteUs += micros() - start;
-      pcmDelivered += consumed;
-      if (nowPlayingPage.load(std::memory_order_relaxed)) {
-        captureNowPlayingPcm(data, consumed, info.channels, info.sample_rate, displayRevision.load());
-      }
-      return consumed;
-    }
-    if (info.channels != 1 || info.bits_per_sample != 16) {
+    if (info.bits_per_sample != 16 || (info.channels != 1 && info.channels != 2)) return 0;
+    if (internal && !speakerPcm.prepareRate(info.sample_rate)) return 0;
+    len -= len % (info.channels * sizeof(int16_t));
+    if (info.channels == 2) {
       size_t consumed=0;
       while(consumed<len){
         size_t count=min(len-consumed,size_t(512));
-        size_t written=timedWrite(data+consumed,count);
+        size_t written=timedWrite(data+consumed,count,internal);
         consumed+=written;
         if(written!=count)break;
       }
@@ -78,7 +73,7 @@ class RadioPcmOutput : public Print {
         stereo[4*i] = stereo[4*i+2] = sample[0];
         stereo[4*i+1] = stereo[4*i+3] = sample[1];
       }
-      size_t written = timedWrite(stereo, samples * 4);
+      size_t written = timedWrite(stereo, samples * 4, internal);
       consumed += (written / 4) * 2;
       if (written != samples * 4) break;
     }
@@ -88,9 +83,15 @@ class RadioPcmOutput : public Print {
     return consumed;
   }
  private:
-  size_t timedWrite(const uint8_t* data,size_t len){uint32_t start=micros();size_t n=output_.write(data,len);pcmWriteUs+=micros()-start;pcmDelivered+=n;return n;}
+  size_t timedWrite(const uint8_t* data, size_t len, bool internal) {
+    const uint32_t start = micros();
+    const size_t n = internal ? speakerPcm.write(data, len) : output_.write(data, len);
+    pcmWriteUs += micros()-start;
+    pcmDelivered += n;
+    return n;
+  }
   A2DPStream& output_;
-  AACDecoderHelix& decoder_;
+  AudioInfo info_;
   int channels_ = 0, rate_ = 0;
   bool internal_ = false;
 };
@@ -139,6 +140,8 @@ static A2DPStream* a2dpPtr=nullptr;
 static bool bluetoothStarted=false;
 static bool switchOutput(PlaybackOutput next);
 static bool saveOutput(PlaybackOutput output);
+static void pausePcm();
+static void resumePcm();
 static int volumePercent=100;
 static int heldButton=-1;
 static uint32_t holdStart=0,lastVolumeStep=0,lastTouchPoll=0;
@@ -353,6 +356,9 @@ static void stationDisplayTask(void*){
 static void changeStation(int delta){
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
+ stationPcmPaused=true;
+ pausePcm();
+ if(speakerPcm.active() && !speakerPcm.flush())Serial.println("[SPEAKER] station flush restart failed");
  requestedStation.store(next);
  ++stationRevision;
  ++displayRevision;
@@ -513,8 +519,7 @@ static MetadataPlaybackGate nowPlayingPlaybackGate(unsigned station, bool openin
 static void sampleDisplayAudio(bool playing, uint32_t now){
  if(!nowPlayingPage.load() || !playing){uiStableSince=0;return;}
  if(now-uiSampleAt.load()<80)return;
- uiPcmFill=playbackOutput.load()==PlaybackOutput::Speaker
-     ?speakerPcm.queuedStereoBytes():a2dpPtr->buffer().available();
+ uiPcmFill=a2dpPtr->buffer().available();
  uiSampleAt=now;
  if(!uiStableSince.load())uiStableSince=now;
 }
@@ -631,16 +636,30 @@ static bool startBluetooth(){
  a2dpPtr->setVolume(volumePercent/100.0f);
  return true;
 }
+static void pausePcm(){
+ audio_tools::awc_pcm_pause();
+ a2dpPtr->clear();
+ uiStableSince=0;
+}
+static void resumePcm(){
+ if(stationPcmPaused)return;
+ if(playbackOutput.load()==PlaybackOutput::Speaker){
+   if(speakerPcm.active())audio_tools::awc_pcm_resume(audio_tools::AwcPcmReader::Speaker);
+ }else if(bluetoothStarted){
+   audio_tools::awc_pcm_resume(audio_tools::AwcPcmReader::Bluetooth);
+ }
+}
 static bool switchOutput(PlaybackOutput next){
  const auto current=playbackOutput.load();
  if(next==current && (next==PlaybackOutput::Speaker?speakerPcm.active():bluetoothStarted))
    return true;
+ pausePcm();
  if(next==PlaybackOutput::Speaker){
    if(!speakerPcm.begin(volumePercent)){
      Serial.println("[OUTPUT] Internal Speaker start failed");
+     resumePcm();
      return false;
    }
-   if(bluetoothStarted)a2dpPtr->clear();
  }else{
    // Release the speaker task and DMA before allocating Bluetooth on first use.
    const bool restoreSpeaker=speakerPcm.active();
@@ -649,9 +668,9 @@ static bool switchOutput(PlaybackOutput next){
      if(restoreSpeaker && !speakerPcm.begin(volumePercent))
        Serial.println("[OUTPUT] Could not restore Internal Speaker");
      netWanted=speakerPcm.active();
+     resumePcm();
      return false;
    }
-   a2dpPtr->clear();
    a2dpPtr->setVolume(volumePercent/100.0f);
  }
  playbackOutput.store(next);
@@ -661,6 +680,7 @@ static bool switchOutput(PlaybackOutput next){
  btDownSince=0;
  uiStableSince=0;
  netWanted=next==PlaybackOutput::Speaker || a2dpPtr->isConnected();
+ resumePcm();
  Serial.printf("[OUTPUT] %s\n",outputName(next));
  return true;
 }
@@ -676,7 +696,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.30 - AAC-LC 128kbps - Core2 audio output setup");
+ Serial.println("AudioTools AAC 03.1.31 - AAC-LC 128kbps - Core2 shared PCM buffer");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -725,7 +745,8 @@ void setup(){
  mem("after URLStream constructor");
  static AACDecoderHelix aac;
  mem("after Helix constructor");
- static RadioPcmOutput pcm(a2dp,aac);
+ static RadioPcmOutput pcm(a2dp);
+ aac.addNotifyAudioChange(pcm);
  static EncodedAudioStream decoder((Print*)&pcm,&aac);
  mem("after decoder constructor");
  netData=(uint8_t*)heap_caps_malloc(NET_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -744,6 +765,11 @@ void setup(){
  aacPtr=&aac;
  decoderPtr=&decoder;
  a2dpPtr=&a2dp;
+ if(!audio_tools::awc_pcm_init()){
+   Serial.println("[PCM] PSRAM allocation failed");
+   return;
+ }
+ Serial.printf("[PCM] Shared PSRAM ring capacity=%u bytes\n",(unsigned)a2dp.buffer().size());
  if(!switchOutput(savedOutput)){
    const auto fallback=savedOutput==PlaybackOutput::Bluetooth?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
    switchOutput(fallback);
@@ -772,9 +798,10 @@ void loop(){
    if(!btConnected){
      ++btLosses;btDownSince=millis();
      netWanted=false;
-     a2dpPtr->clear();
+     pausePcm();
    }else{
      netWanted=true;
+     resumePcm();
    }
  }
  // A successful connection arms recovery for this boot and clears the outage.
@@ -792,14 +819,10 @@ void loop(){
    }
  }
  const bool outputReady=usingBluetooth?btConnected:speakerPcm.active();
- if(boundary.load() && (!outputReady || stationBoundary.load() || nt.load()==boundaryAt.load())){
-   if(stationBoundary.load()){
+ if(boundary.load() && (stationPcmPaused || !outputReady || stationBoundary.load() || nt.load()==boundaryAt.load())){
+   if(stationPcmPaused || stationBoundary.load() || !outputReady)
      nt.store(boundaryAt.load(),std::memory_order_release);
-     if(usingBluetooth && bluetoothStarted)a2dpPtr->clear();
-   }
-   if(!outputReady)nt.store(boundaryAt.load(),std::memory_order_release);
    if(resetCodec()){
-     if(!usingBluetooth)speakerPcm.discardPartial();
      stationBoundary=false;
      recoveryPrefill=true;
      Serial.println("[BUFFER] Waiting for 32768 bytes after recovery");
@@ -811,7 +834,12 @@ void loop(){
    recoveryPrefill=false;
    Serial.printf("[BUFFER] Ready: %u bytes\n",(unsigned)netFill());
  }
- if(outputReady && codecStarted && (!recoveryPrefill || boundary.load())){
+ if(stationPcmPaused && outputReady && !boundary.load() && !recoveryPrefill &&
+    netOnline.load() && streamStation.load()==requestedStation.load()){
+   stationPcmPaused=false;
+   resumePcm();
+ }
+ if(!stationPcmPaused && outputReady && codecStarted && (!recoveryPrefill || boundary.load())){
    uint32_t t=nt.load(std::memory_order_relaxed);
    uint32_t available=nh.load(std::memory_order_acquire)-t;
    if(available){
@@ -835,7 +863,7 @@ void loop(){
  streamActive=netOnline.load();recoveries=netRecoveries.load();
  auto mediaState=sampleMedia();
  const bool playing=outputReady && (!usingBluetooth || mediaState==ESP_A2D_AUDIO_STATE_STARTED)
-                    && streamActive && !boundary.load() && !recoveryPrefill;
+                    && streamActive && !stationPcmPaused && !boundary.load() && !recoveryPrefill;
  saveLastStation(playing);
  uint32_t now=millis();
  sampleDisplayAudio(playing,now);
@@ -846,7 +874,12 @@ void loop(){
    auto pcm=audio_tools::awc_pcm_snapshot();
    if(usingBluetooth && (pcm.underruns || pcm.short_writes))uiStableSince=0;
    Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",(unsigned)a2dpPtr->buffer().available(),(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
-   if(!usingBluetooth)Serial.printf("[SPEAKER] queued=%u stereo-equivalent bytes\n",speakerPcm.queuedStereoBytes());
+   if(!usingBluetooth){
+     const auto speaker=speakerPcm.snapshot();
+     if(speaker.underruns || speaker.enqueueFailures)uiStableSince=0;
+     Serial.printf("[SPEAKER] queued_blocks=%u/2 underruns=%u enqueue_failures=%u\n",
+                   speaker.queued,(unsigned)speaker.underruns,(unsigned)speaker.enqueueFailures);
+   }
    Serial.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u output_us=%u non_output_us=%u\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs,(unsigned)pcmOutputUs,(unsigned)(decodeUs>=pcmOutputUs?decodeUs-pcmOutputUs:0));
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;mem("runtime");

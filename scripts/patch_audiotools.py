@@ -139,6 +139,56 @@ s = replace_once(s, """                // provide silence data
 p.write_text(s)
 print("AWC: nonblocking TX PCM callback with silence padding applied")
 
+# Keep one PSRAM PCM stream buffer and fence its two potential consumers.
+p = paths[0]
+s = p.read_text()
+s = replace_once(s, '#include "AudioToolsConfig.h"', '''#include "AudioToolsConfig.h"
+#include <atomic>
+#include <esp_heap_caps.h>''')
+s = replace_once(s, "static BufferRTOS<uint8_t>a2dp_buffer{0, A2DP_BUFFER_SIZE, portMAX_DELAY, portMAX_DELAY};", """class AwcPcmAllocator final : public Allocator {
+public:
+    void* allocate(size_t bytes) override {
+        return heap_caps_calloc(1, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+};
+static AwcPcmAllocator awc_pcm_allocator;
+static BufferRTOS<uint8_t> a2dp_buffer{
+    0, A2DP_BUFFER_SIZE, portMAX_DELAY, 0, awc_pcm_allocator};
+static_assert(A2DP_BUFFER_SIZE * A2DP_BUFFER_COUNT == 15360, "Keep the existing PCM capacity");
+static bool awc_pcm_init() {
+    return a2dp_buffer.resize(A2DP_BUFFER_SIZE * A2DP_BUFFER_COUNT);
+}
+
+enum class AwcPcmReader : uint32_t { None, Bluetooth, Speaker };
+static constexpr uint32_t awc_pcm_busy = 4;
+// A reader claims its selected mode and busy bit in the same CAS. The decode
+// task removes the selected mode before waiting for any in-flight read.
+static std::atomic<uint32_t> awc_pcm_owner{0};
+static bool awc_pcm_claim(AwcPcmReader reader) {
+    uint32_t expected = static_cast<uint32_t>(reader);
+    return awc_pcm_owner.compare_exchange_strong(
+        expected, expected | awc_pcm_busy, std::memory_order_acquire, std::memory_order_relaxed);
+}
+static void awc_pcm_release() {
+    awc_pcm_owner.fetch_and(~awc_pcm_busy, std::memory_order_release);
+}
+static void awc_pcm_pause() {
+    awc_pcm_owner.fetch_and(awc_pcm_busy, std::memory_order_acq_rel);
+    while (awc_pcm_owner.load(std::memory_order_acquire) & awc_pcm_busy) delay(1);
+}
+static void awc_pcm_resume(AwcPcmReader reader) {
+    awc_pcm_owner.store(static_cast<uint32_t>(reader), std::memory_order_release);
+}""")
+s = replace_once(s, "static bool is_a2dp_active = false;", "static std::atomic<bool> is_a2dp_active{false};")
+s = replace_once(s, """            // at first call we start with some empty data
+            if (is_a2dp_active){""", """            // In speaker mode the Bluetooth link stays up and gets silence.
+            const bool owns_pcm = awc_pcm_claim(AwcPcmReader::Bluetooth);
+            if (owns_pcm && is_a2dp_active){""")
+s = replace_once(s, '            LOGD("a2dp_stream_source_sound_data: %d -> %d", len, result_len);',
+    '            if (owns_pcm) awc_pcm_release();\n            LOGD("a2dp_stream_source_sound_data: %d -> %d", len, result_len);')
+p.write_text(s)
+print("AWC: shared PSRAM PCM buffer and exclusive readers")
+
 # Bluetooth-only radio does not need hardware RTC initialization or clock sync.
 # Remove the references at compile time so unused libc time code can be collected.
 matches = list(root.glob("*/src/M5Unified.inl"))

@@ -2,99 +2,183 @@
 
 #include <Arduino.h>
 #include <M5Unified.h>
+#include <atomic>
 #include <esp_heap_caps.h>
+#include "AudioTools/Communication/A2DPStream.h"
 
-// The M5Unified mixer reads PCM in software. Its own I2S DMA buffers
-// remain in internal RAM, while these source blocks can live in PSRAM.
 class Core2SpeakerPcm {
  public:
+  struct Diagnostics {
+    unsigned queued;
+    uint32_t underruns;
+    uint32_t enqueueFailures;
+  };
+
+  // Lifecycle methods run on the decode task with both PCM readers paused.
   bool begin(int volumePercent) {
     if (active()) return true;
+    end();
     blocks_ = static_cast<Block*>(heap_caps_malloc(
         sizeof(Block) * blockCount, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!blocks_) return false;
+    M5.Speaker.setBufferReleaseCallback(this, released);
     setVolume(volumePercent);
-    if (M5.Speaker.begin()) return true;
+    running_ = M5.Speaker.begin();
+    if (running_ && xTaskCreatePinnedToCore(
+          feedTask, "awc-speaker", 3072, this, 3, &feeder_, 1) == pdPASS) {
+      return true;
+    }
     end();
     return false;
   }
 
   void end() {
     if (!blocks_) return;
-    // end() joins the mixer and releases I2S before it can forget any
-    // queued block. No mixer task can reference the freed PSRAM afterward.
+    // Stop the mixer/DMA before deleting the feeder or freeing source blocks.
     M5.Speaker.end();
+    M5.Speaker.setBufferReleaseCallback(nullptr, nullptr);
+    if (feeder_) vTaskDelete(feeder_);
+    feeder_ = nullptr;
     heap_caps_free(blocks_);
     blocks_ = nullptr;
-    block_ = filled_ = sampleRate_ = 0;
+    running_ = false;
+    resetBlocks();
   }
 
-  bool active() const { return blocks_ != nullptr; }
+  bool active() const { return running_; }
+
+  bool flush() {
+    if (!active()) return false;
+    // Stop queued and already rendered PCM at a station/format boundary.
+    M5.Speaker.end();
+    resetBlocks();
+    running_ = M5.Speaker.begin();
+    return running_;
+  }
+
+  bool prepareRate(unsigned rate) {
+    if (!active() || !rate) return false;
+    if (sampleRate_ == rate) return true;
+    audio_tools::awc_pcm_pause();
+    if (sampleRate_) {
+      audio_tools::a2dp_buffer.clear();
+      if (!flush()) return false;
+    }
+    sampleRate_ = rate;
+    audio_tools::awc_pcm_resume(audio_tools::AwcPcmReader::Speaker);
+    return true;
+  }
+
+  size_t write(const uint8_t* data, size_t bytes) {
+    auto& ring = audio_tools::a2dp_buffer;
+    const uint32_t started = millis();
+    while (static_cast<size_t>(ring.availableForWrite()) < bytes) {
+      if (millis() - started >= 100) return 0;
+      delay(1);
+    }
+    const size_t accepted = ring.writeArray(data, bytes);
+    xTaskNotifyGive(feeder_);
+    return accepted;
+  }
 
   void setVolume(int percent) {
     M5.Speaker.setVolume(static_cast<uint8_t>((percent * 255 + 50) / 100));
   }
 
-  // Let the at-most-two submitted blocks drain during the station prefill.
-  void discardPartial() { filled_ = 0; }
-
-  unsigned queuedStereoBytes() const {
-    return M5.Speaker.isPlaying(channel) * framesPerBlock * 4;
-  }
-
-  size_t write(const uint8_t* data, size_t length, unsigned channels, unsigned rate) {
-    if (!active() || (channels != 1 && channels != 2) || !rate) return 0;
-    if (rate != sampleRate_) {
-      discardPartial();
-      sampleRate_ = rate;
-    }
-    const size_t frameBytes = channels * sizeof(int16_t);
-    size_t consumed = 0;
-    while (length - consumed >= frameBytes) {
-      if (filled_ == framesPerBlock && !submit()) return consumed;
-      const size_t frames = min((length - consumed) / frameBytes, framesPerBlock - filled_);
-      auto* output = blocks_[block_].samples + filled_;
-      const auto* input = data + consumed;
-      for (size_t i = 0; i < frames; ++i, input += frameBytes) {
-        int16_t left;
-        memcpy(&left, input, sizeof(left));
-        if (channels == 2) {
-          int16_t right;
-          memcpy(&right, input + sizeof(left), sizeof(right));
-          output[i] = (static_cast<int32_t>(left) + right) / 2;
-        } else {
-          output[i] = left;
-        }
-      }
-      filled_ += frames;
-      consumed += frames * frameBytes;
-    }
-    if (filled_ == framesPerBlock) submit();
-    return consumed;
+  Diagnostics snapshot() {
+    return {static_cast<unsigned>(M5.Speaker.isPlaying(channel)),
+            underruns_.exchange(0, std::memory_order_relaxed),
+            enqueueFailures_.exchange(0, std::memory_order_relaxed)};
   }
 
  private:
   static constexpr uint8_t channel = 0;
   static constexpr size_t framesPerBlock = 512;
-  // The speaker holds up to two blocks per channel. The single producer
-  // rotates through three so it never overwrites a block still in use.
+  static constexpr size_t stereoFrameBytes = 2 * sizeof(int16_t);
+  static constexpr size_t bytesPerBlock = framesPerBlock * stereoFrameBytes;
   static constexpr size_t blockCount = 3;
+  static constexpr size_t framesPerRead = 128;
+  static_assert(framesPerBlock % framesPerRead == 0, "Use whole PCM reads");
+
   struct Block { int16_t samples[framesPerBlock]; };
   Block* blocks_ = nullptr;
+  std::atomic<bool> busy_[blockCount]{{false}, {false}, {false}};
+  TaskHandle_t feeder_ = nullptr;
+  bool running_ = false;
+  bool priming_ = true;
   size_t block_ = 0;
-  size_t filled_ = 0;
   unsigned sampleRate_ = 0;
+  std::atomic<uint32_t> underruns_{0}, enqueueFailures_{0};
 
-  bool submit() {
-    const uint32_t started = millis();
-    while (M5.Speaker.isPlaying(channel) >= 2) {
-      if (millis() - started >= 100) return false;
-      delay(1);
+  void resetBlocks() {
+    // Called after end() joins the mixer. Cancelled requests may have no callback.
+    for (auto& busy : busy_) busy.store(false, std::memory_order_relaxed);
+    block_ = sampleRate_ = 0;
+    priming_ = true;
+  }
+
+  static void released(void* arg, const void* pcm, uint8_t releasedChannel) {
+    if (releasedChannel != channel) return;
+    auto& self = *static_cast<Core2SpeakerPcm*>(arg);
+    for (size_t i = 0; i < blockCount; ++i) {
+      if (pcm == self.blocks_[i].samples) {
+        self.busy_[i].store(false, std::memory_order_release);
+        if (self.feeder_) xTaskNotifyGive(self.feeder_);
+        return;
+      }
     }
-    if (!M5.Speaker.playRaw(blocks_[block_].samples, framesPerBlock, sampleRate_, false, 1, channel))
-      return false;
+  }
+
+  static void feedTask(void* arg) {
+    auto& self = *static_cast<Core2SpeakerPcm*>(arg);
+    for (;;) {
+      if (audio_tools::awc_pcm_claim(audio_tools::AwcPcmReader::Speaker)) {
+        self.feed();
+        audio_tools::awc_pcm_release();
+      }
+      ulTaskNotifyTake(pdTRUE, 1);
+    }
+  }
+
+  void feed() {
+    if (!sampleRate_) return;
+    const size_t queued = M5.Speaker.isPlaying(channel);
+    if (queued >= 2 || busy_[block_].load(std::memory_order_acquire)) return;
+    auto& ring = audio_tools::a2dp_buffer;
+    const size_t available = ring.available();
+    if (priming_) {
+      if (available < 2 * bytesPerBlock) return;
+    } else if (available < bytesPerBlock) {
+      if (!queued) {
+        underruns_.fetch_add(1, std::memory_order_relaxed);
+        priming_ = true;
+      }
+      return;
+    }
+
+    int16_t stereo[framesPerRead * 2];
+    auto& block = blocks_[block_];
+    // The only reader holds the claim and the complete stereo block was
+    // available before the first read. No reset can occur between reads.
+    for (size_t i = 0; i < framesPerBlock; i += framesPerRead) {
+      if (ring.readArray(reinterpret_cast<uint8_t*>(stereo), sizeof(stereo)) != sizeof(stereo)) {
+        priming_ = true;
+        underruns_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      for (size_t j = 0; j < framesPerRead; ++j) {
+        const int32_t sum = static_cast<int32_t>(stereo[2*j]) + stereo[2*j+1];
+        block.samples[i+j] = sum / 2;
+      }
+    }
+    busy_[block_].store(true, std::memory_order_release);
+    if (!M5.Speaker.playRaw(block.samples, framesPerBlock, sampleRate_, false, 1, channel)) {
+      busy_[block_].store(false, std::memory_order_release);
+      priming_ = true;
+      enqueueFailures_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    priming_ = false;
     block_ = (block_ + 1) % blockCount;
-    filled_ = 0;
-    return true;
   }
 };
