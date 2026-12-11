@@ -644,9 +644,10 @@ static void networkTask(void*){
        const char* header=urlPtr->httpRequest().reply().get("X-AWC-ICY-Interval");
        sessionLegacy=!header;
        if(header && !SingaporeMetadata::parseInterval(header,interval))opened=false;
-       singaporeMetadata->open(interval);
-       Serial.printf("[SG TEXT] mode=%s interval=%u\n",
-                     !opened?"invalid":sessionLegacy?"legacy":"positioned",(unsigned)interval);
+       singaporeMetadata->open(interval,attempts);
+       Serial.printf("[SG TEXT] mode=%s interval=%u http=%u station=%u gen=%u\n",
+                     !opened?"invalid":sessionLegacy?"legacy":"positioned",(unsigned)interval,
+                     (unsigned)attempts,currentStation+1,stationRevision.load());
      }
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
      Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
@@ -776,7 +777,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.37 - AAC-LC 128kbps - Core2 Now Playing row updates");
+ Serial.println("AudioTools AAC 03.1.38 - AAC-LC 128kbps - Core2 Unicode glyph lookup");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");

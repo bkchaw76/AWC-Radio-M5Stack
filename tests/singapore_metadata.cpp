@@ -124,4 +124,44 @@ int main() {
   sync.wrotePcm(1200);
   show(sync, 1200, "New station", "B", 2);
   show(sync, 1201, "", "", 2, true);
+
+  SingaporeMetadata trace;
+  uint32_t position = 0;
+  trace.open(4, 10);
+  assert(trace.diagnostics().receivedEmpty == 4);
+  feed(trace, position, wire("aaaa", nullptr, nullptr), 2, "aaaa");
+  feed(trace, position, wire("bbbb", "Song", "Artist"), 2, "bbbb");
+  feed(trace, position, wire("cccc", "Song", "Artist"), 2, "cccc");
+  feed(trace, position, {'d', 'd', 'd', 'd', 1, 0}, 3, "dddd");
+  auto stats = trace.diagnostics();
+  assert(stats.http == 10 && stats.received == 3 && stats.queued == 1);
+  assert(stats.noChange == 1 && stats.duplicate == 1 && stats.invalid == 1);
+  assert(stats.receivedEmpty == 4);
+  trace.frame(position, 5, false);
+  trace.wrotePcm(100);
+  show(trace, 100, "", "", 5);
+  assert(trace.diagnostics().mapped == 1 && trace.diagnostics().applied == 0);
+  show(trace, 101, "Song", "Artist", 5);
+  stats = trace.diagnostics();
+  assert(stats.applied == 1 && stats.appliedHttp == 10 && stats.outputState == (5u << 3));
+
+  feed(trace, position, wire("ffff", "", ""), 4, "ffff");
+  trace.resetSession(); // A cue discarded at the boundary is never applied.
+  trace.open(4, 11);
+  assert(trace.diagnostics().discarded == 1 && trace.diagnostics().receivedEmpty == 4);
+  feed(trace, position, wire("gggg", "Song", "Artist"), 1, "gggg");
+  trace.frame(position, 9, false);
+  trace.wrotePcm(200);
+  show(trace, 201, "Song", "Artist", 9);
+  stats = trace.diagnostics();
+  assert(stats.received == 5 && stats.queued == 3 && stats.applied == 2);
+  assert(stats.appliedHttp == 11 && stats.outputState == (9u << 3));
+  feed(trace, position, wire("hhhh", "", ""), 2, "hhhh");
+  assert(trace.diagnostics().receivedEmpty == 3);
+  trace.frame(position, 9, false);
+  trace.wrotePcm(300);
+  show(trace, 300, "Song", "Artist", 9);
+  show(trace, 301, "", "", 9);
+  stats = trace.diagnostics();
+  assert(stats.applied == 3 && stats.outputState == ((9u << 3) | 3u));
 }

@@ -116,6 +116,7 @@ struct View {
   char artist[512] = {};
   bool hasMetadata = false;
   bool positionedText = false;
+  uint32_t lastSingaporeLog = 0;
   bool visible = false;
   char paintedTitle[sizeof(title)] = {};
   char paintedArtist[sizeof(artist)] = {};
@@ -597,6 +598,29 @@ void reportMetadataTiming(View& view) {
   }
 }
 
+#if AWC_UDP_METADATA
+void reportSingaporeCues(View& view, const NowPlayingRequest& request) {
+  if (!request.singaporeMetadata || !request.currentStation()) return;
+  const uint32_t now = millis();
+  if (now - view.lastSingaporeLog < 3000 || Serial.availableForWrite() < 96) return;
+  const auto d = request.singaporeMetadata->diagnostics();
+  if (!d.http) return;
+  const unsigned uiEmpty = unsigned(!view.title[0]) | (unsigned(!view.artist[0]) << 1);
+  char line[128];
+  const int n = snprintf(line, sizeof(line),
+      "[SG CUES] http=%u/%u g=%u rx=%u q=%u m=%u a=%u d=%u nc=%u bad=%u dup=%u ag=%u e=%u/%u/%u\n",
+      unsigned(d.http), unsigned(d.appliedHttp), request.stationGeneration, unsigned(d.received),
+      unsigned(d.queued),
+      unsigned(d.mapped), unsigned(d.applied), unsigned(d.discarded), unsigned(d.noChange),
+      unsigned(d.invalid), unsigned(d.duplicate), unsigned(d.outputState >> 3),
+      unsigned(d.receivedEmpty), unsigned(d.outputState & 7), uiEmpty);
+  if (n > 0 && n < int(sizeof(line)) && Serial.availableForWrite() >= n) {
+    Serial.write(reinterpret_cast<const uint8_t*>(line), size_t(n));
+    view.lastSingaporeLog = now;
+  }
+}
+#endif
+
 bool setText(char (&text)[512], const char* value) {
   if (!strncmp(text, value, sizeof(text) - 1)) return false;
   strlcpy(text, value, sizeof(text));
@@ -831,6 +855,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     view->title[0] = view->artist[0] = '\0';
     view->hasMetadata = false;
     view->positionedText = false;
+    view->lastSingaporeLog = 0;
     memset(view->heights, 0, sizeof(view->heights));
     for (auto& bar : view->bars) bar.reset(0, millis());
     view->nextPoll = millis();
@@ -868,6 +893,9 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   if (!request.current()) return;
   if (!visible) {
     view->visible = false;
+#if AWC_UDP_METADATA
+    reportSingaporeCues(*view, request);
+#endif
     return;
   }
   if (!allocateSprite(view->frame, screenWidth, screenHeight)) return;
@@ -884,6 +912,9 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   }
   serviceSpectrum(*view, request, redraw);
   if (!redraw) reportMetadataTiming(*view);
+#if AWC_UDP_METADATA
+  if (!redraw && !metadataChanged) reportSingaporeCues(*view, request);
+#endif
   if (redraw) {
     render(*view, request, stationName, logo);
   } else {

@@ -300,3 +300,17 @@ s = replace_once(s, "      provideResult(info);", """      if (info.outputSamps 
       provideResult(info);""")
 decoder.write_text(s, encoding="latin-1")
 print("AWC: Helix frame position observer applied")
+
+# U8g2's Unicode records are sorted. On a miss, do not scan later glyphs
+# before the existing font fallback selects the next font.
+gfx_sources = list(root.glob("*/src/lgfx/v1/lgfx_fonts.cpp"))
+if len(gfx_sources) != 1:
+    raise RuntimeError("Expected one M5GFX lgfx_fonts.cpp for the Unicode lookup fix")
+gfx_source = gfx_sources[0]
+gfx_text = gfx_source.read_text(encoding="utf-8")
+gfx_text = replace_once(gfx_text,
+    "        if ( e == encoding ) { return font + 3; }  /* skip encoding and glyph size */",
+    """        if ( e == encoding ) { return font + 3; }  /* skip encoding and glyph size */
+        if ( e > encoding ) { break; }""")
+gfx_source.write_text(gfx_text, encoding="utf-8")
+print("AWC: M5GFX Unicode glyph misses stop at the next sorted code point")
