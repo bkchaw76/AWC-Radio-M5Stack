@@ -10,18 +10,41 @@ int main() {
   for (unsigned i = 0; i < 3; ++i)
     assert(!budget.ready(start + i * 200, 11200, 5000, 2992));
   assert(budget.ready(start + 600, 11200, 5000, 2992));
-  assert(!budget.ready(start + 800, 11200, 5000, 356));
+  assert(!budget.ready(start + 800, 11200, 5000, 1500));
   for (unsigned i = 1; i <= 4; ++i)
-    assert(budget.ready(start + 800 + i * 200, 11200, 5000, 356) == (i == 4));
-  assert(!budget.ready(start + 1800, 10239, 5000, 356));
-  assert(!budget.ready(start + 2000, 11200, 4095, 356));
-  assert(!budget.ready(start + 2200, 11200, 5000, 356));
-  assert(!budget.ready(start + 2210, 11200, 5000, 356));
-  assert(!budget.ready(start + 2400, 11200, 5000, 356));
-  assert(!budget.ready(start + 2600, 11200, 5000, 356));
-  assert(!budget.ready(start + 3200, 11200, 5000, 356));
+    assert(budget.ready(start + 800 + i * 200, 11200, 5000, 1500) == (i == 4));
+  assert(!budget.ready(start + 1800, 10239, 5000, 1500));
+  assert(!budget.ready(start + 2000, 11200, 4095, 1500));
+  assert(!budget.ready(start + 2200, 11200, 5000, 1500));
+  assert(!budget.ready(start + 2210, 11200, 5000, 1500));
+  assert(!budget.ready(start + 2400, 11200, 5000, 1500));
+  assert(!budget.ready(start + 2600, 11200, 5000, 1500));
+  assert(!budget.ready(start + 3200, 11200, 5000, 1500));
   budget.reset();
-  assert(!budget.ready(start + 3400, 11200, 5000, 356));
+  assert(!budget.ready(start + 3400, 11200, 5000, 1500));
+
+  for (unsigned i = 0; i < 8; ++i)
+    assert(!budget.ready(start + 3600 + i * 200, 11200, 5000, 140));
+
+  albumArtwork::SocketBudget sockets;
+  assert(!sockets.observe(1024));
+  sockets.selectSong(1, "Song", "Artist");
+  assert(sockets.take() && sockets.take());
+  sockets.selectSong(1, "Song", "Artist");  // Same selection after reopening Setup
+  assert(sockets.take() && !sockets.take());
+  sockets.selectSong(1, "Song", "Artist");
+  assert(!sockets.take());
+  sockets.selectSong(1, "Song", "Other");
+  assert(sockets.take() && sockets.opens == 1);
+  sockets.selectSong(2, "Song", "Other");
+  assert(sockets.take() && sockets.opens == 1);
+  assert(sockets.observe(1023) && !sockets.take());
+  sockets.selectSong(3, "New", "Artist");
+  assert(sockets.observe(12000) && !sockets.take());
+  albumArtwork::SocketBudget previous;
+  assert(previous.observe(356) && !previous.take());
+  albumArtwork::SocketBudget cold;
+  assert(cold.observe(140) && !cold.take());
 
   assert(newer(1, 0xffffffffu) && !newer(2, 2) && !newer(8, 9));
   const uint8_t blank[idSize] = {};

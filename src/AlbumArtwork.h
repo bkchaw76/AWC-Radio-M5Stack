@@ -5,7 +5,12 @@
 #if AWC_UDP_ARTWORK
 #include "NowPlaying.h"
 #include "ArtworkBudget.h"
+#ifndef AWC_UDP_ARTWORK_SD_CACHE
+#define AWC_UDP_ARTWORK_SD_CACHE 0
+#endif
+#if AWC_UDP_ARTWORK_SD_CACHE
 #include "StationLogo.h"
+#endif
 #include <algorithm>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
@@ -50,7 +55,7 @@ class Client {
       closeSocket(s);
       s.active = s.shown = false;
     }
-    if (release) {
+    if (release || sockets_.stopped) {
       s.~Work();
       heap_caps_free(work_);
       work_ = nullptr;
@@ -62,11 +67,24 @@ class Client {
               const char* artist, bool positioned) {
     if (!job.current() || !*title || !*artist || !*station || strlen(station) > 127)
       return cancel(!job.request.artworkEnabled.load());
+    if (!configured_) {
+      configured_ = true;
+      trace("[ART CFG] sd_cache=%u critical_heap=%u socket_limit=%u\n",
+            unsigned(AWC_UDP_ARTWORK_SD_CACHE), criticalHeap, socketLimit);
+    }
+    if (sockets_.stopped) {
+      if (noticePending_) safetyNotice();
+      // Keep the displayed image only for the original audible selection.
+      if (work_ && work_->shown && (work_->generation != job.request.stationGeneration ||
+          strcmp(work_->title, title) || strcmp(work_->artist, artist))) return cancel(true);
+      return false;
+    }
     if (!work_) {
       const uint32_t tick = millis();
       if (checked_ && uint32_t(tick - checkedAt_) < 250) return false;
       checked_ = true;
       checkedAt_ = tick;
+      if (critical(heap_caps_get_minimum_free_size(internalCaps))) return false;
       if (!job.safe() || heap_caps_get_free_size(internalCaps) < 10240 ||
           heap_caps_get_largest_free_block(internalCaps) < 4096) {
         report(millis(), "open-paused");
@@ -88,6 +106,7 @@ class Client {
     if (!s.active || s.generation != job.request.stationGeneration ||
         strcmp(s.title, title) || strcmp(s.artist, artist)) {
       changed = cancel();
+      sockets_.selectSong(job.request.stationGeneration, title, artist);
       s.active = true;
       s.generation = job.request.stationGeneration;
       strlcpy(s.title, title, sizeof(s.title));
@@ -99,11 +118,16 @@ class Client {
       s.pendingDone = s.committed = false;
       s.saved = 0;
       s.low = heap_caps_get_minimum_free_size(internalCaps);
+      if (critical(s.low)) return changed;
       s.budget.reset();
       decodeUs_ = 0;
     }
 
     if (s.stage == Stage::Done) {
+      if (uint32_t(now - checkedAt_) >= 1000) {
+        checkedAt_ = now;
+        if (critical(heap_caps_get_minimum_free_size(internalCaps))) return changed;
+      }
       if (s.pendingDone) {
         s.pendingDone = false;
         done(s);
@@ -125,11 +149,14 @@ class Client {
     else s.nextDisk = now + 100;
 
     const unsigned low = heap_caps_get_minimum_free_size(internalCaps);
+    if (critical(low)) return changed;
     const bool dipped = low < s.low;
     s.low = low;
     if (dipped || !job.safe()) {
       s.budget.reset();
       if (s.fd >= 0) {
+        trace("[ART MEM] pressure reason=%s min=%u attempt=%u\n",
+              dipped ? "new-low" : "playback-or-heap", low, sockets_.opens);
         closeSocket(s);
         s.stage = Stage::AwaitOffer;
       }
@@ -140,6 +167,12 @@ class Client {
 
     if (network) {
       if (s.fd < 0) {
+        if (sockets_.opens >= socketLimit) {
+          trace("[ART SAFE] socket limit=%u reached for selection\n", socketLimit);
+          finish(s);
+          s.pendingDone = true;
+          return changed;
+        }
         if (cooling_ && uint32_t(now - closedAt_) < 2500) return changed;
         cooling_ = false;
         const unsigned heap = heap_caps_get_free_size(internalCaps);
@@ -149,11 +182,15 @@ class Client {
           return changed;
         }
         s.budget.reset();
+        // Count socket(), fcntl() and connect() failures as attempts too.
+        if (critical(heap_caps_get_minimum_free_size(internalCaps)) || !sockets_.take())
+          return changed;
         const bool opened = openSocket(s);
         const unsigned after = heap_caps_get_free_size(internalCaps);
         const unsigned afterMin = heap_caps_get_minimum_free_size(internalCaps);
-        trace("[ART MEM] open t=%u heap=%u->%u min=%u->%u largest=%u ok=%u\n",
-              now, heap, after, low, afterMin, unsigned(heap_caps_get_largest_free_block(internalCaps)), unsigned(opened));
+        if (critical(afterMin)) return changed;
+        trace("[ART MEM] open attempt=%u t=%u heap=%u->%u min=%u->%u largest=%u ok=%u\n",
+              sockets_.opens, now, heap, after, low, afterMin, unsigned(heap_caps_get_largest_free_block(internalCaps)), unsigned(opened));
         if (!opened || afterMin < low || after < 8192 || !job.safe()) {
           closeSocket(s);
           s.nextPoll = now + 1000;
@@ -167,12 +204,14 @@ class Client {
       }
       if (due(now, s.nextSubscribe)) subscribe(s, station, now);
       receive(s, positioned, now);
+      if (critical(heap_caps_get_minimum_free_size(internalCaps))) return changed;
     }
 
     switch (s.stage) {
       case Stage::AwaitOffer:
       case Stage::Done:
         break;
+#if AWC_UDP_ARTWORK_SD_CACHE
       case Stage::Lookup:
         lookup(s, now);
         vTaskDelay(1);
@@ -181,6 +220,7 @@ class Client {
         readCache(s, now);
         vTaskDelay(1);
         break;
+#endif
       case Stage::Download:
         if (s.offered && due(now, s.nextCredit) && job.safe()) requestChunk(s, now);
         break;
@@ -188,6 +228,7 @@ class Client {
         // Let lwIP reclaim buffers before entering the JPEG decoder.
         if (!network) changed = decode(s, job, now) || changed;
         break;
+#if AWC_UDP_ARTWORK_SD_CACHE
       case Stage::SaveStart:
       case Stage::SaveData:
       case Stage::SaveCommit:
@@ -205,7 +246,9 @@ class Client {
           s.nextDisk = now + 500;
         }
         break;
+#endif
     }
+    if (critical(heap_caps_get_minimum_free_size(internalCaps))) return changed;
     const uint32_t elapsed = micros() - started;
     if (elapsed > s.maxServiceUs) s.maxServiceUs = elapsed;
     if (s.stage == Stage::Done) s.pendingDone = true;
@@ -218,7 +261,11 @@ class Client {
   }
 
  private:
-  enum class Stage { AwaitOffer, Lookup, Read, Download, Decode, SaveStart, SaveData, SaveCommit, Done };
+  enum class Stage { AwaitOffer, Download, Decode,
+#if AWC_UDP_ARTWORK_SD_CACHE
+    Lookup, Read, SaveStart, SaveData, SaveCommit,
+#endif
+    Done };
   struct Work {
     artworkUdp::Assembly image;
     M5Canvas canvas{&M5.Display};
@@ -248,9 +295,28 @@ class Client {
     bool interrupted;
   };
 
+  void safetyNotice() {
+    noticePending_ = !trace("[ART SAFE] disabled_for_boot min=%u attempt=%u\n",
+                            unsigned(heap_caps_get_minimum_free_size(internalCaps)), sockets_.opens);
+  }
+
+  bool critical(unsigned low) {
+    if (!sockets_.observe(low)) return false;
+    safetyNotice();
+    if (work_ && work_->shown) {
+      finish(*work_);
+      work_->pendingDone = false;
+    } else {
+      cancel(true);
+    }
+    return true;
+  }
+
   static bool due(uint32_t now, uint32_t target) { return int32_t(now - target) >= 0; }
+#if AWC_UDP_ARTWORK_SD_CACHE
   static constexpr const char* tempPath() { return "/sd/station-logos/udp-art40.tmp"; }
 
+#endif
   bool allocate() {
     void* memory = heap_caps_malloc(sizeof(Work), psramCaps);
     if (!memory) return false;
@@ -336,7 +402,11 @@ class Client {
           s.nonce = esp_random();
           s.attempts = 0;
           s.nextCredit = s.nextDisk = now;
+#if AWC_UDP_ARTWORK_SD_CACHE
           s.stage = Stage::Lookup;
+#else
+          download(s);
+#endif
         }
       } else if (s.stage == Stage::Download && s.offered && s.attempts && length >= 4 && !memcmp(s.packet, "AWA1", 4)) {
         if (!s.image.accept(s.packet, size_t(length), s.token, s.nonce)) {
@@ -384,6 +454,7 @@ class Client {
     s.stage = Stage::Download;
   }
 
+#if AWC_UDP_ARTWORK_SD_CACHE
   static void lookup(Work& s, uint32_t now) {
     s.nextDisk = now + 70;
     constexpr char prefix[] = "/sd/station-logos/u";
@@ -439,6 +510,7 @@ class Client {
     s.stage = Stage::Decode;
   }
 
+#endif
   static uint32_t readJpeg(void* arg, uint8_t* dest, uint32_t wanted) {
     auto& io = *static_cast<Decoder*>(arg);
     const auto& image = io.work.image;
@@ -455,7 +527,7 @@ class Client {
       // Block for a tick so lower-priority tasks (including IDLE0) can run.
       vTaskDelay(1);
       io.lastYield = millis();
-      if (!io.job.safe()) {
+      if (heap_caps_get_minimum_free_size(internalCaps) < criticalHeap || !io.job.safe()) {
         io.interrupted = true;
         return 0;
       }
@@ -490,6 +562,7 @@ class Client {
     trace("[ART JPEG] t=%u elapsed_us=%u bytes=%u cache=%u ok=%u paused=%u\n",
           unsigned(millis()), decodeUs_, unsigned(s.image.size), unsigned(s.fromCache),
           unsigned(ok), unsigned(io.interrupted));
+    if (heap_caps_get_minimum_free_size(internalCaps) < criticalHeap) return false;
     if (io.interrupted || (ok && !job.safe())) {
       s.nextDisk = millis() + 500;
       return false;
@@ -501,15 +574,18 @@ class Client {
     }
     s.shown = true;
     s.stage = Stage::Done;
+#if AWC_UDP_ARTWORK_SD_CACHE
     if (s.fromCache) {
       ++cacheHits_;
     } else {
       s.stage = Stage::SaveStart;
       s.nextDisk = millis() + 150;
     }
+#endif
     return true;
   }
 
+#if AWC_UDP_ARTWORK_SD_CACHE
   void saveCache(Work& s, uint32_t now) {
     s.nextDisk = now + 100;
     if (s.stage == Stage::SaveCommit) {
@@ -544,12 +620,14 @@ class Client {
     if (::close(fd) != 0 || !ok) finish(s);
   }
 
+#endif
   template<typename... Args>
-  static void trace(const char* format, Args... args) {
+  static bool trace(const char* format, Args... args) {
     char line[120];
     const int n = snprintf(line, sizeof(line), format, args...);
     if (n > 0 && n < int(sizeof(line)) && Serial.availableForWrite() >= n)
-      Serial.write(reinterpret_cast<const uint8_t*>(line), size_t(n));
+      return Serial.write(reinterpret_cast<const uint8_t*>(line), size_t(n)) == size_t(n);
+    return false;
   }
 
   static void done(const Work& s) {
@@ -576,6 +654,8 @@ class Client {
 
   uint32_t closedAt_ = 0, checkedAt_ = 0;
   bool cooling_ = false, checked_ = false;
+  SocketBudget sockets_;
+  bool configured_ = false, noticePending_ = false;
   Work* work_ = nullptr;
   unsigned received_ = 0, retries_ = 0, cancellations_ = 0, rejected_ = 0, cacheHits_ = 0;
   uint32_t decodeUs_ = 0, lastLog_ = 0, token_ = 0;
