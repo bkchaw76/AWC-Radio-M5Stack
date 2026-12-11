@@ -378,7 +378,8 @@ static void serviceVolume(){
      nowPlayingPage.store(resumeNowPlaying);
      setupPage.store(false);
    }else{
-     resumeNowPlaying=nowPlayingPage.exchange(false);
+     resumeNowPlaying=nowPlayingPage.load();
+     nowPlayingPage.store(false);
      setupChoice.store(playbackOutput.load());
      setupStatus.store(SetupStatus::None);
      setupPage.store(true);

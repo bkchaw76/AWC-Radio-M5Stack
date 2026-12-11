@@ -106,6 +106,17 @@ if new not in s:
     p.write_text(s.replace(old, new))
 print("AWC: URLStream external client binding fixed")
 
+# Runtime output selection may retry Bluetooth startup after an allocation
+# failure. Clear BufferRTOS's cached size so that retry actually allocates.
+matches = list(root.glob("*/src/AudioTools/Concurrency/RTOS/BufferRTOS.h"))
+if len(matches) != 1:
+    raise RuntimeError("Expected one BufferRTOS.h")
+p = matches[0]
+s = p.read_text()
+s = replace_once(s, "      result = setup();\n    }", "      result = setup();\n      if (!result) end();\n    }")
+p.write_text(s)
+print("AWC: failed Bluetooth PCM ring allocation can be retried")
+
 # TX callback must never wait for PCM during an HTTP outage.
 paths = list(root.glob("*/src/AudioTools/Communication/A2DPStream.h"))
 if len(paths) != 1:
