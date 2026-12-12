@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.45 requires the verified custom Bluedroid SDK"
+#error "03.1.46 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -117,7 +117,9 @@ class RadioPcmOutput : public Print, public AudioInfoSupport {
   size_t timedWrite(const uint8_t* data, size_t len, bool internal) {
     const uint32_t start = micros();
     const size_t n = internal ? speakerPcm.write(data, len) : output_.write(data, len);
-    pcmWriteUs += micros()-start;
+    const uint32_t elapsed=micros()-start;
+    pcmWriteUs += elapsed;
+    if(!internal)audio_tools::awc_pacing.wrote(millis(),elapsed,n!=0);
     if (decodeSingapore && n) singaporeMetadata->wrotePcm(pcmDelivered);
     pcmDelivered += n;
     return n;
@@ -878,6 +880,8 @@ static bool startBluetooth(){
  cfg.wait_for_connection=false;
  cfg.auto_reconnect=true;
  cfg.tx_write_timeout_ms=1000;
+ // Keep full-ring polling and the loopTask delay. delay(0) still reschedules.
+ cfg.delay_ms=0;
  audio_tools::awc_a2dp_connection_observer=onA2dpConnectionState;
  a2dpPtr->source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
  mem("before A2DP begin");
@@ -892,6 +896,7 @@ static bool startBluetooth(){
  return true;
 }
 static void pausePcm(){
+ audio_tools::awc_pacing.interrupt();
  audio_tools::awc_pcm_pause();
  audio_tools::awc_pcm_discard_ring();
  a2dpPtr->clear();
@@ -953,7 +958,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.45 - AAC-LC 128kbps - Core2 incremental HTTP + BT PSRAM first + SD artwork");
+ Serial.println("AudioTools AAC 03.1.46 - AAC-LC 128kbps - Core2 BT PCM pacing + incremental HTTP + SD artwork");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1121,6 +1126,8 @@ void loop(){
    stationPcmPaused=false;
    resumePcm();
  }
+ auto& pacing=audio_tools::awc_pacing;
+ bool timedBt=false;
  if(!stationPcmPaused && decodeReady && codecStarted && (!recoveryPrefill || boundary.load())){
    uint32_t t=nt.load(std::memory_order_relaxed);
    uint32_t available=nh.load(std::memory_order_acquire)-t;
@@ -1130,11 +1137,14 @@ void loop(){
      uint32_t pos=t&(NET_CAP-1),first=min(n,NET_CAP-pos);
      memcpy(chunk,netData+pos,first);memcpy(chunk+first,netData,n-first);
      uint32_t start=millis();
+     timedBt=usingBluetooth && !recoveryPrefill && !boundary.load() && netOnline.load();
+     if(usingBluetooth)pacing.beginDecode(timedBt,link.connectionGeneration,link.sequence);
      uint32_t decodeStart=micros();
      pcmWriteUs=0;
      decodeSingapore=singaporeMetadata && singaporeStation[requestedStation.load()];
      decodeAccepted+=decoderPtr->write(chunk,n);
      uint32_t cost=micros()-decodeStart;
+     if(timedBt)pacing.decoded(cost,pcmWriteUs);
      pcmOutputUs+=pcmWriteUs;
      decodeUs+=cost; ++decodeCalls; if(cost>decodeMaxUs)decodeMaxUs=cost;
      nt.store(t+n,std::memory_order_release);bytesCopied+=n;
@@ -1143,6 +1153,7 @@ void loop(){
      if(elapsed>=200 && usingBluetooth && mediaStarted(readMedia(),link.connectionGeneration))++microStalls;
    }
  }
+ if(usingBluetooth && (!timedBt || !netFill() || boundary.load()))pacing.interrupt();
  streamActive=netOnline.load();recoveries=netRecoveries.load();
  const auto mediaNow=sampleMedia();
  const bool playing=outputReady && (!usingBluetooth || mediaStarted(mediaNow,link.connectionGeneration))
@@ -1153,11 +1164,22 @@ void loop(){
  uint32_t now=millis();
  sampleDisplayAudio(playing,now);
  if(now-lastLogMs>=5000){
+   // Snapshot before printing so underruns during this report belong to
+   // the next window, together with its duration and subsequent write gap.
+   auto pcm=audio_tools::awc_pcm_snapshot();
+   const uint32_t reportStart=millis();
+   if(usingBluetooth)pacing.beginLog();
    Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaNow.state),(unsigned)recoveries,(unsigned)now);
    Serial.printf("[NET] rx=%u B/s fill=%u/%u boundary=%d stack_free=%u\n",(unsigned)((uint64_t)netBytes.exchange(0)*1000/(now-lastLogMs)),(unsigned)netFill(),(unsigned)NET_CAP,(int)boundary.load(),(unsigned)stackFree.load());
    radioRx.log();
-   Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
-   auto pcm=audio_tools::awc_pcm_snapshot();
+   if(usingBluetooth){
+     Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u pace=%u/%u/%u/%u/%u/%u\n",
+       (unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls,
+       (unsigned)pacing.gapMs,(unsigned)pacing.writeUs,(unsigned)pacing.nonOutputUs,
+       (unsigned)pacing.logMs,(unsigned)pcm.shortages.ageMs,(unsigned)pcm.shortages.duringLog);
+   }else{
+     Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
+   }
    if(usingBluetooth && (pcm.underruns || pcm.short_writes))uiStableSince=0;
    Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",(unsigned)a2dpPtr->buffer().available(),(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
    if(!usingBluetooth){
@@ -1172,6 +1194,7 @@ void loop(){
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;mem("runtime");
    if(usingBluetooth && playing)logBluetoothStacks(now,mediaNow);
+   pacing.endLog(usingBluetooth?millis()-reportStart:0);
  }
  delay(outputReady?1:20);
 }

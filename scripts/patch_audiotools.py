@@ -84,8 +84,12 @@ if len(matches) != 1:
     raise RuntimeError("Expected one A2DPStream.h")
 p = matches[0]
 s = p.read_text()
+(p.parent / "BtPacing.h").write_bytes((Path(env.subst("$PROJECT_DIR")) / "src/BtPacing.h").read_bytes())
+s = replace_once(s, '#include "AudioToolsConfig.h"', '#include "BtPacing.h"\n#include "AudioToolsConfig.h"')
 s = replace_once(s, "static bool is_a2dp_active = false;", """static bool is_a2dp_active = false;
+static ::BtPacing awc_pacing;
 struct AwcPcmStats {
+    ::BtPacing::Shortages shortages;
     uint32_t calls=0, underruns=0, missing=0, min_fill=UINT32_MAX;
     uint32_t max_gap=0, last_call=0, max_read=0, short_writes=0, dropped=0;
 };
@@ -100,7 +104,8 @@ static AwcPcmStats awc_pcm_snapshot() {
     portEXIT_CRITICAL(&awc_pcm_mux);
     return result;
 }""")
-s = replace_once(s, "                result_len = a2dp_buffer.readArray((uint8_t*)data, len);", """                uint32_t started=millis();
+s = replace_once(s, "                result_len = a2dp_buffer.readArray((uint8_t*)data, len);", """                const auto pacingSample=awc_pacing.sample();
+                uint32_t started=millis();
                 uint32_t fill=a2dp_buffer.available();
                 result_len = a2dp_buffer.readArray((uint8_t*)data, len);
                 uint32_t elapsed=millis()-started;
@@ -113,7 +118,9 @@ s = replace_once(s, "                result_len = a2dp_buffer.readArray((uint8_t
                     awc_pcm.max_gap=started-awc_pcm.last_call;
                 awc_pcm.last_call=started;
                 if(elapsed>awc_pcm.max_read) awc_pcm.max_read=elapsed;
-                if(result_len<len) { ++awc_pcm.underruns; awc_pcm.missing+=len-(result_len>0?result_len:0); }
+                if(result_len<len) {
+                    awc_pcm.shortages.note(pacingSample,started);
+                    ++awc_pcm.underruns; awc_pcm.missing+=len-(result_len>0?result_len:0); }
                 portEXIT_CRITICAL(&awc_pcm_mux);""")
 s = replace_once(s, "if (timeout <= 0) return 0;", """if (timeout <= 0) {
                            portENTER_CRITICAL(&awc_pcm_mux);
