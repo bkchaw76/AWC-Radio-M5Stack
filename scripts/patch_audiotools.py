@@ -255,13 +255,21 @@ if sections.count(strftime_code) != 1 or sections.count(flash_start) != 1:
 sections = sections.replace(strftime_code, "")
 sections = sections.replace(flash_start, f"{flash_start}\n    {strftime_code}")
 
+# .42 has 36 bytes of IRAM spare. The added preferred allocator and task
+# lookup need IRAM. Keep them there and place mktime with strftime in flash.
+calendar_code = "*libc.a:lib_a-mktime.*(.literal .literal.* .text .text.*)"
+if sections.count(calendar_code) != 1:
+    raise RuntimeError("Unexpected mktime linker rule")
+sections = sections.replace(calendar_code, "")
+sections = sections.replace(flash_start, f"{flash_start}\n    {calendar_code}")
+
 local_sections = Path(env.subst("$BUILD_DIR")) / sdk_sections.name
 local_sections.parent.mkdir(parents=True, exist_ok=True)
 if not local_sections.exists() or local_sections.read_text() != sections:
     local_sections.write_text(sections)
 env.Prepend(LIBPATH=[str(local_sections.parent.resolve())])
 env.Depends("$BUILD_DIR/$PROGNAME$PROGSUFFIX", str(local_sections))
-print("AWC: strftime code and literals moved from IRAM to flash")
+print("AWC: mktime and strftime code and literals moved from IRAM to flash")
 
 # Apply per-file GCC optimization to Helix C sources without a manifest.
 helix = [p for p in root.iterdir() if p.is_dir() and "helix" in p.name.lower()]

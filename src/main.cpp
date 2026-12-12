@@ -1,4 +1,7 @@
 #include <Arduino.h>
+#if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
+#error "03.1.43 requires the verified custom Bluedroid SDK"
+#endif
 #include <atomic>
 #include <new>
 #include <soc/soc_memory_layout.h>
@@ -777,6 +780,23 @@ static bool resetCodec(){
  bool ok=wrapperStarted?aacPtr->begin():decoderPtr->begin();
  wrapperStarted=wrapperStarted||ok;codecStarted=ok;return ok;
 }
+// Sample only from loopTask on the existing statistics tick. These tasks
+// persist across output changes. Report absent tasks as -1, never loopTask.
+static int btStackMinimum(const char* name){
+ TaskHandle_t task=xTaskGetHandle(name);
+ return task?int(uxTaskGetStackHighWaterMark(task)):-1;
+}
+static void logBluetoothStacks(uint32_t now,const MediaSnapshot& link){
+ static uint32_t last=0, generation=0;
+ if(!mediaStarted(link,link.connectionGeneration) ||
+    (generation==link.connectionGeneration && now-last<60000))return;
+ generation=link.connectionGeneration;
+ last=now;
+ Serial.printf("[BT STACK] gen=%u min_free_bytes ctrl=%d btc=%d btu=%d hci=%d app=%d\n",
+               unsigned(generation),btStackMinimum("btController"),btStackMinimum("BTC_TASK"),
+               btStackMinimum("BTU_TASK"),btStackMinimum("hciT"),btStackMinimum("BtAppT"));
+}
+
 static bool startBluetooth(){
  if(bluetoothStarted)return true;
  auto cfg=a2dpPtr->defaultConfig(TX_MODE);
@@ -860,7 +880,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.42 - AAC-LC 128kbps - Core2 optional UDP album artwork");
+ Serial.println("AudioTools AAC 03.1.43 - AAC-LC 128kbps - Core2 Bluedroid PSRAM first");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1076,6 +1096,7 @@ void loop(){
    Serial.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u output_us=%u non_output_us=%u\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs,(unsigned)pcmOutputUs,(unsigned)(decodeUs>=pcmOutputUs?decodeUs-pcmOutputUs:0));
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;mem("runtime");
+   if(usingBluetooth && playing)logBluetoothStacks(now,mediaNow);
  }
  delay(outputReady?1:20);
 }
