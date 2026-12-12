@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.46 requires the verified custom Bluedroid SDK"
+#error "03.1.47 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -20,6 +20,9 @@
 #include "Core2SpeakerPcm.h"
 #include "SingaporeMetadata.h"
 #include "VolumeOverlay.h"
+#include "PeriodicReport.h"
+
+static PeriodicReport report;
 
 static uint32_t pcmWriteUs=0;
 static uint32_t pcmDelivered=0;
@@ -119,7 +122,7 @@ class RadioPcmOutput : public Print, public AudioInfoSupport {
     const size_t n = internal ? speakerPcm.write(data, len) : output_.write(data, len);
     const uint32_t elapsed=micros()-start;
     pcmWriteUs += elapsed;
-    if(!internal)audio_tools::awc_pacing.wrote(millis(),elapsed,n!=0);
+    if(!internal)audio_tools::awc_pacing.writeCost(elapsed);
     if (decodeSingapore && n) singaporeMetadata->wrotePcm(pcmDelivered);
     pcmDelivered += n;
     return n;
@@ -355,7 +358,8 @@ static void stationDisplayTask(void*){
  bool redraw=false;
  TickType_t lastWake=xTaskGetTickCount();
  for(;;){
-   TickType_t wait=AWC_UDP_METADATA?pdMS_TO_TICKS(120):portMAX_DELAY;
+   // The report consumer also needs a wakeup on metadata-disabled builds.
+   TickType_t wait=pdMS_TO_TICKS(120);
    if(nowPlayingPage.load()){
      const TickType_t frameTicks=pdMS_TO_TICKS(spectrumFrameInterval);
      const TickType_t elapsed=xTaskGetTickCount()-lastWake;
@@ -369,6 +373,14 @@ static void stationDisplayTask(void*){
    }
    ulTaskNotifyTake(pdTRUE,wait);
    lastWake=xTaskGetTickCount();
+   // Never acquire a UART lock on the PCM producer for periodic output.
+   // One line per grant, outside LCD and SD transactions.
+   report.service(Serial, [](){return micros();}, [](){
+     const uint32_t end=millis();
+     audio_tools::awc_pacing.completed(end);
+     report.endFill=a2dpPtr->buffer().available();
+     report.duration=end-report.started;
+   });
    bool pageRepainted=false;
    unsigned station=logoRequest.load();
    const unsigned grantRevision=displayRevision.load();
@@ -616,8 +628,8 @@ static MediaSnapshot sampleMedia(){
  }
  return snap;
 }
-static void mem(const char* stage){
- Serial.printf("[%s] internal free=%u int_min=%u largest=%u PSRAM free=%u largest=%u\n",stage,
+template<class Sink> static void memoryLine(Sink& sink,const char* stage){
+ sink.printf("[%s] internal free=%u int_min=%u largest=%u PSRAM free=%u largest=%u\n",stage,
  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
@@ -625,6 +637,7 @@ static void mem(const char* stage){
  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
 
 }
+static void mem(const char* stage){memoryLine(Serial,stage);}
 // Single producer HTTP task, single consumer decoder. One pending session
 // boundary at a time; reconnect can open before old compressed data drains.
 static constexpr uint32_t NET_CAP=262144;
@@ -694,11 +707,11 @@ struct RadioRxStats {
    left.store(0);
  }
  void log(){
-   Serial.printf("[HTTP RX] state=%s idle_ms=%u raw=%u left=%u gap_ms=%u poll_us=%u read_us=%u full=%u boundary=%u\n",
+   report.printf("[HTTP RX] state=%s idle_ms=%u raw=%u left=%u gap_ms=%u poll_us=%u read_us=%u full=%u boundary=%u\n",
      name(phase.load()),idle.load(),raw.load(),left.load(),gap.exchange(0),
      poll.exchange(0),readUs.exchange(0),ring.exchange(0),fence.exchange(0));
    unsigned c=cause.exchange(0);
-   if(c)Serial.printf("[HTTP CAUSE] state=%s raw=%u tcp=%u wifi=%u\n",
+   if(c)report.printf("[HTTP CAUSE] state=%s raw=%u tcp=%u wifi=%u\n",
      name(c&15u),(c>>8)&65535u,(c>>4)&1u,(c>>5)&1u);
  }
 };
@@ -867,7 +880,7 @@ static void logBluetoothStacks(uint32_t now,const MediaSnapshot& link){
     (generation==link.connectionGeneration && now-last<60000))return;
  generation=link.connectionGeneration;
  last=now;
- Serial.printf("[BT STACK] gen=%u min_free_bytes ctrl=%d btc=%d btu=%d hci=%d app=%d\n",
+ report.printf("[BT STACK] gen=%u min_free_bytes ctrl=%d btc=%d btu=%d hci=%d app=%d\n",
                unsigned(generation),btStackMinimum("btController"),btStackMinimum("BTC_TASK"),
                btStackMinimum("BTU_TASK"),btStackMinimum("hciT"),btStackMinimum("BtAppT"));
 }
@@ -958,7 +971,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.46 - AAC-LC 128kbps - Core2 BT PCM pacing + incremental HTTP + SD artwork");
+ Serial.println("AudioTools AAC 03.1.47 - AAC-LC 128kbps - Core2 deferred reports + incremental HTTP + SD artwork");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1063,6 +1076,12 @@ void setup(){
    logoWorker=nullptr;
    Serial.println("[LOGO] task unavailable; displaying station names");
  }
+ if(logoWorker){
+   constexpr size_t capacity=2048;
+   auto storage=static_cast<char*>(heap_caps_malloc(capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+   if(storage)report.attach(storage,capacity);
+   else Serial.println("[STAT] PSRAM unavailable, periodic reports disabled");
+ }
  netWanted.store(startupWantsNetwork,std::memory_order_release);
  ready=true;
 }
@@ -1163,38 +1182,52 @@ void loop(){
  saveLastStation(playing);
  uint32_t now=millis();
  sampleDisplayAudio(playing,now);
- if(now-lastLogMs>=5000){
-   // Snapshot before printing so underruns during this report belong to
-   // the next window, together with its duration and subsequent write gap.
+ report.collect();
+ if(now-lastLogMs>=5000 && report.idle()){
+   // Freeze the interval before formatting. The consumer never reads
+   // live interval counters while emitting this snapshot.
    auto pcm=audio_tools::awc_pcm_snapshot();
-   const uint32_t reportStart=millis();
+   const uint32_t reportStart=micros();
+   const unsigned reportFill=a2dpPtr->buffer().available();
    if(usingBluetooth)pacing.beginLog();
-   Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaNow.state),(unsigned)recoveries,(unsigned)now);
-   Serial.printf("[NET] rx=%u B/s fill=%u/%u boundary=%d stack_free=%u\n",(unsigned)((uint64_t)netBytes.exchange(0)*1000/(now-lastLogMs)),(unsigned)netFill(),(unsigned)NET_CAP,(int)boundary.load(),(unsigned)stackFree.load());
+   report.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaNow.state),(unsigned)recoveries,(unsigned)now);
+   report.printf("[NET] rx=%u B/s fill=%u/%u boundary=%d stack_free=%u\n",(unsigned)((uint64_t)netBytes.exchange(0)*1000/(now-lastLogMs)),(unsigned)netFill(),(unsigned)NET_CAP,(int)boundary.load(),(unsigned)stackFree.load());
    radioRx.log();
    if(usingBluetooth){
-     Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u pace=%u/%u/%u/%u/%u/%u\n",
+     report.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u pace=%u/%u/%u/%u/%u/%u\n",
        (unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls,
        (unsigned)pacing.gapMs,(unsigned)pacing.writeUs,(unsigned)pacing.nonOutputUs,
        (unsigned)pacing.logMs,(unsigned)pcm.shortages.ageMs,(unsigned)pcm.shortages.duringLog);
    }else{
-     Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
+     report.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
    }
    if(usingBluetooth && (pcm.underruns || pcm.short_writes))uiStableSince=0;
-   Serial.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",(unsigned)a2dpPtr->buffer().available(),(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
+   report.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",reportFill,(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
    if(!usingBluetooth){
      const auto speaker=speakerPcm.snapshot();
      if(speaker.underruns || speaker.enqueueFailures)uiStableSince=0;
-     Serial.printf("[SPEAKER] queued_blocks=%u/2 underruns=%u enqueue_failures=%u "
+     report.printf("[SPEAKER] queued_blocks=%u/2 underruns=%u enqueue_failures=%u "
                    "source_rail_frames=%u limited_frames=%u\n",
                    speaker.queued,(unsigned)speaker.underruns,(unsigned)speaker.enqueueFailures,
                    (unsigned)speaker.sourceRailFrames,(unsigned)speaker.limitedFrames);
    }
-   Serial.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u output_us=%u non_output_us=%u\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs,(unsigned)pcmOutputUs,(unsigned)(decodeUs>=pcmOutputUs?decodeUs-pcmOutputUs:0));
+   report.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u output_us=%u non_output_us=%u\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs,(unsigned)pcmOutputUs,(unsigned)(decodeUs>=pcmOutputUs?decodeUs-pcmOutputUs:0));
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;
-   maxCopyMs=0;lastLogMs=now;bytesCopied=0;mem("runtime");
+   maxCopyMs=0;lastLogMs=now;bytesCopied=0;memoryLine(report,"runtime");
    if(usingBluetooth && playing)logBluetoothStacks(now,mediaNow);
-   pacing.endLog(usingBluetooth?millis()-reportStart:0);
+   report.printf("[REPORT] prev=%u span_ms=%u fill=%u/%u fmt_us=%u send_max_us=%u errors=%u\n",
+     (unsigned)report.started,(unsigned)report.duration,(unsigned)report.startFill,(unsigned)report.endFill,
+     (unsigned)report.formatUs,(unsigned)report.maxSendUs,(unsigned)report.errors);
+   if(usingBluetooth){
+     const auto& u=pcm.shortages;
+     report.printf("[PACE] polls=%u post_ms=%d short_at=%u fill=%u since_end_ms=%d refill_at=%u wait_ms=%u\n",
+       (unsigned)pacing.maxPolls,int(pacing.afterReport),(unsigned)u.at,(unsigned)u.occupancy,
+       int(u.sinceEnd),(unsigned)pacing.refillAt,(unsigned)pacing.refillMs);
+   }
+   const uint32_t cost=micros()-reportStart;
+   pacing.endLog(usingBluetooth?cost/1000:0);
+   report.publish(now,reportFill,cost);
  }
+ report.grant();
  delay(outputReady?1:20);
 }

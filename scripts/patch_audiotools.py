@@ -119,7 +119,8 @@ s = replace_once(s, "                result_len = a2dp_buffer.readArray((uint8_t
                 awc_pcm.last_call=started;
                 if(elapsed>awc_pcm.max_read) awc_pcm.max_read=elapsed;
                 if(result_len<len) {
-                    awc_pcm.shortages.note(pacingSample,started);
+                    awc_pcm.shortages.note(pacingSample,started,fill);
+                    if(pacingSample.lastMs) awc_pacing.shortage(started);
                     ++awc_pcm.underruns; awc_pcm.missing+=len-(result_len>0?result_len:0); }
                 portEXIT_CRITICAL(&awc_pcm_mux);""")
 s = replace_once(s, "if (timeout <= 0) return 0;", """if (timeout <= 0) {
@@ -128,7 +129,10 @@ s = replace_once(s, "if (timeout <= 0) return 0;", """if (timeout <= 0) {
                            portEXIT_CRITICAL(&awc_pcm_mux);
                            return 0;
                        }""")
+s = replace_once(s, "if (config.mode == TX_MODE){\n                // at 80%", "unsigned awc_polls = 0;\n            if (config.mode == TX_MODE){\n                // at 80%")
+s = replace_once(s, "delay(wait_time);", "++awc_polls; delay(wait_time);")
 s = replace_once(s, "size_t result = a2dp_buffer.writeArray(data, len);", """size_t result = a2dp_buffer.writeArray(data, len);
+            if(result) awc_pacing.published(millis(),awc_polls);
             if(result<len) {
                 portENTER_CRITICAL(&awc_pcm_mux);
                 ++awc_pcm.short_writes; awc_pcm.dropped+=len-result;
