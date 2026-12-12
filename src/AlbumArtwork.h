@@ -6,10 +6,11 @@
 #include "NowPlaying.h"
 #include "ArtworkBudget.h"
 #ifndef AWC_UDP_ARTWORK_SD_CACHE
-#define AWC_UDP_ARTWORK_SD_CACHE 0
+#define AWC_UDP_ARTWORK_SD_CACHE 1
 #endif
 #if AWC_UDP_ARTWORK_SD_CACHE
 #include "StationLogo.h"
+#include "ArtworkCache.h"
 #endif
 #include <algorithm>
 #include <esp_heap_caps.h>
@@ -52,7 +53,7 @@ class Client {
     const bool shown = s.shown;
     if (s.active) {
       if (s.stage != Stage::Done || shown) ++cancellations_;
-      closeSocket(s);
+      finish(s);
       s.active = s.shown = false;
     }
     if (release || sockets_.stopped) {
@@ -116,7 +117,7 @@ class Client {
       s.nextDisk = s.nextPoll = now;
       s.maxWriteUs = s.maxServiceUs = s.writes = 0;
       s.pendingDone = s.committed = false;
-      s.saved = 0;
+      s.saved = s.readUs = s.writeUs = s.deferred = 0;
       s.low = heap_caps_get_minimum_free_size(internalCaps);
       if (critical(s.low)) return changed;
       s.budget.reset();
@@ -152,12 +153,13 @@ class Client {
     if (critical(low)) return changed;
     const bool dipped = low < s.low;
     s.low = low;
-    if (dipped || !job.safe()) {
+    if (dipped || !job.safe(s.shown)) {
+      if (s.shown) ++s.deferred;
       s.budget.reset();
       if (s.fd >= 0) {
         trace("[ART MEM] pressure reason=%s min=%u attempt=%u\n",
               dipped ? "new-low" : "playback-or-heap", low, sockets_.opens);
-        closeSocket(s);
+        finish(s);
         s.stage = Stage::AwaitOffer;
       }
       s.nextDisk = s.nextPoll = now + 500;
@@ -213,12 +215,8 @@ class Client {
         break;
 #if AWC_UDP_ARTWORK_SD_CACHE
       case Stage::Lookup:
-        lookup(s, now);
-        vTaskDelay(1);
-        break;
       case Stage::Read:
-        readCache(s, now);
-        vTaskDelay(1);
+        if (!network) readCache(s);
         break;
 #endif
       case Stage::Download:
@@ -229,22 +227,8 @@ class Client {
         if (!network) changed = decode(s, job, now) || changed;
         break;
 #if AWC_UDP_ARTWORK_SD_CACHE
-      case Stage::SaveStart:
-      case Stage::SaveData:
-      case Stage::SaveCommit:
-        if (job.safe(true)) {
-          const uint32_t begin = micros();
-          saveCache(s, now);
-          const uint32_t elapsed = micros() - begin;
-          if (elapsed > s.maxWriteUs) s.maxWriteUs = elapsed;
-          ++s.writes;
-          vTaskDelay(1);
-          if (s.stage == Stage::Done)
-            trace("[ART SD] steps=%u max_write_us=%u saved=%u ok=%u\n",
-                  s.writes, s.maxWriteUs, unsigned(s.saved), unsigned(s.committed));
-        } else {
-          s.nextDisk = now + 500;
-        }
+      case Stage::Save:
+        saveCache(s);
         break;
 #endif
     }
@@ -263,7 +247,7 @@ class Client {
  private:
   enum class Stage { AwaitOffer, Download, Decode,
 #if AWC_UDP_ARTWORK_SD_CACHE
-    Lookup, Read, SaveStart, SaveData, SaveCommit,
+    Lookup, Read, Save,
 #endif
     Done };
   struct Work {
@@ -273,7 +257,11 @@ class Client {
     alignas(4) uint8_t jpegPool[3900];
     lgfx::bgr888_t tile[16 * 16];
     uint8_t packet[artworkUdp::packetLimit + 1];
-    char title[512], artist[512], path[64];
+    char title[512], artist[512];
+#if AWC_UDP_ARTWORK_SD_CACHE
+    ArtworkCache cache;
+#endif
+    unsigned readUs = 0, writeUs = 0, deferred = 0;
     int fd = -1;
     uint32_t token = 0, nonce = 0, sequence = 0;
     uint32_t nextSubscribe = 0, nextCredit = 0, nextDisk = 0, nextPoll = 0, deadline = 0;
@@ -313,10 +301,7 @@ class Client {
   }
 
   static bool due(uint32_t now, uint32_t target) { return int32_t(now - target) >= 0; }
-#if AWC_UDP_ARTWORK_SD_CACHE
-  static constexpr const char* tempPath() { return "/sd/station-logos/udp-art40.tmp"; }
 
-#endif
   bool allocate() {
     void* memory = heap_caps_malloc(sizeof(Work), psramCaps);
     if (!memory) return false;
@@ -367,6 +352,9 @@ class Client {
 
   void finish(Work& s) {
     closeSocket(s);
+#if AWC_UDP_ARTWORK_SD_CACHE
+    s.cache.cancel();
+#endif
     s.stage = Stage::Done;
   }
 
@@ -404,6 +392,8 @@ class Client {
           s.nextCredit = s.nextDisk = now;
 #if AWC_UDP_ARTWORK_SD_CACHE
           s.stage = Stage::Lookup;
+          s.readUs = 0;
+          return;
 #else
           download(s);
 #endif
@@ -455,53 +445,23 @@ class Client {
   }
 
 #if AWC_UDP_ARTWORK_SD_CACHE
-  static void lookup(Work& s, uint32_t now) {
-    s.nextDisk = now + 70;
-    constexpr char prefix[] = "/sd/station-logos/u";
-    constexpr char hex[] = "0123456789abcdef";
-    memcpy(s.path, prefix, sizeof(prefix) - 1);
-    char* p = s.path + sizeof(prefix) - 1;
-    for (const auto c : s.image.id) {
-      *p++ = hex[c >> 4];
-      *p++ = hex[c & 15];
-    }
-    memcpy(p, ".bin", 5);
-    download(s);
-    if (!displayCacheReady()) return;
-    const int fd = ::open(s.path, O_RDONLY);
-    if (fd < 0) return;
-    struct stat info{};
-    uint8_t header[4];
-    if (::fstat(fd, &info) == 0 && info.st_size >= 8 &&
-        size_t(info.st_size) <= artworkUdp::imageLimit + sizeof(header) &&
-        ::read(fd, header, sizeof(header)) == sizeof(header)) {
-      s.image.size = size_t(info.st_size) - sizeof(header);
-      s.image.expectedCrc = artworkUdp::read32(header);
+  void readCache(Work& s) {
+    using Result = ArtworkCache::Result;
+    const uint32_t start = micros();
+    const Result result = s.stage == Stage::Read ? s.cache.readBlock(s.image) :
+        (displayCacheReady() ? s.cache.lookup(s.image) : Result::Miss);
+    s.readUs += micros() - start;
+    vTaskDelay(1);
+    s.nextDisk = millis() + 32;
+    if (result == Result::More) {
       s.stage = Stage::Read;
-    }
-    ::close(fd);
-  }
-
-  void readCache(Work& s, uint32_t now) {
-    s.nextDisk = now + 70;
-    const int fd = ::open(s.path, O_RDONLY);
-    if (fd < 0) {
-      download(s);
       return;
     }
-    const size_t offset = s.image.received;
-    const size_t count = std::min(artworkUdp::chunkSize, s.image.size - offset);
-    const ssize_t n = ::lseek(fd, offset + 4, SEEK_SET) < 0 ? -1 :
-                      ::read(fd, s.image.bytes + offset, count);
-    ::close(fd);
-    if (n != static_cast<ssize_t>(count)) {
-      download(s);
-      return;
-    }
-    s.image.append(count);
-    if (!s.image.complete()) return;
-    if (!s.image.verified()) {
-      ++rejected_;
+    const bool hit = result == Result::Hit;
+    trace("[ART SD] hit=%u read_us=%u heap=%u min=%u\n", unsigned(hit), s.readUs,
+          unsigned(heap_caps_get_free_size(internalCaps)),
+          unsigned(heap_caps_get_minimum_free_size(internalCaps)));
+    if (!hit) {
       download(s);
       return;
     }
@@ -509,7 +469,6 @@ class Client {
     closeSocket(s);
     s.stage = Stage::Decode;
   }
-
 #endif
   static uint32_t readJpeg(void* arg, uint8_t* dest, uint32_t wanted) {
     auto& io = *static_cast<Decoder*>(arg);
@@ -577,49 +536,31 @@ class Client {
 #if AWC_UDP_ARTWORK_SD_CACHE
     if (s.fromCache) {
       ++cacheHits_;
-    } else {
-      s.stage = Stage::SaveStart;
-      s.nextDisk = millis() + 150;
+    } else if (s.cache.canSave()) {
+      s.cache.start();
+      s.stage = Stage::Save;
+      s.nextDisk = millis() + 1000;
+      s.deadline = millis() + 120000;
     }
 #endif
     return true;
   }
 
 #if AWC_UDP_ARTWORK_SD_CACHE
-  void saveCache(Work& s, uint32_t now) {
-    s.nextDisk = now + 100;
-    if (s.stage == Stage::SaveCommit) {
-      ::unlink(s.path);
-      s.committed = ::rename(tempPath(), s.path) == 0;
-      finish(s);
-      return;
-    }
-    const bool start = s.stage == Stage::SaveStart;
-    if (start && !displayCacheReady()) {
-      finish(s);
-      return;
-    }
-    const int fd = ::open(tempPath(), start ? O_WRONLY | O_CREAT | O_TRUNC : O_WRONLY | O_APPEND, 0666);
-    if (fd < 0) {
-      finish(s);
-      return;
-    }
-    bool ok;
-    if (start) {
-      uint8_t header[4];
-      artworkUdp::write32(header, s.image.expectedCrc);
-      ok = ::write(fd, header, sizeof(header)) == sizeof(header);
-      s.saved = 0;
-      s.stage = Stage::SaveData;
-    } else {
-      const size_t count = std::min(artworkUdp::chunkSize, s.image.size - s.saved);
-      ok = ::write(fd, s.image.bytes + s.saved, count) == static_cast<ssize_t>(count);
-      if (ok) s.saved += count;
-      if (s.saved == s.image.size) s.stage = Stage::SaveCommit;
-    }
-    if (::close(fd) != 0 || !ok) finish(s);
+  void saveCache(Work& s) {
+    using Result = ArtworkCache::Result;
+    const uint32_t start = micros();
+    const Result result = s.cache.save(s.image, s.saved);
+    const uint32_t elapsed = micros() - start;
+    s.writeUs += elapsed;
+    if (elapsed > s.maxWriteUs) s.maxWriteUs = elapsed;
+    ++s.writes;
+    vTaskDelay(1);
+    s.nextDisk = millis() + 32;
+    if (result == Result::More) return;
+    s.committed = result == Result::Saved;
+    finish(s);
   }
-
 #endif
   template<typename... Args>
   static bool trace(const char* format, Args... args) {
@@ -631,6 +572,12 @@ class Client {
   }
 
   static void done(const Work& s) {
+#if AWC_UDP_ARTWORK_SD_CACHE
+    if (s.writes || s.deferred)
+      trace("[ART SD] ok=%u bytes=%u write_us=%u max_us=%u defer=%u evict=%u\n",
+            unsigned(s.committed), unsigned(s.saved), s.writeUs, s.maxWriteUs,
+            s.deferred, s.cache.evicted);
+#endif
     trace("[ART DONE] shown=%u heap=%u min=%u largest=%u stack_free=%u max_service_us=%u\n",
           unsigned(s.shown), unsigned(heap_caps_get_free_size(internalCaps)),
           unsigned(heap_caps_get_minimum_free_size(internalCaps)),

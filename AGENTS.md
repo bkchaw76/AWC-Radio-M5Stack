@@ -25,3 +25,9 @@ The exact 03.1.29 ELF (SHA-256 `5e0c03b76d5673776b59f753ce58c0c47d1fa506a8100c6b
 - Retain Wi-Fi modem sleep, watchdog, dual-mode controller, profiles including Mesh, existing BLE release policy, task stacks and scheduling, global 4096-byte allocation threshold, PCM, SBC, speaker DSP, UI and metadata. Preserve .42 artwork safety limits and disabled album SD cache. No BTstack or server changes.
 - Compare internal free/minimum/largest and PSRAM before and after A2DP, at STARTED playback and after reconnection. [BT STACK] reports minimum remaining bytes on the first playing statistics tick per generation and at most once a minute thereafter. -1 means task not found. No continuous tracing.
 - Validate cold Bluetooth and speaker boots, remembered receiver and volume, reconnect, station changes, Singapore and GTA text, artwork across songs, SD station logos, output switching both ways and sustained playback. Record [ART SAFE] separately. A run with artwork suspended cannot establish active artwork stability. Check watchdog, underruns, short writes, losses and recovery counters. Treat 40 KiB free as a measurement goal, not an assumed saving.
+
+## 03.1.44 experimental SD artwork cache
+
+- Roll back to .43 at cd18af28cb549fd016165564b62417373af79d90. Reuse its exact verified Bluetooth archive from run 48905121270 and keep the SDK and playback checks above.
+- Album caching is enabled for this experiment. Keep the .41 CRC prefix and filename. Never return to per-KiB open/close. Only the display task may access the cache. Keep driver yields scoped to album operations and the historical heap cutoff intact.
+- Test a miss then a hit after reboot, switching during a write, absent/full/slow SD, eviction, both outputs and sustained Bluetooth playback. Compare [ART SD], [ART DONE], [ART SAFE], audio counters and watchdog behavior against .43. Do not change GTA streaming here.

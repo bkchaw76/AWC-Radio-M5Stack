@@ -1,17 +1,11 @@
-name: AudioTools AAC 03.1.43 Bluedroid PSRAM first
+name: AudioTools AAC 03.1.44 SD artwork cache
 on:
   push:
-    branches: [test/audiotools-aac-03143-bt-psram]
+    branches: [test/audiotools-aac-03144-sd-artwork]
   workflow_dispatch:
-    inputs:
-      sdk_run:
-        description: 'Optional trusted earlier run in this repository with the identical SDK recipe'
-        required: false
-        type: string
-      sdk_hash:
-        description: 'Required SHA256 of libbt.a when reusing an earlier run'
-        required: false
-        type: string
+permissions:
+  actions: read
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -35,45 +29,32 @@ jobs:
         run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/volume_ui.cpp -o /tmp/core2-volume-ui-test && /tmp/core2-volume-ui-test
       - name: Check artwork offer matching and UDP JPEG assembly
         run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/udp_artwork.cpp -o /tmp/core2-udp-artwork-test && /tmp/core2-udp-artwork-test
+      - name: Check legacy artwork, cancellation, CRC, short writes and eviction
+        run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Itests/fat -Isrc tests/art_sd.cpp -o /tmp/core2-cache && /tmp/core2-cache
       - name: Install pinned .42 Arduino framework and toolchain
         run: pio pkg install -e m5stack-core2
       - name: Identify SDK recipe
         id: recipe
         run: echo "key=esp32-bt-4.4.7-${{ hashFiles('scripts/bt_sdk.py', 'scripts/bt_sdk.sh') }}" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        id: cache
-        if: ${{ !inputs.sdk_run }}
-        with:
-          path: bt-sdk
-          key: ${{ steps.recipe.outputs.key }}
       - uses: actions/download-artifact@v4
-        if: ${{ inputs.sdk_run }}
         with:
           name: ${{ steps.recipe.outputs.key }}
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.sdk_run }}
+          run-id: '48905121270'
           path: bt-sdk
-      - name: Rebuild the ESP-IDF Bluetooth component on cache miss
-        if: ${{ !inputs.sdk_run && steps.cache.outputs.cache-hit != 'true' }}
-        run: |
-          python scripts/bt_sdk.py prepare
-          bash scripts/bt_sdk.sh
       - name: Verify SDK inputs, configuration, object list and Xtensa relocations
         env:
-          SDK_RUN: ${{ inputs.sdk_run }}
-          SDK_HASH: ${{ inputs.sdk_hash }}
+          SDK_HASH: '848a2890c145dc01b200fe951b2f1ba8ace9f7b2a88eddddcdaae8ed74cdebfd'
           AWC_RUNNER_TYPE: ${{ runner.environment }}
         run: |
           (cd bt-sdk && sha256sum -c SHA256SUMS)
-          if [[ -n "$SDK_RUN" ]]; then
-            test "$SDK_HASH" = "$(sha256sum bt-sdk/libbt.a | cut -d' ' -f1)"
-          fi
+          test "$SDK_HASH" = "$(sha256sum bt-sdk/libbt.a | cut -d' ' -f1)"
           python scripts/bt_sdk.py install
+      - run: python scripts/art_sd.py
       - run: pio run
       - name: Verify preferred allocator in final Bluedroid functions
         run: python scripts/bt_sdk.py linked
       - uses: actions/cache/save@v4
-        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         with:
           path: bt-sdk
           key: ${{ steps.recipe.outputs.key }}
@@ -92,11 +73,11 @@ jobs:
           cp "$boot_app" "$build/boot_app0.bin"
           python "$esptool" --chip esp32 image_info "$build/bootloader.bin"
           python "$esptool" --chip esp32 image_info "$build/firmware.bin"
-          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.43-UDP-Metadata-Test-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
+          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.44-UDP-Metadata-Test-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
           python - <<'PY'
           from pathlib import Path
           p = Path('.pio/build/m5stack-core2')
-          data = (p / 'AWC-Radio-Core2-03.1.43-UDP-Metadata-Test-Full.bin').read_bytes()
+          data = (p / 'AWC-Radio-Core2-03.1.44-UDP-Metadata-Test-Full.bin').read_bytes()
           assert data[0x1000] == 0xe9 and data[0x10000] == 0xe9
           for offset, name in [(0x8000, 'partitions.bin'), (0xe000, 'boot_app0.bin'), (0x10000, 'firmware.bin')]:
               source = (p / name).read_bytes()
@@ -106,15 +87,15 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: AWC-Radio-Core2-03.1.43-UDP-Metadata-Test-Full
+          name: AWC-Radio-Core2-03.1.44-UDP-Metadata-Test-Full
           include-hidden-files: true
           if-no-files-found: error
           path: |
-            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.43-UDP-Metadata-Test-Full.bin
+            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.44-UDP-Metadata-Test-Full.bin
             Inter-OFL.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: audiotools-aac-03.1.43-udp-metadata-test
+          name: audiotools-aac-03.1.44-udp-metadata-test
           include-hidden-files: true
           if-no-files-found: error
           path: |
@@ -147,7 +128,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: firmware-symbols-03.1.43
+          name: firmware-symbols-03.1.44
           include-hidden-files: true
           path: |
             .pio/build/**/*.map
