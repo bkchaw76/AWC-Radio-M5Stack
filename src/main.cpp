@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.44 requires the verified custom Bluedroid SDK"
+#error "03.1.45 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -667,6 +667,65 @@ static void sampleDisplayAudio(bool playing, uint32_t now){
  if(!uiStableSince.load())uiStableSince=now;
 }
 
+// Only awc-http touches the client and parser. Sample small counters from
+// loopTask, keeping printf and its stack use off the HTTP receive path.
+static RadioChunks radioChunks;
+struct RadioRxStats {
+ std::atomic<unsigned> gap{0}, poll{0}, readUs{0}, ring{0}, fence{0};
+ std::atomic<unsigned> phase{0}, idle{0}, left{0}, raw{0}, cause{0};
+ bool offered=false;
+ uint32_t previous=0; // time after the previous receive call, HTTP task only
+
+ static void peak(std::atomic<unsigned>& field,unsigned value){
+   unsigned old=field.load(std::memory_order_relaxed);
+   while(value>old && !field.compare_exchange_weak(old,value,std::memory_order_relaxed)){}
+ }
+ static const char* name(unsigned p){
+   static const char* const names[]={"plain","size","data","crlf","trailers","end","bad","full","boundary","off"};
+   return p<sizeof(names)/sizeof(names[0])?names[p]:"?";
+ }
+ void pause(unsigned state){
+   previous=0;
+   phase.store(state);
+   idle.store(0);
+   raw.store(0);
+   left.store(0);
+ }
+ void log(){
+   Serial.printf("[HTTP RX] state=%s idle_ms=%u raw=%u left=%u gap_ms=%u poll_us=%u read_us=%u full=%u boundary=%u\n",
+     name(phase.load()),idle.load(),raw.load(),left.load(),gap.exchange(0),
+     poll.exchange(0),readUs.exchange(0),ring.exchange(0),fence.exchange(0));
+   unsigned c=cause.exchange(0);
+   if(c)Serial.printf("[HTTP CAUSE] state=%s raw=%u tcp=%u wifi=%u\n",
+     name(c&15u),(c>>8)&65535u,(c>>4)&1u,(c>>5)&1u);
+ }
+};
+static RadioRxStats radioRx;
+
+// Count progress on framing as transport activity, never as AAC. Return
+// only HTTP body bytes to the existing positioned metadata stripper.
+static __attribute__((noinline)) size_t pollRadio(uint8_t* buf,size_t capacity,uint32_t& last){
+ const uint32_t now=millis();
+ if(radioRx.previous)RadioRxStats::peak(radioRx.gap,now-radioRx.previous);
+ const uint32_t before=radioChunks.framingBytes();
+ const uint32_t start=micros();
+ const int avail=urlPtr->available();
+ radioRx.offered=avail>0;
+ const uint32_t polled=micros();
+ const size_t wire=avail>0?urlPtr->readBytes(buf,min((size_t)avail,capacity)):0;
+ const uint32_t finished=micros();
+ radioRx.previous=millis();
+ if(wire || radioChunks.framingBytes()!=before)last=radioRx.previous;
+ RadioRxStats::peak(radioRx.poll,polled-start);
+ RadioRxStats::peak(radioRx.readUs,finished-polled);
+ radioRx.phase.store(unsigned(radioChunks.phase()));
+ radioRx.left.store(radioChunks.remaining());
+ radioRx.raw.store(radioChunks.phase()==RadioChunks::Phase::Plain?
+   (avail>int(wire)?unsigned(avail)-unsigned(wire):0u):radioChunks.pending());
+ radioRx.idle.store(radioRx.previous-last);
+ return wire;
+}
+
 static void networkTask(void*){
  uint8_t chunk[1024];
  bool opened=false,deadPending=false;
@@ -679,6 +738,7 @@ static void networkTask(void*){
    uint32_t now=millis();
    if(!netWanted.load()){
      if(opened){
+       radioRx.pause(9);
        urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;
        // If an earlier boundary is pending, no new data has been published.
        if(!boundary.load()){boundaryAt=nh.load();boundary=true;}
@@ -724,6 +784,8 @@ static void networkTask(void*){
        snprintf(request,sizeof(request),"%s&awc_icy=1",stream);
        stream=request;
      }
+     radioChunks.reset(false);
+     radioRx.pause(9);
      opened=urlPtr->begin(stream,"*/*");
      if(opened && sessionSingapore){
        uint32_t interval=0;
@@ -751,9 +813,13 @@ static void networkTask(void*){
    // Wait for decoder reset before publishing bytes of the next session.
    // Opening the connection itself overlaps draining the old session.
    uint32_t h=nh.load(std::memory_order_relaxed),free=NET_CAP-(h-nt.load(std::memory_order_acquire));
-   if(boundary.load() || free<sizeof(chunk)){last=now;deadPending=false;delay(5);continue;}
-   int avail=urlPtr->available();
-   const size_t wire=avail>0?urlPtr->readBytes(chunk,min((size_t)avail,sizeof(chunk))):0;
+   const bool waiting=boundary.load();
+   if(waiting || free<sizeof(chunk)){
+     if(waiting)++radioRx.fence;else ++radioRx.ring;
+     radioRx.pause(waiting?8:7);
+     last=now;deadPending=false;delay(5);continue;
+   }
+   const size_t wire=pollRadio(chunk,sizeof(chunk),last);
    const size_t n=sessionSingapore?singaporeMetadata->strip(chunk,wire,h):wire;
    now=millis();
    if(wire){last=now;deadPending=false;}
@@ -763,10 +829,17 @@ static void networkTask(void*){
      if(sessionSingapore)singaporeLegacy.store(sessionLegacy,std::memory_order_relaxed);
      nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);
    }
-   bool dead=!wire && !httpClientPtr->connected() && avail<=0;
+   // A valid final chunk or broken framing ends this response even on a
+   // persistent socket. Use the same 500 ms dead-response grace period.
+   bool dead=radioChunks.terminal() || (!wire && !httpClientPtr->connected() && !radioRx.offered);
    if(dead){if(!deadPending){deadPending=true;deadSince=now;}}
    else deadPending=false;
    if((deadPending && now-deadSince>=500)||now-last>=5000||WiFi.status()!=WL_CONNECTED){
+     const int pending=httpClientPtr->available();
+     radioRx.cause.store(0x80000000u | unsigned(radioChunks.phase()) |
+       (httpClientPtr->connected()?16u:0u) | (WiFi.status()==WL_CONNECTED?32u:0u) |
+       ((pending>0?unsigned(pending):0u)&65535u)<<8);
+     radioRx.pause(9);
      Serial.printf("[NET RECOVERY] dead=%d idle=%u fill=%u\n",dead,(unsigned)(now-last),(unsigned)netFill());
      urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;netRecoveries.fetch_add(1);
      boundaryAt=nh.load();boundary=true;retry=millis()-500;
@@ -880,7 +953,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.44 - AAC-LC 128kbps - Core2 Bluedroid PSRAM first + SD artwork");
+ Serial.println("AudioTools AAC 03.1.45 - AAC-LC 128kbps - Core2 incremental HTTP + BT PSRAM first + SD artwork");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -939,6 +1012,7 @@ void setup(){
  httpClient.setTimeout(3);
  static URLStream url(httpClient);
  url.setTimeout(3000);
+ url.httpRequest().awcReader=&radioChunks;
  mem("after URLStream constructor");
  static AACDecoderHelix aac;
  mem("after Helix constructor");
@@ -1081,6 +1155,7 @@ void loop(){
  if(now-lastLogMs>=5000){
    Serial.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaNow.state),(unsigned)recoveries,(unsigned)now);
    Serial.printf("[NET] rx=%u B/s fill=%u/%u boundary=%d stack_free=%u\n",(unsigned)((uint64_t)netBytes.exchange(0)*1000/(now-lastLogMs)),(unsigned)netFill(),(unsigned)NET_CAP,(int)boundary.load(),(unsigned)stackFree.load());
+   radioRx.log();
    Serial.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
    auto pcm=audio_tools::awc_pcm_snapshot();
    if(usingBluetooth && (pcm.underruns || pcm.short_writes))uiStableSince=0;

@@ -16,13 +16,49 @@ if new not in s:
     p.write_text(s.replace(old, new))
 print("AWC: AudioTools Host header port patch applied")
 
-# Restartable shutdown for pinned ESP32-A2DP v1.8.7: deinit without releasing Classic BT.
 def replace_once(s, old, new):
     if new in s:
         return s
     if s.count(old) != 1:
         raise RuntimeError("AWC BT patch target changed: " + old)
     return s.replace(old, new)
+
+# .45: only the persistent radio request opts in. Leave every other
+# request, including catalogue, logos and plain HTTP bodies, on stock paths.
+def patch_radio_http(http_dir, source):
+    (http_dir / "RadioChunks.h").write_bytes((source / "RadioChunks.h").read_bytes())
+    p = http_dir / "HttpRequest.h"
+    s = p.read_text()
+    s = replace_once(s, '#include "HttpChunkReader.h"',
+                     '#include "HttpChunkReader.h"\n#include "RadioChunks.h"')
+    s = replace_once(s, "  HttpRequest() = default;", """  HttpRequest() = default;
+  ::RadioChunks* awcReader = nullptr;
+  bool awcChunked() { return awcReader && reply_header.isChunked(); }""")
+    s = replace_once(s, "      return chunk_reader.available();",
+                     """      if (awcReader) return awcReader->available(*client_ptr);
+      return chunk_reader.available();""")
+    s = replace_once(s, "      return chunk_reader.read(*client_ptr, str, len);",
+                     """      if (awcReader) return len > 0 ? awcReader->read(*client_ptr, str, len) : 0;
+      return chunk_reader.read(*client_ptr, str, len);""")
+    s = replace_once(s, "      if (!chunk_reader.open(*client_ptr)) {",
+                     """      if (awcReader) {
+        awcReader->reset(true);
+      } else if (!chunk_reader.open(*client_ptr)) {""")
+    p.write_text(s)
+    p = http_dir / "URLStream.h"
+    s = p.read_text()
+    # begin() normally polls for first data before returning. Let the radio
+    # task own the first header too, including when a boundary holds reads.
+    old = "if (content_length >= 0 && wait_for_data) {"
+    new = "if (content_length >= 0 && wait_for_data && !request.awcChunked()) {"
+    if s.count(old) + s.count(new) != 2:
+        raise RuntimeError("Unexpected URLStream first-data gates")
+    p.write_text(s.replace(old, new))
+
+
+patch_radio_http(matches[0].parent, Path(env.subst("$PROJECT_DIR")) / "src")
+
+# Restartable shutdown for pinned ESP32-A2DP v1.8.7: deinit without releasing Classic BT.
 matches = list(root.glob("*/src/BluetoothA2DPCommon.cpp"))
 if len(matches) != 1:
     raise RuntimeError("Expected one BluetoothA2DPCommon.cpp")
