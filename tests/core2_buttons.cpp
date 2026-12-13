@@ -35,7 +35,101 @@ struct Fixture {
   }
 };
 
+static void checkInitialSnapshot() {
+  const Contacts::Point b{222,260,2,true}, c{303,260,1,true};
+  const Contacts::Point released{18,260,0,false};
+  for (bool reverse : {false,true}) {
+    for (auto other : {c, Contacts::Point{15,80,1,true}, Contacts::Point{165,265,1,true}}) {
+      Fixture f;
+      f.poll(100,{reverse ? other : b,reverse ? b : other});
+      assert(!f.down() && !f.clicks());
+      f.poll(120,{released,reverse ? b : other,reverse ? other : b});
+      assert(!f.down() && !f.clicks());
+      f.poll(620,{reverse ? b : other});
+      assert(!f.down() && !f.clicks() && !f.keys.volumeStep(620));
+      f.poll(640,{released});
+      assert(!f.down() && !f.clicks());
+      // One live ID plus cached release and duplicate slots is one finger.
+      f.poll(660,{reverse ? b : released,b,reverse ? released : b});
+      assert(f.down()==2 && f.keys.BtnB.wasPressed());
+      f.poll(680,{});
+      assert(f.clicks()==2);
+    }
+  }
+}
+
+static void checkOwnerLoss(bool stripExit) {
+  Fixture f;
+  const Contacts::Point a{18,260,0,true}, c{305,260,1,true};
+  f.poll(100,{a});
+  assert(!f.keys.volumeStep(100));
+  f.poll(320,{c,a});
+  f.poll(580,{a,c});
+  assert(f.down()==1 && !f.keys.volumeStep(580));
+  f.poll(600,{c,{302,261,0,true}});
+  assert(f.keys.BtnA.wasHold() && f.keys.volumeStep(600)==1);
+  // Remove the original ID without an explicit release, or move it off-strip.
+  if (stripExit) f.poll(800,{c,{18,239,0,true}});
+  else f.poll(800,{c});
+  assert(f.keys.BtnA.wasReleasedAfterHold() && !f.down() && !f.clicks());
+  assert(!f.keys.volumeStep(800));
+  f.poll(820,{a,c});
+  f.poll(1400,{c});
+  assert(!f.down() && !f.clicks() && !f.keys.volumeStep(1400));
+  f.poll(1420,{});
+  f.poll(1440,{c});
+  assert(f.keys.BtnC.wasPressed() && !f.keys.volumeStep(1440));
+  f.poll(1920,{c});
+  assert(!f.keys.volumeStep(1920));
+  f.poll(1940,{c});
+  assert(f.keys.volumeStep(1940)==3);
+}
+
+static void checkDebounceAndTimers() {
+  Fixture f;
+  auto& key=f.keys.BtnC;
+  assert(key.getDebounceThresh()==10 && key.getHoldThresh()==500);
+  const Contacts::Point c{305,260,1,true};
+  // Faster than normal polls to exercise the pinned debounce path.
+  f.poll(5,{c});
+  assert(!key.isPressed() && !f.keys.volumeStep(5));
+  f.poll(15,{c});
+  assert(key.wasPressed() && !key.wasHold() && !f.keys.volumeStep(15));
+  f.poll(514,{c});
+  assert(!key.wasHold() && !f.keys.volumeStep(514));
+  f.poll(515,{c});
+  assert(key.wasHold() && !key.wasClicked() && f.keys.volumeStep(515)==3);
+  f.poll(710,{c});
+  assert(!key.wasHold() && !f.keys.volumeStep(710));
+  f.poll(715,{}); // release not yet debounced when the next step is due
+  assert(key.isPressed() && !f.keys.volumeStep(715));
+  f.poll(725,{});
+  assert(key.wasReleasedAfterHold() && !key.wasClicked() && !f.keys.volumeStep(725));
+  // A release without a sampled hold is a click, even across a long poll gap.
+  f.poll(800,{c});
+  f.poll(1400,{});
+  assert(key.wasClicked() && !key.wasHold() && !key.wasReleasedAfterHold());
+  assert(!f.keys.volumeStep(1400));
+
+  // Distinct poll and M5.update clocks. Poll time owns the repeat schedule.
+  f.touch.points[0]=c;
+  f.touch.count=1;
+  f.keys.update(1510,1500);
+  assert(!f.keys.volumeStep(1500));
+  f.keys.update(2002,2000);
+  assert(!key.wasHold() && f.keys.volumeStep(2000)==3);
+  f.keys.update(2022,2020);
+  assert(key.wasHold() && !f.keys.volumeStep(2020));
+  f.keys.update(2262,2260);
+  assert(f.keys.volumeStep(2260)==3 && !f.keys.volumeStep(2260));
+  assert(!f.keys.volumeStep(2459) && f.keys.volumeStep(2460)==3);
+}
+
 int main() {
+  checkInitialSnapshot();
+  checkOwnerLoss(false);
+  checkOwnerLoss(true);
+  checkDebounceAndTimers();
   Fixture f;
   uint32_t t=100;
   // All X values, including 94/95, 239/240 and the measured ranges.
@@ -107,12 +201,15 @@ int main() {
     const int want=x<95 ? 1 : 3;
     v.poll(start,{{x,279,0,true}});
     assert(!v.keys.volumeStep(start));
-    for (unsigned dt : {480u,500u,680u,700u,900u}) {
+    for (unsigned dt : {499u,500u,699u,700u,899u,900u}) {
       v.poll(start+dt,{{170,265,0,true}});
-      assert(v.keys.volumeStep(start+dt)==((dt==480 || dt==680)?0:want));
+      assert(v.keys.volumeStep(start+dt)==((dt==500 || dt==700 || dt==900) ? want : 0));
+      const auto& key=want==1 ? v.keys.BtnA : v.keys.BtnC;
+      assert(key.wasHold()==(dt==500));
     }
     v.poll(start+920,{});
     assert(!v.clicks() && !v.keys.volumeStep(start+920));
+    assert((want==1 ? v.keys.BtnA : v.keys.BtnC).wasReleasedAfterHold());
   }
 
   // The deferred .53 summary retains raw drift and reports only mapped B.
