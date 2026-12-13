@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.53 requires the verified custom Bluedroid SDK"
+#error "03.1.54 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -22,6 +22,7 @@
 #include "VolumeOverlay.h"
 #include "PeriodicReport.h"
 #include "TouchTrace.h"
+#include "Core2Buttons.h"
 #include "SetupPanel.h"
 #include "DisplayTheme.h"
 #include <esp_bt.h>
@@ -192,9 +193,7 @@ static std::atomic<bool> lightRequested{false};
 static constexpr char themeKey[]="displayTheme";
 static constexpr char volumeKey[]="volumePercent";
 static std::atomic<uint32_t> volumeNotice{volumeUi::hidden};
-static int heldButton=-1;
-static uint32_t holdStart=0,lastVolumeStep=0,lastTouchPoll=0;
-static bool touchGesture=false;
+static uint32_t lastTouchPoll=0;
 static constexpr unsigned MAX_STATIONS=128;
 static char (*stationUrls)[512]=nullptr;
 static char* stationNames[MAX_STATIONS]={};
@@ -503,16 +502,9 @@ static void changeStation(int delta){
  if(!logoWorker)drawStationName(next);
  Serial.printf("[STATION] tap=%c requested=%u/%u %s\n",delta<0?'A':'C',next+1,stationCount,stationUrls[next]);
 }
-// M5Unified owns the touch controller and PMIC.
-static int readVolumeButton(){
- if(M5.BtnA.isPressed()) return 1;
- if(M5.BtnC.isPressed()) return 3;
- if(M5.BtnB.isPressed() || M5.Touch.getCount()>0) return 0;
- return -1;
-}
-static void saveVolumeIfIdle(uint32_t now){
+static void saveVolumeIfIdle(uint32_t now,bool held){
  const unsigned level=volumePercent;
- if(!volumePreference.due(level,now,M5.BtnA.isPressed() || M5.BtnC.isPressed()))return;
+ if(!volumePreference.due(level,now,held))return;
  Preferences p;
  bool saved=false;
  if(p.begin("awc-radio",false)){
@@ -523,8 +515,8 @@ static void saveVolumeIfIdle(uint32_t now){
  volumePreference.finished(level,now,saved);
  if(!saved)Serial.println("[VOLUME] could not save setting");
 }
-static void saveThemeIfIdle(uint32_t now){
- if(!themePreference.due(now,M5.BtnB.isPressed()))return;
+static void saveThemeIfIdle(uint32_t now,bool held){
+ if(!themePreference.due(now,held))return;
  Preferences p;
  bool saved=false;
  const uint8_t value=themePreference.selected;
@@ -540,10 +532,12 @@ static void serviceVolume(){
  if(now-lastTouchPoll<20) return;
  lastTouchPoll=now;
  M5.update();
- touchTrace.sample(now,M5);
- saveVolumeIfIdle(now);
- saveThemeIfIdle(now);
- if(M5.BtnB.wasHold()){
+ static Core2Buttons<m5::Touch_Class> radioButtons(M5.Touch);
+ radioButtons.update(M5.getUpdateMsec(),now);
+ touchTrace.sample(now,radioButtons);
+ saveVolumeIfIdle(now,radioButtons.BtnA.isPressed() || radioButtons.BtnC.isPressed());
+ saveThemeIfIdle(now,radioButtons.BtnB.isPressed());
+ if(radioButtons.BtnB.wasHold()){
    setupDetails.store(false);
    if(setupPage.load()){
      touchTrace.action("exitSetup");
@@ -558,21 +552,19 @@ static void serviceVolume(){
      volumeNotice.store(volumeUi::hidden,std::memory_order_relaxed);
      setupPage.store(true);
    }
-   touchGesture=false;
-   heldButton=-1;
    refreshSetup();
    return;
  }
  if(setupPage.load()){
-   if(M5.BtnA.wasClicked() || M5.BtnC.wasClicked()){
-     const bool back=M5.BtnA.wasClicked();
+   if(radioButtons.BtnA.wasClicked() || radioButtons.BtnC.wasClicked()){
+     const bool back=radioButtons.BtnA.wasClicked();
      touchTrace.action(setupDetails.load()?(back?"page-":"page+"):(back?"menu-":"menu+"));
      auto choice=setupUi::step(setupChoice.load(),back,setupDetails.load());
      while(!logoWorker && setupUi::info(choice))choice=setupUi::step(choice,back,false);
      setupChoice.store(choice);
      setupStatus.store(SetupStatus::None);
      refreshSetup();
-   }else if(M5.BtnB.wasClicked()){
+   }else if(radioButtons.BtnB.wasClicked()){
      const auto selected=setupChoice.load();
      if(selected==SetupItem::Theme){
        touchTrace.action("theme");
@@ -613,22 +605,16 @@ static void serviceVolume(){
    }
    return;
  }
- if(M5.BtnA.wasClicked())changeStation(-1);
- else if(M5.BtnC.wasClicked())changeStation(1);
- else if(M5.BtnB.wasClicked() && logoWorker){
+ if(radioButtons.BtnA.wasClicked())changeStation(-1);
+ else if(radioButtons.BtnC.wasClicked())changeStation(1);
+ else if(radioButtons.BtnB.wasClicked() && logoWorker){
    touchTrace.action(nowPlayingPage.load()?"radio":"nowPlaying");
    nowPlayingPage.store(!nowPlayingPage.load());
    ++displayRevision;
    xTaskNotifyGive(logoWorker);
  }
- int button=readVolumeButton();
- if(button==-1){touchGesture=false;heldButton=-1;return;}
- if(!touchGesture){
-   touchGesture=true;heldButton=button;holdStart=now;lastVolumeStep=now;
- }
- if(button!=heldButton){heldButton=-1;return;}
- if((button!=1 && button!=3)||now-holdStart<500||now-lastVolumeStep<200) return;
- lastVolumeStep=now;
+ const int button=radioButtons.volumeStep(now);
+ if(!button)return;
  touchTrace.action(button==1?"vol-":"vol+");
  int next=constrain(volumePercent+(button==1?-5:5),0,100);
  if(next!=volumePercent){
@@ -1077,7 +1063,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.53 - AAC-LC 128kbps - Core2 Touch Diagnostics");
+ Serial.println("AudioTools AAC 03.1.54 - AAC-LC 128kbps - Core2 Touch Mapping Correction");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
