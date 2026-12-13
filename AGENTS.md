@@ -105,3 +105,15 @@ The exact 03.1.29 ELF (SHA-256 `5e0c03b76d5673776b59f753ce58c0c47d1fa506a8100c6b
 - Treat inaccessible profile namespaces and uncertain generation reads as storage failures. Test interrupted deletion, durable writes followed by readback failure, cleanup retry, and the final private touch release.
 - The awc-wifi namespace holds two versioned blobs. Never log credentials, key positions or private touch samples. Do not upload NVS or device dumps. The existing partition configuration does not guarantee encrypted credential storage. Legacy awc-radio keys stay available to .54 unless explicitly forgotten. Forgetting is logical removal, not physical flash sanitization.
 - Test offline cold boot, empty/full/failed NVS, legacy migration, power cycling and interrupted writes. Exercise wrong passwords and restore, open and secured APs, same-name networks of different security, profile disable, fallback, forget active and server unavailable. Cancel during scan, association, DHCP and restore. Run 30 scans with A2DP connected and 20 AP changes. Check transient and settled internal heap, largest block, PSRAM, task margins, callback losses, no progressive leaks, no stale sessions, no reboots. Verify both themes and no password diagnostics. Repeat SG and GTA, artwork, cache, Bluetooth, speaker and output switching with 60 minutes per output. Separate intentional pauses from normal playback.
+
+## Verified multi-subnet radio access
+
+The user confirmed that clients on all three IPv4 subnets work with the existing server branch and Docker image. Keep the current Compose build context, server address `192.168.8.8`, HTTP port `8088` and UDP mapping `192.168.8.8:8089:8089/udp`.
+
+The only Compose setting that needs changing is the following entry under `environment` for `awc-radio-web`.
+
+```yaml
+RADIO_UDP_ALLOWED_CIDR: "192.168.8.0/24,192.168.30.0/24,192.168.40.0/24"
+```
+
+Keep the experimental multi-subnet server branch unmerged. No additional HTTP allowlist, wider UDP binding, image rebuild or firmware change is required for this setup.
