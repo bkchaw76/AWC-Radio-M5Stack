@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.47 requires the verified custom Bluedroid SDK"
+#error "03.1.48 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -971,7 +971,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.47 - AAC-LC 128kbps - Core2 deferred reports + incremental HTTP + SD artwork");
+ Serial.println("AudioTools AAC 03.1.48 - AAC-LC 128kbps - Core2 artwork restoration + deferred reports");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");

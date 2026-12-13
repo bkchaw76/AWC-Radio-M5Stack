@@ -918,7 +918,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   if (!visible) {
     view->visible = false;
 #if AWC_UDP_ARTWORK
-    album.cancel(!request.artworkEnabled.load());
+    album.hide(request.artworkEnabled.load(), request.stationGeneration, view->title, view->artist);
 #endif
 #if AWC_UDP_METADATA
     reportSingaporeCues(*view, request);
