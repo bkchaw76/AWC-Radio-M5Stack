@@ -36,6 +36,8 @@ static radioWifi::Privacy wifiPrivacy;
 static std::atomic<unsigned> wifiHold{0},httpAck{0},displayAck{0};
 static std::atomic<bool> wifiLost{false};
 static bool parked=false;
+static bool btWasConnected=false;
+static std::atomic<bool> netWanted{false};
 
 static uint32_t pcmWriteUs=0;
 static uint32_t pcmDelivered=0;
@@ -179,6 +181,7 @@ static uint32_t pcmOutputUs=0;
 static uint32_t decodeUs=0,decodeCalls=0,decodeAccepted=0,decodeMaxUs=0;
 static uint32_t btLosses=0,btDownSince=0,maxCopyMs=0,microStalls=0;
 static bool btConnectedThisBoot=false;
+static radioWifi::RecoveryTimer recoveryTimer;
 static constexpr uint32_t BT_RECONNECT_TIMEOUT_MS=60000;
 static constexpr uint32_t DEAD_SOCKET_DEBOUNCE_MS=500;
 static uint32_t deadSocketSinceMs=0;
@@ -211,39 +214,28 @@ static std::atomic<unsigned> requestedStation{0};
 static TaskHandle_t logoWorker=nullptr;
 static constexpr char DEFAULT_STATION_NAME[]="Emotion 98.3";
 static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
-static void loadStationCatalog(char* json,size_t bytes){
+static void loadStationCatalog(JsonArray stations){
  if(!stationUrls) stationUrls=(char (*)[512])heap_caps_malloc(MAX_STATIONS*512,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
  if(!stationUrls){Serial.println("[STATIONS] PSRAM allocation failed");return;}
- {
-   JsonDocument doc;
-   DeserializationError error=deserializeJson(doc,json,bytes);
-   if(error){
-     Serial.printf("[STATIONS] JSON error: %s\n",error.c_str());
-   }else{
-     JsonArray stations=doc.as<JsonArray>();
-     if(stations.isNull())stations=doc["stations"].as<JsonArray>();
-     if(stations.isNull())Serial.println("[STATIONS] missing station array");
-     for(JsonObject item:stations){
-       const char* name=item["name"];
-       if(!name || !*name || stationCount>=MAX_STATIONS)continue;
-       String url="http://192.168.8.8:8088/api/stations/";
-       for(const unsigned char* p=(const unsigned char*)name;*p;++p){
-         unsigned char c=*p;
-         if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'||c=='~')url+=(char)c;
-         else {char hex[4];snprintf(hex,sizeof(hex),"%%%02X",(unsigned)c);url+=hex;}
-       }
-       url+="/stream?codec=aac&bitrate=128";
-       if(url.length()>=512)continue;
-       size_t nameSize=strlen(name)+1;
-       char* displayName=(char*)heap_caps_malloc(nameSize,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-       if(displayName)memcpy(displayName,name,nameSize);
-       stationNames[stationCount]=displayName;
-       const char* category=item["category"];
-       singaporeStation[stationCount]=item["native_stream"]==true &&
-         category && strcmp(category,"Singapore Radio")==0;
-       strlcpy(stationUrls[stationCount++],url.c_str(),512);
-     }
+ for(JsonObject item:stations){
+   const char* name=item["name"];
+   if(!name || !*name || stationCount>=MAX_STATIONS)continue;
+   String url="http://192.168.8.8:8088/api/stations/";
+   for(const unsigned char* p=(const unsigned char*)name;*p;++p){
+     unsigned char c=*p;
+     if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'||c=='~')url+=(char)c;
+     else {char hex[4];snprintf(hex,sizeof(hex),"%%%02X",(unsigned)c);url+=hex;}
    }
+   url+="/stream?codec=aac&bitrate=128";
+   if(url.length()>=512)continue;
+   size_t nameSize=strlen(name)+1;
+   char* displayName=(char*)heap_caps_malloc(nameSize,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+   if(displayName)memcpy(displayName,name,nameSize);
+   stationNames[stationCount]=displayName;
+   const char* category=item["category"];
+   singaporeStation[stationCount]=item["native_stream"]==true &&
+     category && strcmp(category,"Singapore Radio")==0;
+   strlcpy(stationUrls[stationCount++],url.c_str(),512);
  }
  Serial.printf("[STATIONS] loaded=%u\n",stationCount);
 }
@@ -574,10 +566,9 @@ static void serviceVolume(){
    return;
  }
  const bool managerVisible=wifiMenu->visible();
- if(wifiPrivacy.suppress(managerVisible,M5.Touch.getCount()!=0)){
+ if(wifiPrivacy.protect(managerVisible,M5.Touch.getCount()!=0,touchTrace)){
    // Never collect password coordinates, including the final release.
    // Already published reports predate this screen.
-   if(!wifiPrivacy.cleared) {touchTrace=TouchTrace{};wifiPrivacy.cleared=true;}
    if(managerVisible) wifiMenu->input(radioButtons.BtnA.wasClicked(),radioButtons.BtnC.wasClicked(),
                                      radioButtons.BtnB.wasClicked(),radioButtons.BtnB.wasHold());
    return;
@@ -753,7 +744,6 @@ static bool mediaStarted(const MediaSnapshot& snap,uint32_t generation){
  return snap.connected && snap.state==ESP_A2D_AUDIO_STATE_STARTED &&
         snap.connectionGeneration==generation && snap.startedGeneration==generation;
 }
-static bool btWasConnected=false;
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
 static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
 
@@ -793,7 +783,7 @@ static_assert(RECOVERY_PREFILL <= NET_CAP, "AAC prefill must fit in the ring");
 static bool recoveryPrefill=true; // startup and recovery prefill, decoder task only
 static uint8_t* netData=nullptr;
 static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
-static std::atomic<bool> netWanted{false},netOnline{false},boundary{false},stationBoundary{false};
+static std::atomic<bool> netOnline{false},boundary{false},stationBoundary{false};
 static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std::memory_order_acquire);}
 
 // Best-effort UI traffic observes playback signals without owning audio state.
@@ -1092,7 +1082,7 @@ static bool switchOutput(PlaybackOutput next){
    if(!startBluetooth()){
      if(restoreSpeaker && !speakerPcm.begin(volumePercent))
        Serial.println("[OUTPUT] Could not restore Internal Speaker");
-     netWanted=speakerPcm.active();
+     netWanted=!wifiHold.load() && !parked && speakerPcm.active();
      resumePcm();
      return false;
    }
@@ -1102,6 +1092,7 @@ static bool switchOutput(PlaybackOutput next){
  // Intentional output changes never count as Bluetooth outages.
  btWasConnected=false;
  btConnectedThisBoot=false;
+ recoveryTimer.deferred=false;
  btDownSince=0;
  uiStableSince=0;
  netWanted=!wifiHold.load() && !parked && (next==PlaybackOutput::Speaker || a2dpPtr->isConnected());
@@ -1139,7 +1130,7 @@ void suspendRadio(){
  wakeDisplay();
 }
 bool released(){
- return workersReady(wifiHold.load(),httpAck.load(),displayAck.load(),boundary.load());
+ return workersReady(wifiHold,httpAck,displayAck,boundary);
 }
 void releaseRadio(bool play){
  // stationPcmPaused stays true until normal .54 prefill and output readiness.
@@ -1155,7 +1146,6 @@ void releaseRadio(bool play){
 }
 } // namespace radioWifi
 
-static void initializeRadio();
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
@@ -1204,90 +1194,110 @@ void setup(){
  wifiMenu->begin();
 }
 
-bool radioWifi::bootRadio(char* catalogue,size_t bytes){
- static Gate once;
- if(once.started)return ready;
- loadStationCatalog(catalogue,bytes);
- if(!stationCount || !once.claim(true,true))return false;
- initializeRadio();
- return ready;
-}
-
-static void initializeRadio(){
- mem("WiFi connected (modem sleep enabled)");
- for(unsigned i=0;i<stationCount;++i){
-   if(!singaporeStation[i])continue;
-   void* storage=heap_caps_malloc(sizeof(SingaporeMetadata),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-   if(storage)singaporeMetadata=new (storage) SingaporeMetadata;
-   else Serial.println("[SG TEXT] PSRAM allocation failed");
-   break;
- }
- restoreStation();
- drawStationName(requestedStation.load());
- prepareNowPlayingMetadata();
- mem("before A2DP constructor");
- static A2DPStream a2dp;
- mem("after A2DP constructor");
- mem("before URLStream constructor");
- static BoundedWiFiClient httpClient;
- httpClientPtr=&httpClient;
- httpClient.setTimeout(3);
- static URLStream url(httpClient);
- url.setTimeout(3000);
- url.httpRequest().awcReader=&radioChunks;
- mem("after URLStream constructor");
- static AACDecoderHelix aac;
- mem("after Helix constructor");
- static RadioPcmOutput pcm(a2dp);
- aac.addNotifyAudioChange(pcm);
- static EncodedAudioStream decoder((Print*)&pcm,&aac);
- mem("after decoder constructor");
- netData=(uint8_t*)heap_caps_malloc(NET_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
- if(!netData || !esp_ptr_external_ram(netData) || !esp_ptr_external_ram(netData+NET_CAP-1)){
-   heap_caps_free(netData);
-   netData=nullptr;
-   Serial.println("[NET] PSRAM allocation failed");
-   return;
- }
- Serial.printf("[NET] PSRAM verified: %u bytes; PSRAM free=%u bytes\n",
-               (unsigned)NET_CAP,(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
- url.setPowerSave(true);
- url.setConnectionClose(true);
- Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
- urlPtr=&url;
- aacPtr=&aac;
- decoderPtr=&decoder;
- a2dpPtr=&a2dp;
- if(!audio_tools::awc_pcm_init()){
-   Serial.println("[PCM] PSRAM allocation failed");
-   return;
- }
- Serial.printf("[PCM] Shared PSRAM ring capacity=%u bytes\n",(unsigned)a2dp.buffer().size());
- if(!switchOutput(savedOutput)){
-   const auto fallback=savedOutput==PlaybackOutput::Bluetooth?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
-   switchOutput(fallback);
- }
- Serial.printf("[VOLUME] %d%% - hold A/C to adjust\n",volumePercent);
- if(!resetCodec()){Serial.println("[AAC] decoder init failed");return;}
- // A saved speaker output can already want the stream. Keep the HTTP task
- // idle until the logo worker is published, so it cannot skip the first logo.
- const bool startupWantsNetwork=netWanted.load();
- netWanted.store(false);
- if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){Serial.println("[NET] task creation failed");return;}
- lastLogMs=millis();
- mem("after network task");
- if(xTaskCreatePinnedToCore(stationDisplayTask,"awc-logo",6144,nullptr,1,&logoWorker,0)!=pdPASS){
-   logoWorker=nullptr;
-   Serial.println("[LOGO] task unavailable; displaying station names");
- }
- if(logoWorker){
-   constexpr size_t capacity=2048;
-   auto storage=static_cast<char*>(heap_caps_malloc(capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-   if(storage)report.attach(storage,capacity);
-   else Serial.println("[STAT] PSRAM unavailable, periodic reports disabled");
- }
- netWanted.store(startupWantsNetwork,std::memory_order_release);
- ready=true;
+bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
+ const bool retry=boot.state==Startup::Failed;
+ const bool ok=boot.run([&](Bootstrap::Stage stage)->bool{
+   if(stage==Bootstrap::Catalogue){
+     loadStationCatalog(stations);
+     return stationCount!=0;
+   }
+   if(stage==Bootstrap::Bind){
+     mem("WiFi connected (modem sleep enabled)");
+     for(unsigned i=0;i<stationCount;++i){
+       if(!singaporeStation[i])continue;
+       void* storage=heap_caps_malloc(sizeof(SingaporeMetadata),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+       if(storage)singaporeMetadata=new (storage) SingaporeMetadata;
+       else {Serial.println("[SG TEXT] PSRAM allocation failed");return false;}
+       break;
+     }
+     restoreStation();
+     drawStationName(requestedStation.load());
+     prepareNowPlayingMetadata();
+     mem("before A2DP constructor");
+     static A2DPStream a2dp;
+     mem("after A2DP constructor");
+     mem("before URLStream constructor");
+     static BoundedWiFiClient httpClient;
+     httpClientPtr=&httpClient;
+     httpClient.setTimeout(3);
+     static URLStream url(httpClient);
+     url.setTimeout(3000);
+     url.httpRequest().awcReader=&radioChunks;
+     mem("after URLStream constructor");
+     static AACDecoderHelix aac;
+     mem("after Helix constructor");
+     static RadioPcmOutput pcm(a2dp);
+     aac.addNotifyAudioChange(pcm);
+     static EncodedAudioStream decoder((Print*)&pcm,&aac);
+     mem("after decoder constructor");
+     url.setPowerSave(true);
+     url.setConnectionClose(true);
+     Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
+     urlPtr=&url;
+     aacPtr=&aac;
+     decoderPtr=&decoder;
+     a2dpPtr=&a2dp;
+     return true;
+   }
+   if(stage==Bootstrap::Buffers){
+     if(!netData)netData=(uint8_t*)heap_caps_malloc(NET_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+     if(!netData || !esp_ptr_external_ram(netData) || !esp_ptr_external_ram(netData+NET_CAP-1)){
+       heap_caps_free(netData);
+       netData=nullptr;
+       Serial.println("[NET] PSRAM allocation failed");
+       return false;
+     }
+     Serial.printf("[NET] PSRAM verified: %u bytes; PSRAM free=%u bytes\n",
+                   (unsigned)NET_CAP,(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+     if(!audio_tools::awc_pcm_init()){
+       Serial.println("[PCM] PSRAM allocation failed");
+       return false;
+     }
+     Serial.printf("[PCM] Shared PSRAM ring capacity=%u bytes\n",(unsigned)a2dpPtr->buffer().size());
+     return true;
+   }
+   if(stage==Bootstrap::Output){
+     if(!switchOutput(savedOutput)){
+       const auto fallback=savedOutput==PlaybackOutput::Bluetooth?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
+       if(!switchOutput(fallback))return false;
+     }
+     Serial.printf("[VOLUME] %d%% - hold A/C to adjust\n",volumePercent);
+     return true;
+   }
+   if(stage==Bootstrap::Codec){
+     if(!resetCodec()){Serial.println("[AAC] decoder init failed");return false;}
+     return true;
+   }
+   if(stage!=Bootstrap::Workers)return false;
+   if(retry)prepareNowPlayingMetadata(); // reopen a socket closed on partial startup
+   // A saved speaker output can already want the stream. Keep the HTTP task
+   // idle until the logo worker is published, so it cannot skip the first logo.
+   const bool startupWantsNetwork=netWanted.load();
+   netWanted.store(false);
+   if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){
+     netWanted.store(startupWantsNetwork);
+     Serial.println("[NET] task creation failed");
+     return false;
+   }
+   lastLogMs=millis();
+   mem("after network task");
+   if(xTaskCreatePinnedToCore(stationDisplayTask,"awc-logo",6144,nullptr,1,&logoWorker,0)!=pdPASS){
+     logoWorker=nullptr;
+     Serial.println("[LOGO] task unavailable; displaying station names");
+   }
+   if(logoWorker){
+     constexpr size_t capacity=2048;
+     auto storage=static_cast<char*>(heap_caps_malloc(capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+     if(storage)report.attach(storage,capacity);
+     else Serial.println("[STAT] PSRAM unavailable, periodic reports disabled");
+   }
+   netWanted.store(startupWantsNetwork,std::memory_order_release);
+   ready=true;
+   return true;
+ });
+ // A failed bootstrap has no HTTP/display worker to close the UDP socket.
+ if(!ok && boot.next>Bootstrap::Bind)suspendNowPlayingNetwork();
+ return ok;
 }
 void loop(){
  serviceVolume();
@@ -1319,10 +1329,8 @@ void loop(){
  // A successful connection arms recovery for this boot and clears the outage.
  // With the speaker still off after a reboot, auto-reconnect can keep waiting.
  if(usingBluetooth){
-   if(btConnected){
-     btConnectedThisBoot=true;
-     btDownSince=0;
-   }else if(radioWifi::permitRecovery(wifiMenu->intentional(),btConnected,btConnectedThisBoot,
+   if(btConnected)btConnectedThisBoot=true;
+   if(recoveryTimer.due(wifiMenu->intentional(),btConnected,btConnectedThisBoot,
                                       millis(),btDownSince,BT_RECONNECT_TIMEOUT_MS) &&
             !a2dpPtr->isConnected()){
      Serial.println("[BT RECOVERY] Disconnected for 60 seconds; rebooting");

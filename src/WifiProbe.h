@@ -1,28 +1,40 @@
 #pragma once
 #include <algorithm>
+#ifdef AWC_WIFI_TEST
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#else
 #include <lwip/sockets.h>
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
 #include <strings.h>
 #include "WifiScanAdapter.h"
+#include "WifiResponse.h"
 
 namespace radioWifi {
 // No DNS, redirects, new worker, or synchronous URLStream login. HTTP/1.0
-// requests a close-delimited response. Only boot needs the complete catalogue.
-struct Probe {
-  static constexpr size_t headerMax=2048, bootMax=192*1024;
+// requests a close-delimited response. Both paths verify the same catalogue.
+struct CatalogueAllocator : ArduinoJson::Allocator {
+  void* allocate(size_t n) override {return external(n);}
+  void deallocate(void* p) override {heap_caps_free(p);}
+  void* reallocate(void* p,size_t n) override {
+    return heap_caps_realloc(p,n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  }
+};
+struct Probe : CatalogueResponse {
   int fd=-1;
   char* data=nullptr;
-  size_t size=0, payload=0, sent=0, expected=0;
+  size_t sent=0;
   uint32_t start=0;
-  bool boot=false, connected=false;
+  bool connected=false;
   void closeSocket() {if(fd>=0) ::close(fd);fd=-1;}
   void end() {closeSocket();heap_caps_free(data);data=nullptr;}
-  bool begin(uint32_t now,bool startup) {
+  bool begin(uint32_t now) {
     end();
-    boot=startup;start=now;size=payload=sent=expected=0;connected=false;
-    data=static_cast<char*>(external((boot?bootMax:headerMax+512)+1));
+    start=now;size=payload=sent=expected=0;connected=false;
+    data=static_cast<char*>(external(capacity+1));
     if(!data) return false;
     fd=::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
     sockaddr_in peer{};
@@ -55,40 +67,11 @@ struct Probe {
       sent+=n;
       return 0;
     }
-    const size_t cap=boot?bootMax:headerMax+512;
-    if(size>=cap) return -1;
-    int n=::recv(fd,data+size,std::min<size_t>(cap-size,2048),MSG_DONTWAIT);
+    // At the exact limit, reserve the sentinel for an EOF/overflow check.
+    const size_t room=size==capacity?1:capacity-size;
+    int n=::recv(fd,data+size,std::min<size_t>(room,2048),MSG_DONTWAIT);
     if(n<0) return errno==EAGAIN || errno==EWOULDBLOCK?0:-1;
-    if(!n) return payload && size>payload && !expected?1:-1;
-    size+=n;
-    data[size]=0;
-    if(!payload) {
-      char* e=strstr(data,"\r\n\r\n");
-      if(!e) return size>=headerMax?-1:0;
-      if(e-data<12 || strncmp(data,"HTTP/1.",7) || strncmp(data+8," 200",4)) return -1;
-      payload=e-data+4;
-      if(payload>headerMax) return -1;
-      for(char* line=strstr(data,"\r\n")+2;line<e;line=strstr(line,"\r\n")+2) {
-        if(!strncasecmp(line,"Transfer-Encoding:",18)) return -1;
-        if(strncasecmp(line,"Content-Length:",15)) continue;
-        char* p=line+15;
-        while(*p==' ' || *p=='\t') ++p;
-        if(expected) return -1;
-        while(*p>='0' && *p<='9') {
-          expected=expected*10+unsigned(*p++-'0');
-          if(expected>bootMax-payload) return -1;
-        }
-        if(!expected || *p!='\r') return -1;
-      }
-    }
-    if(boot && expected && size>=payload+expected) return size==payload+expected?1:-1;
-    if(!boot) {
-      for(size_t i=payload;i<size;++i) {
-        if(strchr(" \t\r\n",data[i])) continue;
-        return data[i]=='[' || data[i]=='{'?1:-1;
-      }
-    }
-    return 0;
+    return received(data,size_t(n));
   }
 };
 }

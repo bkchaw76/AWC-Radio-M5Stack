@@ -60,6 +60,11 @@ struct Keyboard {
 };
 struct Privacy {
   bool hidden=false,cleared=false;
+  template<class Trace> bool protect(bool privatePage,bool live,Trace& trace) {
+    if(!suppress(privatePage,live)) return false;
+    if(!cleared) {trace=Trace{};cleared=true;}
+    return true;
+  }
   bool suppress(bool privatePage,bool live) {
     if(!hidden) cleared=false;
     const bool skip=privatePage || hidden;

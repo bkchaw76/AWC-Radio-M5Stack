@@ -1,11 +1,17 @@
 #include "WifiManager.h"
 
+#ifndef AWC_WIFI_TEST
+// Pinned WiFiGeneric.cpp queue entry point. The IDF event loop forwards
+// markers just as it forwards STA events. loopTask never waits on a queue.
+extern esp_err_t postArduinoEvent(arduino_event_t* data);
+ESP_EVENT_DEFINE_BASE(AWC_WIFI_FENCE);
+
 // These are the only two implicit WiFiGeneric.cpp calls we replace. They
 // are undefined cross-object references in the pinned .54 archive. CI checks
 // both the archive and final ELF. No driver or Bluetooth SDK source patch.
 // No Arduino scan API is used. The event still reaches our onEvent callback.
 extern "C" void __wrap__ZN13WiFiScanClass9_scanDoneEv() {}
-// Prevent the unconditional first-failure WiFi.begin() from bypassing
+// Prevent the unconditional first-failure reconnect from bypassing
 // cancellation. Explicit connections use the SSID + password overload.
 extern "C" wl_status_t __wrap__ZN12WiFiSTAClass5beginEv(WiFiSTAClass*) {
   return WL_DISCONNECTED;
@@ -16,9 +22,32 @@ std::atomic_flag Panel::lock=ATOMIC_FLAG_INIT;
 std::atomic<bool> Panel::visible{false};
 namespace {
 std::atomic<uint32_t> scanEvent{0},ipEvent{0},downEvent{0};
-std::atomic<uint32_t> association{0};
+std::atomic<uint32_t> association{0},passed{0},downAssociation{0};
+void forwardFence(void*,esp_event_base_t,int32_t,void* data) {
+  arduino_event_t mark{};
+  mark.event_id=ARDUINO_EVENT_MAX; // no Arduino station/scan side effects
+  memcpy(&mark.event_info,data,sizeof(uint32_t));
+  postArduinoEvent(&mark); // allocation failure leaves the ticket unacknowledged
+}
+bool startDriver() {
+  static bool registered=false;
+  if(!WiFi.mode(WIFI_STA) || esp_wifi_set_storage(WIFI_STORAGE_RAM)!=ESP_OK) return false;
+  if(!registered)
+    registered=esp_event_handler_register(AWC_WIFI_FENCE,1,forwardFence,nullptr)==ESP_OK;
+  return registered;
+}
+#else
+namespace radioWifi {
+namespace {
+#endif
 void event(arduino_event_t* e) {
   switch(e->event_id) {
+    case ARDUINO_EVENT_MAX: {
+      uint32_t ticket;
+      memcpy(&ticket,&e->event_info,sizeof(ticket));
+      passed.store(ticket);
+      break;
+    }
     case ARDUINO_EVENT_WIFI_SCAN_DONE:
       scanEvent.store(((scanEvent.load()+2u)&~1u) | unsigned(e->event_info.wifi_scan_done.status!=0));
       break;
@@ -26,10 +55,15 @@ void event(arduino_event_t* e) {
       if(!++association) ++association;
       break;
     case ARDUINO_EVENT_WIFI_STA_GOT_IP: ipEvent.store(association.load());break;
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: ipEvent.store(0);++downEvent;break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      ipEvent.store(0);
+      downAssociation.store(association.load());
+      ++downEvent;
+      break;
     default:break;
   }
 }
+#ifndef AWC_WIFI_TEST
 bool hasIP() {return WiFi.status()==WL_CONNECTED && uint32_t(WiFi.localIP())!=0;}
 bool associated(const Profile& p) {
   wifi_ap_record_t ap{};
@@ -45,6 +79,17 @@ bool authenticated(const Profile& p) {
   wipe(&live,sizeof(live));
   return ok;
 }
+}
+uint32_t markEvents() {
+  static uint32_t ticket=0;
+  if(!++ticket) ++ticket;
+  return esp_event_post(AWC_WIFI_FENCE,1,&ticket,sizeof(ticket),0)==ESP_OK?ticket:0;
+}
+bool eventsPassed(uint32_t ticket) {return ticket && passed.load()==ticket;}
+#else
+}
+#endif
+namespace {
 void safeName(char* out,const char* name) {
   unsigned i=0;
   for(;i<32 && name[i];++i) out[i]=uint8_t(name[i])<32?'?':name[i];
@@ -58,7 +103,7 @@ void Manager::begin() {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
   WiFi.onEvent(event);
-  started=WiFi.mode(WIFI_STA) && esp_wifi_set_storage(WIFI_STORAGE_RAM)==ESP_OK;
+  started=startDriver();
   WiFi.setSleep(true);
   if(!started) {view(Page::Message,"Wi-Fi initialization failed");return;}
   // Offline setup owns the LCD until the first successful bootstrap.
@@ -78,6 +123,7 @@ void Manager::home() {
   view(Page::Home,storageOK?nullptr:"Storage error. Check settings");
 }
 void Manager::enter() {
+  manual=true;
   retryLater=background=false;
   if(phase!=Phase::Idle) {view(Page::Busy,"Connecting");return;}
   home();
@@ -85,31 +131,32 @@ void Manager::enter() {
 
 void Manager::request(Action next) {
   if(!started) {
-    started=WiFi.mode(WIFI_STA) && esp_wifi_set_storage(WIFI_STORAGE_RAM)==ESP_OK;
+    started=startDriver();
     if(!started) {wipe(&candidate,sizeof(candidate));view(Page::Message,"Wi-Fi unavailable");return;}
     WiFi.setSleep(true);
     suspended=true;
   }
-  background=next==Action::Auto && !visible() && radio.started;
+  background=(next==Action::Auto || next==Action::Retry) && !visible() && initialized();
+  manual=!background;
   retryLater=false;
   action=next;
-  automatic=next==Action::Auto;
+  automatic=background || next==Action::Auto;
   cancel=false;
   failure=nullptr;
   if(next!=Action::Select) wipe(&candidate,sizeof(candidate));
-  if(!suspended) {
+  if(initialized() && !suspended) {
     suspended=true;
     suspendRadio();
   }
   phase=Phase::Drain;
   since=millis();
-  if(!automatic || visible()) view(Page::Busy,radio.started?"Pausing playback":"Preparing Wi-Fi");
+  if(!automatic || visible()) view(Page::Busy,initialized()?"Pausing playback":"Preparing Wi-Fi");
 }
 void Manager::recover() {
-  if(!idle() || visible() || !radio.started || suspended || !store.current.automatic ||
+  if(!idle() || visible() || !initialized() || suspended || retryLater || store.current.next(0)<0 ||
      millis()-lastAuto<10000 || hasIP()) return;
   request(Action::Auto);
-  resume=true; // existing stream demand predates the Wi-Fi outage
+  resume=hadPlayback; // preserve demand across link loss, including the cooldown
 }
 void Manager::startAuto() {
   tried=0;
@@ -133,18 +180,25 @@ void Manager::disconnect() {
   phase=Phase::Disconnect;
   since=millis();
   downSerial=downEvent.load();
+  barrier=0;
   WiFi.disconnect(false,false);
   online=false;
   server=false;
-  if(!automatic || !radio.started || visible())
+  if(!automatic || !initialized() || visible())
     view(Page::Busy,action==Action::Restore?"Restoring previous network":"Connecting");
 }
 
 void Manager::afterDrain() {
+  if(scanner.lease.blocked()) {
+    scanner.retry(millis());
+    phase=Phase::Cleanup;
+    view(Page::Busy,"Cleaning up scan");
+    return;
+  }
   if(cancel) {wipe(&candidate,sizeof(candidate));cancel=false;failure="Cancelled";checkServer();return;}
   switch(action) {
     case Action::Browse:
-      if(scanner.begin(millis(),scanEvent.load())) {
+      if(scanner.begin(millis())) {
         phase=Phase::Scan;
         view(Page::Busy,"Scanning");
       } else {failure=scanner.error;checkServer();}
@@ -199,28 +253,42 @@ void Manager::checkServer() {
   phase=Phase::Probe;
   cancel=false;
   online=hasIP() && associated(current);
-  if(!online && action==Action::Browse && current.ssid[0]) {
+  if(!online && (action==Action::Browse || action==Action::Retry) && current.ssid[0] && !background) {
     connectSlot(-1,Action::Restore);
     return;
   }
   server=false;
-  if(!online || !probe.begin(millis(),!radio.started)) {complete(false);return;}
-  if(!automatic || visible() || !radio.started) view(Page::Busy,"Checking radio server");
+  if(!online || !probe.begin(millis())) {complete(false);return;}
+  if(!automatic || visible() || !initialized()) view(Page::Busy,"Checking radio server");
 }
 
 void Manager::complete(bool reachable) {
   probe.closeSocket();
   phase=Phase::Idle;
-  server=reachable && hasIP() && associated(current);
-  const bool boot=!radio.started;
-  if(server && boot) {
-    server=bootRadio(probe.data+probe.payload,probe.size-probe.payload);
-    if(server) radio.claim(true,true);
+  online=hasIP() && associated(current);
+  server=false;
+  const bool boot=!initialized();
+  bool localFailure=false;
+  if(reachable && online) {
+    CatalogueAllocator memory;
+    JsonDocument doc(&memory);
+    server=probe.catalogue(probe.data,doc);
+    // ArduinoJson 7 owns its parsed strings. Return the receive buffer
+    // before allocating any audio resources.
+    probe.end();
+    if(doc.overflowed()) {localFailure=true;server=false;}
+    if(server && boot) localFailure=!bootRadio(radio,doc.as<JsonArray>());
+  } else probe.end();
+  if(localFailure) {
+    server=false;
+    cancel=automatic=false;
+    view(Page::Message,"Local radio init failed. Retry");
+    return;
   }
-  probe.end();
   if(server) {
-    if(!boot) releaseRadio(resume);
+    if(!boot) {releaseRadio(resume);hadPlayback=resume;}
     suspended=false;
+    manual=false;
     resume=false;
     if(boot && !storageOK) view(Page::Message,"Connected. Save failed");
     else if(boot || (automatic && !visible())) view(Page::Closed);
@@ -242,17 +310,21 @@ void Manager::complete(bool reachable) {
 
 void Manager::tick(bool wasPlaying) {
   const uint32_t now=millis();
-  if(!suspended) resume=wasPlaying;
+  if(!suspended && !retryLater) {
+    resume=wasPlaying;
+    if(wasPlaying) hadPlayback=true;
+  }
   switch(phase) {
     case Phase::Idle:
       if(retryLater && now-lastAuto>=(online?3000u:10000u)) {
         retryLater=false;
-        if(hasIP()) checkServer();
+        if(!suspended) request(hasIP()?Action::Retry:Action::Auto);
+        else if(hasIP()) checkServer();
         else startAuto();
       }
       break;
     case Phase::Drain:
-      if(!radio.started || released()) afterDrain();
+      if(!initialized() || released()) afterDrain();
       else if(now-since>=8000) {
         // Never change AP under a busy worker or an unacknowledged reset.
         phase=Phase::Idle;
@@ -262,11 +334,18 @@ void Manager::tick(bool wasPlaying) {
         view(Page::Message,"Worker busy. Retry");
       }
       break;
+    case Phase::Cleanup:
     case Phase::Scan: {
       const auto s=scanEvent.load();
       scanner.poll(now,s,s&1,cancel);
       if(!scanner.running) {
-        if(scanner.error) {failure=scanner.error;checkServer();}
+        if(scanner.lease.blocked()) {
+          wipe(&candidate,sizeof(candidate));
+          phase=Phase::Idle;
+          cancel=automatic=false;
+          view(Page::Message,"Scan cleanup pending. Retry");
+        } else if(phase==Phase::Cleanup) afterDrain();
+        else if(scanner.error) {failure=scanner.error;checkServer();}
         else {phase=Phase::Idle;view(Page::List);}
       }
       break;
@@ -276,7 +355,15 @@ void Manager::tick(bool wasPlaying) {
       if(now-since>=3000) {failed("Disconnect timed out");break;}
       wifi_ap_record_t ap{};
       if(now-since<200 || esp_wifi_sta_get_ap_info(&ap)==ESP_OK || hasIP()) break;
-      // Ignore events older than the explicit disconnect barrier.
+      // Arduino may still run its first-failure disconnect before our
+      // callback. Drain both queues after link-down before starting a join.
+      if(!barrier) {barrier=markEvents();break;}
+      if(!eventsPassed(barrier)) break;
+      if(downSerial!=downEvent.load()) {
+        downSerial=downEvent.load();
+        barrier=0;
+        break;
+      }
       attempt.begin(now,association.load());
       downSerial=downEvent.load();
       phase=Phase::Join;
@@ -294,6 +381,9 @@ void Manager::tick(bool wasPlaying) {
          strcmp(notice,"Waiting for IP")) {
         notice="Waiting for IP";dirty=true;
       }
+      // A delayed disconnect may have changed the driver underneath us.
+      // Only a subsequent live association can supersede it.
+      if(downSerial!=downEvent.load()) attempt.baseline=downAssociation.load();
       const bool verified=ip && ip!=attempt.baseline && authenticated(candidate);
       if(attempt.accept(ip,verified,ip==ipEvent.load() && ip==association.load())) {
         online=true;
@@ -425,12 +515,31 @@ void Manager::choose() {
     default:back();break;
   }
 }
+void Manager::closeHeld() {
+  wipe(&candidate,sizeof(candidate));
+  if(suspended) {
+    if(scanner.lease.blocked() || !released()) {
+      view(Page::Message,scanner.lease.blocked()?"Scan cleanup pending. Retry":"Worker busy. Retry");
+      return;
+    }
+    // The user can leave even after a failed/cancelled probe. Park the
+    // output, retire this ticket and schedule a fresh, acknowledged retry.
+    releaseRadio(false);
+    suspended=false;
+    online=hasIP();
+    retryLater=online || store.current.next(0)>=0;
+    lastAuto=millis();
+    hadPlayback=retryLater && resume;
+  }
+  manual=false;
+  view(Page::Closed);
+}
 void Manager::back() {
   if(!idle()) {cancel=true;dirty=true;return;}
   switch(page) {
     case Page::Home:
-      if(suspended && hasIP() && server) request(Action::Retry);
-      else if(radio.started) {wipe(&candidate,sizeof(candidate));view(Page::Closed);}
+      if(suspended && !scanner.lease.blocked() && hasIP() && server && released()) request(Action::Retry);
+      else if(initialized()) closeHeld();
       else view(Page::Status);
       break;
     case Page::List:
@@ -441,7 +550,7 @@ void Manager::back() {
     case Page::Forget:view(Page::Options);break;
     case Page::Password:
       wipe(&candidate,sizeof(candidate));
-      if(suspended && radio.started) request(Action::Retry);
+      if(suspended && initialized()) request(Action::Retry);
       else home();
       break;
     default:home();break;
@@ -486,7 +595,7 @@ void Manager::render() {
       f.line(2,store.current.automatic?"Auto Connect     On":"Auto Connect     Off");
       f.line(3,"Network Status");
       f.line(4,connected?"Retry radio / Play":"Retry saved networks");
-      f.line(5,radio.started?"Back":"Offline status");
+      f.line(5,initialized()?"Back":"Offline status");
       break;
     case Page::List:
     case Page::Saved:

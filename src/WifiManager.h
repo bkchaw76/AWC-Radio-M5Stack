@@ -1,25 +1,31 @@
 #pragma once
+#include "WifiPolicy.h"
+#include "WifiStore.h"
+#ifdef AWC_WIFI_TEST
+#include "WifiPlatform.h"
+#else
 #include <WiFi.h>
 #include <algorithm>
-#include "WifiStore.h"
 #include "WifiPanel.h"
 #include "WifiProbe.h"
+#endif
 
 namespace radioWifi {
 // loopTask hooks into .54's existing worker and codec ownership.
 void suspendRadio();
 bool released();
 void releaseRadio(bool play);
-bool bootRadio(char* catalogue,size_t bytes);
+bool bootRadio(Bootstrap& boot,JsonArray stations);
 void wakeDisplay();
 
-enum class Phase : uint8_t { Idle, Drain, Scan, Disconnect, Join, Probe };
+enum class Phase : uint8_t { Idle, Drain, Cleanup, Scan, Disconnect, Join, Probe };
 enum class Action : uint8_t { Browse, Select, Restore, Forget, Retry, Auto };
 class Manager {
  public:
   Panel panel;
   bool visible() const {return page!=Page::Closed;}
-  bool intentional() const {return visible() || phase!=Phase::Idle;}
+  bool intentional() const {return visible() || (manual && (suspended || phase!=Phase::Idle));}
+  bool initialized() const {return radio.state==Startup::Ready;}
   bool editing() const {return page==Page::Password;}
   bool idle() const {return phase==Phase::Idle;}
   void begin();
@@ -34,7 +40,9 @@ class Manager {
   Keyboard keyboard;
   Profile candidate{},current{};
   Attempt attempt;
-  Gate radio;
+  Bootstrap radio;
+  bool manual=false,hadPlayback=false;
+  uint32_t barrier=0;
   Phase phase=Phase::Idle;
   Action action=Action::Auto;
   Page page=Page::Closed;
@@ -54,6 +62,7 @@ class Manager {
   void join();
   void request(Action next);
   void afterDrain();
+  void closeHeld();
   void connectSlot(int i,Action next);
   void disconnect();
   void failed(const char* why);

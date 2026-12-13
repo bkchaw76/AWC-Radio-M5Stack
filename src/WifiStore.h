@@ -39,15 +39,22 @@ struct Store {
     edit.sequence=current.sequence+1;
     edit.checksum=edit.digest();
     const uint32_t wanted=edit.checksum;
-    bool ok=edit.valid() && nvs_set_blob(h,slot(next),&edit,sizeof(edit))==ESP_OK &&
+    const bool written=edit.valid() && nvs_set_blob(h,slot(next),&edit,sizeof(edit))==ESP_OK;
+    bool ok=written &&
             nvs_commit(h)==ESP_OK && read(h,next,edit)==ESP_OK &&
             edit.valid() && edit.checksum==wanted;
     nvs_close(h);
     if(ok) {current=edit; active=next;}
+    // A failed commit/readback may already have installed a newer blob.
+    // Do not make another edit from stale RAM until storage is reconciled.
+    else if(written) writable=false;
     wipe(&edit,sizeof(edit));
     return ok;
   }
   bool load() {
+    writable=false;
+    active=-1;
+    legacyName[0]=0;
     current.init();
     Profile old{};
     nvs_handle_t h;
@@ -67,12 +74,20 @@ struct Store {
     }
     legacySecured=old.key[0]!=0;
     if(nvs_open("awc-wifi",NVS_READWRITE,&h)!=ESP_OK) {
-      if(legacyOK) current.import(old);
+      // An inaccessible namespace can hide a committed forget marker.
       wipe(&old,sizeof(old));
       return false;
     }
     const auto a=read(h,0,current), b=read(h,1,edit);
     nvs_close(h);
+    if((a!=ESP_OK && a!=ESP_ERR_NVS_NOT_FOUND) ||
+       (b!=ESP_OK && b!=ESP_ERR_NVS_NOT_FOUND)) {
+      // The unreadable slot might be newer than the readable one.
+      current.init();
+      wipe(&edit,sizeof(edit));
+      wipe(&old,sizeof(old));
+      return false;
+    }
     active=newest(current,edit);
     if(active==1) current=edit;
     wipe(&edit,sizeof(edit));
@@ -80,7 +95,7 @@ struct Store {
       wipe(&old,sizeof(old));
       writable=true;
       if(!current.eraseLegacy) return true;
-      if(!cleanupLegacy()) return false;
+      if(!cleanupLegacy()) {writable=false;return false;}
       edit=current;
       edit.eraseLegacy=0;
       return commit();
@@ -94,7 +109,7 @@ struct Store {
     return commit();
   }
   bool save(int index,const Profile& p) {
-    if(index<0 || index>=slots) return false;
+    if(!writable || index<0 || index>=slots) return false;
     if(current.last==index && !memcmp(&current.list[index],&p,sizeof(p))) return active>=0;
     edit=current;
     edit.list[index]=p;
@@ -105,13 +120,20 @@ struct Store {
     edit=current;
     edit.forget(i,!strcmp(legacyName,current.list[i].ssid) &&
                    legacySecured==(current.list[i].security!=Security::Open));
-    if(!commit()) return false;
+    if(!commit()) {
+      // A readback error cannot prove that deletion failed. Never let
+      // automatic fallback reuse the uncertain profile in this session.
+      if(!writable) current.forget(i,false);
+      return false;
+    }
     // Make the older generation forget the secret too. The committed
     // tombstone retries interrupted legacy cleanup at the next boot.
     bool ok=cleanupLegacy();
     edit=current;
     if(ok) edit.eraseLegacy=0;
-    return commit() && ok;
+    const bool mirrored=commit();
+    if(!mirrored || !ok) writable=false;
+    return mirrored && ok;
   }
 };
 }

@@ -1,12 +1,13 @@
 #include "WifiKeyboard.h"
+#include "TouchTrace.h"
 #include <cassert>
 #include <cstdio>
 using namespace radioWifi;
 struct Cache {
   enum { TOUCH_MAX_POINTS=5 };
   struct Point {
-    unsigned id;
-    int x,y;
+    uint8_t id;
+    int16_t x,y;
     bool isPressed() const {return true;}
   };
   Point p[2]={{0,16,65},{1,45,65}};
@@ -14,6 +15,15 @@ struct Cache {
   unsigned getCount() const {return count;}
   Point getDetail(unsigned i) const {return p[i];}
   Point getTouchPointRaw(unsigned i) const {return p[i];}
+};
+struct Input {
+  Cache Touch;
+  struct Button {
+    bool wasReleased() const {return false;}
+    bool wasClicked() const {return false;}
+    bool wasHold() const {return false;}
+    bool isPressed() const {return false;}
+  } BtnA,BtnB,BtnC;
 };
 int main() {
   Keyboard k;
@@ -48,5 +58,28 @@ int main() {
   assert(privacy.suppress(true,false) && privacy.suppress(true,true));
   assert(privacy.suppress(false,true) && privacy.suppress(false,false));
   assert(!privacy.suppress(false,true));
+  Input input{};
+  TouchTrace trace;
+  PeriodicReport report;
+  char storage[2048];
+  report.attach(storage,sizeof(storage));
+  unsigned now=0;
+  auto poll=[&](bool visible,unsigned contacts) {
+    input.Touch.count=contacts;
+    if(!privacy.protect(visible,contacts!=0,trace)) trace.sample(++now,input);
+    trace.finishPoll();
+  };
+  poll(false,1); // in-flight touch when manager opens
+  poll(true,1);
+  poll(true,0);
+  poll(true,1); // password key
+  poll(false,1);
+  poll(false,0);
+  trace.publish(report);
+  assert(report.idle());
+  poll(false,1);
+  poll(false,0);
+  trace.publish(report);
+  assert(!report.idle());
   std::puts("PASS keyboard, strip exclusion, secret input and final release");
 }

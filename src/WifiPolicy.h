@@ -2,26 +2,42 @@
 #include "WifiProfiles.h"
 
 namespace radioWifi {
-struct Gate {
-  bool started=false;
-  bool claim(bool associated,bool server) {
-    if(started || !associated || !server) return false;
-    return started=true;
+enum class Startup { Uninitialized, Initializing, Ready, Failed };
+// A successful stage is never entered twice, even when a later step fails.
+struct Bootstrap {
+  Startup state=Startup::Uninitialized;
+  enum Stage { Catalogue, Bind, Buffers, Output, Codec, Workers, Done } next=Catalogue;
+  template<class Step> bool run(Step step) {
+    if(state==Startup::Ready) return true;
+    if(state==Startup::Initializing) return false;
+    state=Startup::Initializing;
+    while(next!=Done) {
+      if(!step(next)) {state=Startup::Failed;return false;}
+      next=static_cast<Stage>(int(next)+1);
+    }
+    state=Startup::Ready;
+    return true;
   }
 };
-inline bool permitRecovery(bool managing,bool connected,bool wasConnected,
-                           uint32_t now,uint32_t& downSince,uint32_t timeout) {
-  if(managing || connected) {
-    downSince=connected?0:now;
-    return false;
+struct RecoveryTimer {
+  bool deferred=false;
+  bool due(bool managing,bool connected,bool wasConnected,
+           uint32_t now,uint32_t& downSince,uint32_t timeout) {
+    if(connected) {deferred=false;downSince=0;return false;}
+    if(managing) {deferred=true;return false;}
+    if(deferred) {deferred=false;downSince=now;return false;}
+    return wasConnected && now-downSince>=timeout;
   }
-  return wasConnected && now-downSince>=timeout;
-}
+};
 inline bool canResume(bool playing,bool reachable,bool output,bool held) {
   return playing && reachable && output && !held;
 }
-inline bool workersReady(unsigned ticket,unsigned http,unsigned display,bool boundary) {
-  return ticket && ticket==http && ticket==display && !boundary;
+template<class Ticket,class Flag>
+bool workersReady(const Ticket& hold,const Ticket& http,const Ticket& display,const Flag& boundary) {
+  const unsigned ticket=hold.load();
+  // The HTTP worker publishes its boundary BEFORE its acknowledgement.
+  return ticket && http.load()==ticket && display.load()==ticket &&
+         !boundary.load() && hold.load()==ticket;
 }
 struct Attempt {
   uint32_t start=0, baseline=0;
@@ -64,28 +80,37 @@ inline bool scanMemory(unsigned freeBytes,unsigned largest,bool starting) {
 // There is no request cookie in the IDF async scan callback. Serialize
 // ownership, including the interval between stop and its late DONE event.
 struct ScanLease {
-  bool pending=false, stopping=false, quarantine=false;
-  uint32_t before=0, stopAt=0;
+  bool pending=false, stopping=false, dirty=false;
+  uint32_t before=0, fence=0;
+  bool blocked() const {return pending || dirty;}
   bool start(uint32_t serial) {
-    if(pending || quarantine) return false;
+    if(blocked()) return false;
     before=serial;
     stopping=false;
+    fence=0;
     return pending=true;
-  }
-  bool stop(uint32_t now) {
-    if(!pending || stopping) return false;
-    stopAt=now;
-    return stopping=true;
   }
   bool take(uint32_t serial) {
     if(!pending || before==serial) return false;
     pending=false;
+    dirty=true;
     return true;
   }
-  bool lost(uint32_t now) const {
-    return pending && stopping && now-stopAt>=1000;
+  // A successful stop is a driver barrier. Retire any queued DONE via
+  // both event queues before clearing. Failed stops MUST retry or see DONE.
+  template<class Driver> bool cleanup(Driver& driver,uint32_t serial) {
+    if(pending && !take(serial)) {
+      if(!stopping) {
+        if(!driver.stop()) return false;
+        stopping=true;
+      }
+      if(!fence) fence=driver.mark();
+      if(!fence || !driver.passed(fence)) return false;
+      pending=false;
+      dirty=true;
+    }
+    if(dirty && driver.clear()) dirty=false;
+    return !blocked();
   }
-  void retire() { pending=false; quarantine=true; }
-  void late(uint32_t serial) { if(quarantine && before!=serial) quarantine=false; }
 };
 }
