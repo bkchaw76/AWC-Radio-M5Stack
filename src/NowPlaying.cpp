@@ -811,6 +811,8 @@ int16_t readSample(const uint8_t* data) {
 }
 }  // namespace
 
+const lgfx::IFont& setupFont(bool heading) { return metadataFont(heading); }
+
 void prepareNowPlayingMetadata() {
 #if AWC_UDP_METADATA
   const size_t before = heap_caps_get_free_size(internalCaps);

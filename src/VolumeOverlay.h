@@ -9,6 +9,9 @@
 
 class VolumeOverlay {
  public:
+  // Setup and the volume overlay are mutually exclusive on the display task.
+  M5Canvas* setupRow() { return ensureBuffer() ? &storage_->canvas : nullptr; }
+
   // The display task owns the card and its PSRAM-backed staging buffer.
   void update(unsigned level, M5Canvas* logo, uint16_t background, bool pageRepainted) {
     if (pageRepainted) shown_ = volumeUi::hidden;

@@ -13,6 +13,8 @@
 class SingaporeMetadata;
 
 void prepareNowPlayingMetadata();
+// Display-task only. Share the existing Inter indexes and Unicode fallback.
+const lgfx::IFont& setupFont(bool heading);
 
 constexpr uint32_t spectrumFrameInterval = 33;
 

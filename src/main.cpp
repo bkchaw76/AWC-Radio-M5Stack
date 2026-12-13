@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.48 requires the verified custom Bluedroid SDK"
+#error "03.1.49 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -21,6 +21,8 @@
 #include "SingaporeMetadata.h"
 #include "VolumeOverlay.h"
 #include "PeriodicReport.h"
+#include "SetupPanel.h"
+#include <esp_bt.h>
 
 static PeriodicReport report;
 
@@ -32,7 +34,8 @@ static uint32_t pcmCut=0, aacSessionStart=0;
 static std::atomic<bool> singaporeLegacy{false};
 enum class PlaybackOutput : uint8_t { Bluetooth, Speaker };
 enum class SetupStatus : uint8_t { None, StartFailed, SaveFailed };
-enum class SetupItem : uint8_t { Bluetooth, Speaker, Artwork };
+using SetupItem = setupUi::Item;
+static std::atomic<bool> setupDetails{false};
 static std::atomic<PlaybackOutput> playbackOutput{PlaybackOutput::Bluetooth};
 static std::atomic<SetupItem> setupChoice{SetupItem::Bluetooth};
 #if AWC_UDP_ARTWORK
@@ -40,7 +43,7 @@ static std::atomic<bool> artworkEnabled{false};
 #endif
 static std::atomic<SetupStatus> setupStatus{SetupStatus::None};
 static std::atomic<bool> setupPage{false};
-static bool resumeNowPlaying=false;
+static std::atomic<bool> resumeNowPlaying{false};
 static bool stationPcmPaused=false;
 static Core2SpeakerPcm speakerPcm;
 static std::atomic<bool> nowPlayingPage{false};
@@ -310,7 +313,8 @@ static void drawStationName(unsigned station){
 static const char* outputName(PlaybackOutput output){
  return output==PlaybackOutput::Speaker?"Internal Speaker":"Bluetooth";
 }
-static void drawSetup(){
+// Existing minimal controls if the display worker could not be started.
+static void drawFallbackSetup(){
  auto& display=M5.Display;
  const auto selected=setupChoice.load();
  const auto active=playbackOutput.load();
@@ -344,7 +348,7 @@ static void drawSetup(){
 static void refreshSetup(){
  ++displayRevision;
  if(logoWorker)xTaskNotifyGive(logoWorker);
- else if(setupPage.load())drawSetup();
+ else if(setupPage.load())drawFallbackSetup();
  else drawStationName(requestedStation.load());
 }
 // Network task grants one logo attempt only after closing the audio socket.
@@ -352,6 +356,8 @@ static std::atomic<unsigned> logoRequest{MAX_STATIONS},logoDone{MAX_STATIONS};
 static MetadataPlaybackGate nowPlayingPlaybackGate(unsigned station, bool opening);
 
 static void stationDisplayTask(void*){
+ static setupUi::Panel panel;
+ bool setupWasVisible=false;
  M5Canvas logo(&M5.Display);
  VolumeOverlay volumeOverlay;
  unsigned logoStation=MAX_STATIONS, shownRevision=0;
@@ -370,6 +376,10 @@ static void stationDisplayTask(void*){
        const TickType_t expiry=std::max<TickType_t>(1,pdMS_TO_TICKS(volumeUi::timeLeft(state,millis())));
        if(expiry<wait)wait=expiry;
      }
+   }
+   if(setupWasVisible && setupDetails.load()){
+     const TickType_t remaining=pdMS_TO_TICKS(panel.remaining(millis()));
+     if(remaining<wait)wait=remaining?remaining:1;
    }
    ulTaskNotifyTake(pdTRUE,wait);
    lastWake=xTaskGetTickCount();
@@ -415,11 +425,35 @@ static void stationDisplayTask(void*){
                                    ,artworkEnabled
 #endif
                                    };
-   if(!nowPlaying && shownRevision!=revision && request.current()){
-     if(showingSetup)drawSetup();
-     else if(logoStation==station)showStationLogo(logo);
-     else drawStationName(station);
-     pageRepainted=true;
+   if(showingSetup && request.current()){
+     if(!setupWasVisible){
+       const bool light=!resumeNowPlaying.load() && logoStation==station &&
+                        volumeUi::lightSurface(logo.readPixel(1,1));
+       panel.theme(light);
+     }
+     const auto choice=setupChoice.load();
+     if(setupDetails.load() && setupUi::info(choice)){
+       panel.show(choice,volumeOverlay);
+     }else if(!setupWasVisible || shownRevision!=revision){
+       const auto status=setupStatus.load();
+       const char* error=status==SetupStatus::StartFailed?"Could not start requested output":
+                         status==SetupStatus::SaveFailed?"Could not save setting":nullptr;
+       bool art=false;
+#if AWC_UDP_ARTWORK
+       art=artworkEnabled.load();
+#endif
+       panel.menu(choice,static_cast<SetupItem>(playbackOutput.load()),art,error);
+     }
+     pageRepainted=!setupWasVisible || shownRevision!=revision;
+     setupWasVisible=true;
+   }else if(!showingSetup){
+     if(setupWasVisible)panel.leave();
+     setupWasVisible=false;
+     if(!nowPlaying && shownRevision!=revision && request.current()){
+       if(logoStation==station)showStationLogo(logo);
+       else drawStationName(station);
+       pageRepainted=true;
+     }
    }
    const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
    const bool redrawNowPlaying=redraw || shownRevision!=revision;
@@ -481,8 +515,9 @@ static void serviceVolume(){
  M5.update();
  saveVolumeIfIdle(now);
  if(M5.BtnB.wasHold()){
+   setupDetails.store(false);
    if(setupPage.load()){
-     nowPlayingPage.store(resumeNowPlaying);
+     nowPlayingPage.store(resumeNowPlaying.load());
      setupPage.store(false);
    }else{
      resumeNowPlaying=nowPlayingPage.load();
@@ -499,16 +534,19 @@ static void serviceVolume(){
  }
  if(setupPage.load()){
    if(M5.BtnA.wasClicked() || M5.BtnC.wasClicked()){
-#if AWC_UDP_ARTWORK
-     const unsigned direction=M5.BtnA.wasClicked()?2:1;
-     setupChoice.store(static_cast<SetupItem>((static_cast<unsigned>(setupChoice.load())+direction)%3));
-#else
-     setupChoice.store(M5.BtnA.wasClicked()?SetupItem::Bluetooth:SetupItem::Speaker);
-#endif
+     const bool back=M5.BtnA.wasClicked();
+     auto choice=setupUi::step(setupChoice.load(),back,setupDetails.load());
+     while(!logoWorker && setupUi::info(choice))choice=setupUi::step(choice,back,false);
+     setupChoice.store(choice);
      setupStatus.store(SetupStatus::None);
      refreshSetup();
    }else if(M5.BtnB.wasClicked()){
      const auto selected=setupChoice.load();
+     if(setupUi::info(selected)){
+       setupDetails.store(!setupDetails.load());
+       refreshSetup();
+       return;
+     }
 #if AWC_UDP_ARTWORK
      if(selected==SetupItem::Artwork){
        const bool enabled=!artworkEnabled.load();
@@ -570,6 +608,28 @@ struct MediaSnapshot {
 };
 static portMUX_TYPE mediaMux=portMUX_INITIALIZER_UNLOCKED;
 static MediaSnapshot media={ESP_A2D_AUDIO_STATE_STOPPED,0,0,0,0,false};
+// Passive copies only. The display never reads mutable library pointers.
+static setupUi::Peer statusPeer;
+void awcStatusName(const uint8_t* address,const char* name){
+ portENTER_CRITICAL(&mediaMux);
+ statusPeer.remember(address,name);
+ portEXIT_CRITICAL(&mediaMux);
+}
+void awcStatusAddress(const uint8_t* address){
+ portENTER_CRITICAL(&mediaMux);
+ statusPeer.connection(address);
+ portEXIT_CRITICAL(&mediaMux);
+}
+setupUi::RadioLink setupUi::cachedLink(){
+ RadioLink result{};
+ result.enabled=esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_ENABLED;
+ portENTER_CRITICAL(&mediaMux);
+ result.peer=statusPeer;
+ result.connected=media.connected;
+ portEXIT_CRITICAL(&mediaMux);
+ result.output=outputName(playbackOutput.load());
+ return result;
+}
 static void onA2dpConnectionState(esp_a2d_connection_state_t state){
  const bool connected=state==ESP_A2D_CONNECTION_STATE_CONNECTED;
  const uint32_t now=millis();
@@ -971,7 +1031,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.48 - AAC-LC 128kbps - Core2 artwork restoration + deferred reports");
+ Serial.println("AudioTools AAC 03.1.49 - AAC-LC 128kbps - Core2 Setup status pages");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");

@@ -75,6 +75,17 @@ if len(matches) != 1:
 p = matches[0]
 s = p.read_text()
 s = replace_once(s, "      connection_state = a2d->conn_stat.state;", '      if (a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) ESP_LOGW(BT_AV_TAG, "AWC disconnect reason=%d", (int)a2d->conn_stat.disc_rsn);\n      connection_state = a2d->conn_stat.state;')
+# Observe only already-delivered source events. Never initiate name reads,
+# scans, RSSI requests or additional connections. Leave SDK archives intact.
+s = replace_once(s, "    get_name_from_eir(eir, s_peer_bdname, nullptr);",
+    "    const bool awcNamed = get_name_from_eir(eir, s_peer_bdname, nullptr);")
+s = replace_once(s, "      set_last_connection(peer_bd_addr);", """      set_last_connection(peer_bd_addr);
+      extern void awcStatusName(const uint8_t*, const char*);
+      if (awcNamed) awcStatusName(peer_bd_addr, (const char*)s_peer_bdname);""")
+s = replace_once(s, "      if (connection_state_callback != nullptr) {", """      extern void awcStatusAddress(const uint8_t*);
+      awcStatusAddress(a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED
+                       ? a2d->conn_stat.remote_bda : nullptr);
+      if (connection_state_callback != nullptr) {""")
 p.write_text(s)
 print("AWC: restartable Bluetooth shutdown and reason logging applied")
 
