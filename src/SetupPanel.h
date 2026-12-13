@@ -106,7 +106,7 @@ class Panel {
     } else if (mv>0 && p.getType()==m5::Power_Class::pmic_axp2101) {
       // Same gauge register as getBatteryLevel(), preserving I/O errors.
       uint8_t gauge;
-      if (p.Axp2101.readRegister(0xA4,&gauge)) level=gauge;
+      if (p.Axp2101.readRegister(0xA4,&gauge,1)) level=gauge;
     }
     if (level<0 || level>100) level=-1;
     char buf[24];
