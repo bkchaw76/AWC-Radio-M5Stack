@@ -1,4 +1,5 @@
 #include "NowPlaying.h"
+#include "StationLogo.h"
 #include "DisplayTheme.h"
 #include "InterFonts.generated.h"
 #include "SpectrumAnalyzer.h"
@@ -469,12 +470,13 @@ void drawSpectrum(View& view) {
   }
 }
 
-void drawArtwork(View& view, M5Canvas* logo, M5Canvas* album) {
+void drawArtwork(View& view, StationLogo* stationLogo, M5Canvas* album) {
   if (album) {
     album->pushSprite(&view.frame, artworkLeft, artworkTop);
     return;
   }
   view.frame.fillRoundRect(artworkLeft, artworkTop, artworkSide, artworkSide, 8, displayTheme::colors().panel);
+  auto* logo = stationLogo ? stationLogo->image() : nullptr;
   if (logo) {
     const float scale = float(artworkSide) / logo->width();
     view.frame.setClipRect(artworkLeft, artworkTop, artworkSide, artworkSide);
@@ -491,7 +493,7 @@ void drawArtwork(View& view, M5Canvas* logo, M5Canvas* album) {
 }
 
 void render(View& view, const NowPlayingRequest& request, const char* stationName,
-            M5Canvas* logo, M5Canvas* album) {
+            StationLogo* logo, M5Canvas* album) {
   if (!request.current()) return;
   view.frame.fillScreen(displayTheme::colors().bg);
   drawArtwork(view, logo, album);
@@ -863,7 +865,7 @@ void captureNowPlayingPcm(const uint8_t* data, size_t bytes, unsigned channels,
 }
 
 void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
-                       const char* stationName, M5Canvas* logo, bool visible, bool redraw) {
+                       const char* stationName, StationLogo* logo, bool visible, bool redraw) {
 #if !AWC_UDP_METADATA
   if (!visible) return;
 #endif

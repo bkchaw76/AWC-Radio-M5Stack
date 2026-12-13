@@ -130,18 +130,25 @@ size_t downloadLogo(const char* path, uint8_t* data,
   return 0;
 }
 
-uint32_t pngWord(const uint8_t* p) {
-  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+using LogoBuffer = std::unique_ptr<uint8_t, decltype(&free)>;
+LogoBuffer logoBuffer() {
+  return LogoBuffer(static_cast<uint8_t*>(heap_caps_malloc(
+      maxLogoBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), &free);
+}
+
+bool logoHeadroom() {
+  return heap_caps_get_free_size(internalCaps) >= 12288 &&
+         heap_caps_get_largest_free_block(internalCaps) >= 6144;
 }
 
 bool decodeLogo(M5Canvas& canvas, const uint8_t* data, size_t size) {
   static constexpr uint8_t pngHeader[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
                                           'I', 'H', 'D', 'R'};
   if (size < 33 || memcmp(data, pngHeader, sizeof(pngHeader))) return false;
-  const uint32_t width = pngWord(data + 16);
-  const uint32_t height = pngWord(data + 20);
+  const uint32_t width = logoPng::word(data + 16);
+  const uint32_t height = logoPng::word(data + 20);
   if (width != logoSide || height != logoSide) return false;
-  canvas.fillScreen(TFT_BLACK);
+  canvas.fillScreen(displayTheme::colors().bg);
   return canvas.drawPng(data, size, 0, 0, logoSide, logoSide,
                         0, 0, 1.0f, 1.0f, middle_center);
 }
@@ -155,8 +162,31 @@ void showStationLogo(M5Canvas& canvas) {
   canvas.pushSprite(40, 0);
   display.waitDMA();
 }
-bool loadStationLogo(M5Canvas& canvas, const char* streamUrl,
-                     const std::atomic<unsigned>& selection, unsigned station) {
+
+M5Canvas* StationLogo::current() {
+  return composition.matches(displayTheme::colors().bg) ? &canvas : nullptr;
+}
+
+M5Canvas* StationLogo::image() {
+  if (current()) return &canvas;
+  if (!path[0] || !logoHeadroom()) return nullptr;
+  auto data = logoBuffer();
+  if (!data) return nullptr;
+  const size_t size = readDisplayCache(path, data.get(), maxLogoBytes);
+  if (!size || !logoHeadroom()) return nullptr; // Old canvas still usable on return.
+  composition.valid = false; // A failed decoder may have overwritten part of it.
+  const bool ok = decodeLogo(canvas, data.get(), size);
+  canvas.releasePngMemory();
+  if (!ok) return nullptr;
+  composition.decoded(data.get(), size, displayTheme::colors().bg, true);
+  return &canvas;
+}
+
+bool StationLogo::load(const char* streamUrl,
+                       const std::atomic<unsigned>& selection, unsigned station,
+                       bool singapore) {
+  composition.valid = false;
+  path[0] = 0;
   const uint32_t started = millis();
   const size_t heapBefore = heap_caps_get_free_size(internalCaps);
   if (!displayCacheReady() || selection.load() != station) return false;
@@ -173,16 +203,14 @@ bool loadStationLogo(M5Canvas& canvas, const char* streamUrl,
   if (routeSize <= 0 || size_t(routeSize) >= sizeof(route)) return false;
   unsigned char digest[32];
   if (mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(route), routeSize, digest, 0)) return false;
-  char path[sizeof(cacheDir) + 64 + sizeof(".png")];
+  static_assert(sizeof(path) == sizeof(cacheDir) + 64 + sizeof(".png"), "Logo cache path");
   const int prefix = snprintf(path, sizeof(path), "%s/", cacheDir);
   for (size_t i = 0; i < sizeof(digest); ++i) {
     snprintf(path + prefix + 2 * i, 3, "%02x", unsigned(digest[i]));
   }
   strcpy(path + prefix + 64, ".png");
 
-  std::unique_ptr<uint8_t, decltype(&free)> data(
-      static_cast<uint8_t*>(heap_caps_malloc(maxLogoBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
-      &free);
+  auto data = logoBuffer();
   if (!data) return false;
   if (!canvas.getBuffer()) {
     canvas.setColorDepth(16);
@@ -200,9 +228,7 @@ bool loadStationLogo(M5Canvas& canvas, const char* streamUrl,
   bool decoded = hit;
   bool saved = false;
   uint32_t downloadMs = 0, sdWriteMs = 0;
-  if (!hit && selection.load() == station &&
-      heap_caps_get_free_size(internalCaps)  >= 12288 &&
-      heap_caps_get_largest_free_block(internalCaps)  >= 6144) {
+  if (!hit && selection.load() == station && logoHeadroom()) {
     const uint32_t start = millis();
     size = downloadLogo(route, data.get(), selection, station);
     downloadMs = millis() - start;
@@ -223,5 +249,8 @@ bool loadStationLogo(M5Canvas& canvas, const char* streamUrl,
                 unsigned(heap_caps_get_minimum_free_size(internalCaps)),
                 unsigned(heap_caps_get_largest_free_block(internalCaps)),
                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
-  return decoded && selection.load() == station;
+  if (!decoded || selection.load() != station) return false;
+  if (!hit && !saved) path[0] = 0; // Never reload an older file after a failed commit.
+  composition.decoded(data.get(), size, displayTheme::colors().bg, singapore);
+  return true;
 }

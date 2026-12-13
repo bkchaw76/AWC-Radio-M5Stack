@@ -3,8 +3,21 @@
 #include <atomic>
 #include <M5Unified.h>
 
-bool loadStationLogo(M5Canvas& canvas, const char* streamUrl,
-                     const std::atomic<unsigned>& selection, unsigned station);
+#include "LogoComposition.h"
+
+// One display-worker-owned sprite. Only load() may use a network grant.
+class StationLogo {
+ public:
+  bool load(const char* streamUrl, const std::atomic<unsigned>& selection, unsigned station,
+            bool singapore);
+  M5Canvas* image();   // Lazy SD-only restoration when a logo is actually painted.
+  M5Canvas* current(); // Overlay lookup never initiates I/O.
+
+ private:
+  M5Canvas canvas{&M5.Display};
+  char path[sizeof("/station-logos") + 64 + sizeof(".png")] = {};
+  logoPng::Composition composition;
+};
 void showStationLogo(M5Canvas& canvas);
 
 // The display task owns SD and LCD. Close each file before touching the LCD.

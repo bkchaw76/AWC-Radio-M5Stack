@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.51 requires the verified custom Bluedroid SDK"
+#error "03.1.52 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -362,7 +362,7 @@ static MetadataPlaybackGate nowPlayingPlaybackGate(unsigned station, bool openin
 static void stationDisplayTask(void*){
  static setupUi::Panel panel;
  bool setupWasVisible=false;
- M5Canvas logo(&M5.Display);
+ StationLogo logo;
  VolumeOverlay volumeOverlay;
  unsigned logoStation=MAX_STATIONS, shownRevision=0;
  bool redraw=false;
@@ -398,18 +398,21 @@ static void stationDisplayTask(void*){
    bool pageRepainted=false;
    unsigned station=logoRequest.load();
    const unsigned grantRevision=displayRevision.load();
+   // Use the requested palette even if a station grant arrived with a theme change.
+   bool changedBeforeGrant=false;
    if(station!=MAX_STATIONS && logoDone.load()!=station){
      if(requestedStation.load()==station){
+       changedBeforeGrant=displayTheme::apply(lightRequested.load());
        if(!setupPage.load() && !nowPlayingPage.load() && shownRevision!=grantRevision){
          drawStationName(station);
          pageRepainted=true;
          shownRevision=grantRevision;
        }
-       logoStation=loadStationLogo(logo,stationCount ? stationUrls[station] : DEFAULT_URL,
-                                   requestedStation,station)?station:MAX_STATIONS;
+       logoStation=logo.load(stationCount ? stationUrls[station] : DEFAULT_URL,
+                             requestedStation,station,singaporeStation[station])?station:MAX_STATIONS;
        if(!setupPage.load() && !nowPlayingPage.load() && displayRevision.load()==grantRevision &&
           logoStation==station && requestedStation.load()==station){
-         showStationLogo(logo);
+         if(auto* image=logo.current())showStationLogo(*image);
          pageRepainted=true;
          shownRevision=grantRevision;
        }
@@ -418,7 +421,8 @@ static void stationDisplayTask(void*){
      logoDone.store(station,std::memory_order_release);
    }
    const unsigned revision=displayRevision.load();
-   const bool themeChanged=displayTheme::apply(lightRequested.load());
+   // SD or HTTP may have taken time. Sample again before painting.
+   const bool themeChanged=displayTheme::apply(lightRequested.load()) || changedBeforeGrant;
    if(themeChanged){
      panel.leave();
      setupWasVisible=false;
@@ -455,9 +459,12 @@ static void stationDisplayTask(void*){
      if(setupWasVisible)panel.leave();
      setupWasVisible=false;
      if(!nowPlaying && (themeChanged || shownRevision!=revision) && request.current()){
-       if(logoStation==station)showStationLogo(logo);
-       else drawStationName(station);
-       pageRepainted=true;
+       auto* image=logoStation==station ? logo.image() : nullptr;
+       if(request.current()){
+         if(image)showStationLogo(*image);
+         else drawStationName(station);
+         pageRepainted=true;
+       }
      }
    }
    const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
@@ -471,7 +478,7 @@ static void stationDisplayTask(void*){
        if(volumeNotice.compare_exchange_strong(state,volumeUi::hidden,std::memory_order_relaxed))
          state=volumeUi::hidden;
      }
-     M5Canvas* backdrop=!nowPlaying && !showingSetup && logoStation==station ? &logo : nullptr;
+     M5Canvas* backdrop=!nowPlaying && !showingSetup && logoStation==station ? logo.current() : nullptr;
      volumeOverlay.update(showingSetup?volumeUi::hidden:volumeUi::levelOf(state),backdrop,
                           pageRepainted || (nowPlaying && redrawNowPlaying));
    }
@@ -1057,7 +1064,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.51 - AAC-LC 128kbps - Core2 Light & Dark Mode");
+ Serial.println("AudioTools AAC 03.1.52 - AAC-LC 128kbps - Core2 Singapore Logo Transparency");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");

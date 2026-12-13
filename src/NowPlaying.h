@@ -11,6 +11,7 @@
 #endif
 
 class SingaporeMetadata;
+class StationLogo;
 
 void prepareNowPlayingMetadata();
 // Display-task only. Share the existing Inter indexes and Unicode fallback.
@@ -46,7 +47,7 @@ struct NowPlayingRequest {
 };
 
 void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
-                       const char* stationName, M5Canvas* logo, bool visible, bool redraw);
+                       const char* stationName, StationLogo* logo, bool visible, bool redraw);
 
 // Call after handing decoded PCM to the audio output. Copies at most one frame.
 void captureNowPlayingPcm(const uint8_t* data, size_t bytes, unsigned channels,
