@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.50 requires the verified custom Bluedroid SDK"
+#error "03.1.51 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -22,6 +22,7 @@
 #include "VolumeOverlay.h"
 #include "PeriodicReport.h"
 #include "SetupPanel.h"
+#include "DisplayTheme.h"
 #include <esp_bt.h>
 
 static PeriodicReport report;
@@ -184,6 +185,9 @@ static void pausePcm();
 static void resumePcm();
 static int volumePercent=volumeUi::maxLevel;
 static volumeUi::Preference volumePreference;
+static displayTheme::Preference themePreference;
+static std::atomic<bool> lightRequested{false};
+static constexpr char themeKey[]="displayTheme";
 static constexpr char volumeKey[]="volumePercent";
 static std::atomic<uint32_t> volumeNotice{volumeUi::hidden};
 static int heldButton=-1;
@@ -284,11 +288,11 @@ static void saveLastStation(bool playing){
 static void drawStationName(unsigned station){
  auto& display=M5.Display;
  const char* name=stationCount ? stationNames[station] : DEFAULT_STATION_NAME;
- display.fillScreen(TFT_BLACK);
+ display.fillScreen(displayTheme::colors().bg);
  if(!name)return;
 
  display.setFont(&fonts::Font0);
- display.setTextColor(TFT_WHITE,TFT_BLACK);
+ display.setTextColor(displayTheme::colors().fg,displayTheme::colors().bg);
  display.setTextDatum(middle_center);
  int availableWidth=display.width()-16;
  int scale=4;
@@ -319,27 +323,27 @@ static void drawFallbackSetup(){
  const auto selected=setupChoice.load();
  const auto active=playbackOutput.load();
  const auto status=setupStatus.load();
- display.fillScreen(TFT_BLACK);
+ display.fillScreen(displayTheme::colors().bg);
  display.setFont(&fonts::Font0);
  display.setTextDatum(middle_center);
- display.setTextColor(TFT_WHITE,TFT_BLACK);
+ display.setTextColor(displayTheme::colors().fg,displayTheme::colors().bg);
  display.setTextSize(3);
  display.drawString("Setup",display.width()/2,29);
  display.setTextSize(2);
  display.drawString("Audio output",display.width()/2,62);
  for(auto output : {PlaybackOutput::Bluetooth,PlaybackOutput::Speaker}){
-   const int y=output==PlaybackOutput::Bluetooth?104:144;
-   if(static_cast<unsigned>(output)==static_cast<unsigned>(selected))display.drawRoundRect(25,y-15,display.width()-50,30,5,TFT_WHITE);
+   const int y=output==PlaybackOutput::Bluetooth?90:120;
+   if(static_cast<unsigned>(output)==static_cast<unsigned>(selected))display.drawRoundRect(25,y-15,display.width()-50,30,5,displayTheme::colors().accent);
    display.drawString(outputName(output),display.width()/2,y);
-   if(output==active)display.fillCircle(display.width()-43,y,4,TFT_WHITE);
+   if(output==active)display.fillCircle(display.width()-43,y,4,displayTheme::colors().accent);
  }
 #if AWC_UDP_ARTWORK
- if(selected==SetupItem::Artwork)display.drawRoundRect(25,161,display.width()-50,28,5,TFT_WHITE);
- display.drawString(artworkEnabled.load()?"Album artwork On":"Album artwork Off",display.width()/2,175);
- constexpr int statusY=198;
-#else
- constexpr int statusY=177;
+ if(selected==SetupItem::Artwork)display.drawRoundRect(25,136,display.width()-50,28,5,displayTheme::colors().accent);
+ display.drawString(artworkEnabled.load()?"Album artwork On":"Album artwork Off",display.width()/2,150);
 #endif
+ if(selected==SetupItem::Theme)display.drawRoundRect(25,166,display.width()-50,28,5,displayTheme::colors().accent);
+ display.drawString(displayTheme::label(),display.width()/2,180);
+ constexpr int statusY=201;
  display.setTextSize(1);
  if(status==SetupStatus::StartFailed)display.drawString("Could not start requested output",display.width()/2,statusY);
  if(status==SetupStatus::SaveFailed)display.drawString("Could not save setting",display.width()/2,statusY);
@@ -414,6 +418,12 @@ static void stationDisplayTask(void*){
      logoDone.store(station,std::memory_order_release);
    }
    const unsigned revision=displayRevision.load();
+   const bool themeChanged=displayTheme::apply(lightRequested.load());
+   if(themeChanged){
+     panel.leave();
+     setupWasVisible=false;
+     redraw=true;
+   }
    const unsigned stationGeneration=stationRevision.load();
    station=requestedStation.load();
    const bool showingSetup=setupPage.load();
@@ -426,11 +436,6 @@ static void stationDisplayTask(void*){
 #endif
                                    };
    if(showingSetup && request.current()){
-     if(!setupWasVisible){
-       const bool light=!resumeNowPlaying.load() && logoStation==station &&
-                        volumeUi::lightSurface(logo.readPixel(1,1));
-       panel.theme(light);
-     }
      const auto choice=setupChoice.load();
      if(setupDetails.load() && setupUi::info(choice)){
        panel.show(choice,volumeOverlay);
@@ -449,7 +454,7 @@ static void stationDisplayTask(void*){
    }else if(!showingSetup){
      if(setupWasVisible)panel.leave();
      setupWasVisible=false;
-     if(!nowPlaying && shownRevision!=revision && request.current()){
+     if(!nowPlaying && (themeChanged || shownRevision!=revision) && request.current()){
        if(logoStation==station)showStationLogo(logo);
        else drawStationName(station);
        pageRepainted=true;
@@ -468,7 +473,7 @@ static void stationDisplayTask(void*){
      }
      M5Canvas* backdrop=!nowPlaying && !showingSetup && logoStation==station ? &logo : nullptr;
      volumeOverlay.update(showingSetup?volumeUi::hidden:volumeUi::levelOf(state),backdrop,
-                          TFT_BLACK,pageRepainted || (nowPlaying && redrawNowPlaying));
+                          pageRepainted || (nowPlaying && redrawNowPlaying));
    }
    redraw=false;
    shownRevision=revision;
@@ -508,12 +513,25 @@ static void saveVolumeIfIdle(uint32_t now){
  volumePreference.finished(level,now,saved);
  if(!saved)Serial.println("[VOLUME] could not save setting");
 }
+static void saveThemeIfIdle(uint32_t now){
+ if(!themePreference.due(now,M5.BtnB.isPressed()))return;
+ Preferences p;
+ bool saved=false;
+ const uint8_t value=themePreference.selected;
+ if(p.begin("awc-radio",false)){
+   saved=p.getUChar(themeKey,0xff)==value || p.putUChar(themeKey,value)==sizeof(value);
+   p.end();
+ }
+ themePreference.finished(now,saved);
+ if(!saved)Serial.println("[THEME] could not save setting");
+}
 static void serviceVolume(){
  uint32_t now=millis();
  if(now-lastTouchPoll<20) return;
  lastTouchPoll=now;
  M5.update();
  saveVolumeIfIdle(now);
+ saveThemeIfIdle(now);
  if(M5.BtnB.wasHold()){
    setupDetails.store(false);
    if(setupPage.load()){
@@ -542,6 +560,14 @@ static void serviceVolume(){
      refreshSetup();
    }else if(M5.BtnB.wasClicked()){
      const auto selected=setupChoice.load();
+     if(selected==SetupItem::Theme){
+       themePreference.toggle(now);
+       lightRequested.store(themePreference.selected);
+       if(!logoWorker)displayTheme::apply(themePreference.selected);
+       setupStatus.store(SetupStatus::None);
+       refreshSetup();
+       return;
+     }
      if(setupUi::info(selected)){
        setupDetails.store(!setupDetails.load());
        refreshSetup();
@@ -1031,7 +1057,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.50 - AAC-LC 128kbps - Core2 speaker mixer affinity");
+ Serial.println("AudioTools AAC 03.1.51 - AAC-LC 128kbps - Core2 Light & Dark Mode");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1058,6 +1084,9 @@ void setup(){
  const auto savedOutput=p.getUChar("audioOutput",0)==static_cast<uint8_t>(PlaybackOutput::Speaker)                         ?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
  volumePercent=volumeUi::restoredLevel(p.getUChar(volumeKey,volumeUi::maxLevel));
  volumePreference.saved=volumePercent;
+ themePreference.restore(p.getUChar(themeKey,0));
+ lightRequested.store(themePreference.selected);
+ displayTheme::apply(themePreference.selected);
 #if AWC_UDP_ARTWORK
  artworkEnabled.store(p.getBool("albumArtwork",false));
 #endif

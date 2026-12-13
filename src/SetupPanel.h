@@ -1,5 +1,6 @@
 #pragma once
 #include "SetupModel.h"
+#include "DisplayTheme.h"
 #include "NowPlaying.h"
 #include "VolumeOverlay.h"
 #include <esp_wifi.h>
@@ -18,7 +19,6 @@ RadioLink cachedLink();
 // canvas completely in RAM before replacing a single changed value on LCD.
 class Panel {
   Cadence refresh;
-  uint16_t bg = TFT_BLACK, fg = TFT_WHITE, accent = 0x7dff, track = 0x424a;
   char old[9][24] = {};
   char oldName[64] = {};
   int priorLevel = -1, priorSignal = -1;
@@ -35,7 +35,7 @@ class Panel {
     auto& d = M5.Display;
     d.setTextDatum(middle_left);
     d.setTextSize(1);
-    d.setTextColor(heading ? accent : fg,bg);
+    d.setTextColor(heading ? displayTheme::colors().accent : displayTheme::colors().fg,displayTheme::colors().bg);
     d.drawString(str,x,cy,&setupFont(heading));
   }
 
@@ -53,15 +53,15 @@ class Panel {
     if (battery || signal) indicator = level;
     strlcpy(last,str,name ? sizeof(oldName) : sizeof(old[i]));
     if (!row) {
-      M5.Display.fillRect(164,cy-11,144,22,bg);
+      M5.Display.fillRect(164,cy-11,144,22,displayTheme::colors().bg);
       text("N/A",164,cy);
       return;
     }
     auto& c = *row;
-    c.fillSprite(bg);
+    c.fillSprite(displayTheme::colors().bg);
     c.setTextSize(1);
     c.setTextDatum(middle_right);
-    c.setTextColor(fg,bg);
+    c.setTextColor(displayTheme::colors().fg,displayTheme::colors().bg);
     const auto* font = &setupFont(false);
     char shown[68];
     strlcpy(shown,last,sizeof(shown));
@@ -75,11 +75,11 @@ class Panel {
     c.drawString(shown,143,11,font);
     c.setTextSize(1);
     if (battery && level >= 0) {
-      c.drawRoundRect(3,4,72,14,3,fg);
-      c.fillRect(75,8,3,6,fg);
-      if (level) c.fillRect(6,7,(level*66+99)/100,8,accent);
+      c.drawRoundRect(3,4,72,14,3,displayTheme::colors().fg);
+      c.fillRect(75,8,3,6,displayTheme::colors().fg);
+      if (level) c.fillRect(6,7,(level*66+99)/100,8,displayTheme::colors().accent);
     } else if (signal && level >= 0) {
-      for (int b=0;b<4;++b) c.fillRect(22+8*b,15-4*b,6,4+4*b,b<level?accent:track);
+      for (int b=0;b<4;++b) c.fillRect(22+8*b,15-4*b,6,4+4*b,b<level?displayTheme::colors().accent:displayTheme::colors().track);
     }
     c.pushSprite(164,cy-11);
     M5.Display.waitDMA();
@@ -173,18 +173,12 @@ class Panel {
     const uint32_t elapsed = now-refresh.last;
     return !info(refresh.page)?1000:elapsed>=1000?1:1000-elapsed;
   }
-  void theme(bool light) {
-    bg=light?TFT_WHITE:TFT_BLACK;
-    fg=light?TFT_BLACK:TFT_WHITE;
-    accent=light?0x0295:0x7dff;
-    track=light?0xce59:0x424a;
-  }
   void show(Item page, VolumeOverlay& overlay) {
     initial = page!=refresh.page;
     if (!refresh.due(page,millis())) return;
     inMenu=false;
     if (initial) {
-      M5.Display.fillScreen(bg);
+      M5.Display.fillScreen(displayTheme::colors().bg);
       text(title(page),12,12,true);
       text("A/C Pages     B Back     Hold B Exit",12,231);
     }
@@ -199,29 +193,29 @@ class Panel {
     refresh.page=Item::Count;
     auto& d=M5.Display;
     if (!inMenu) {
-      d.fillScreen(bg);
+      d.fillScreen(displayTheme::colors().bg);
       text("Setup",12,15,true);
       text("A/C Select     B Apply / open     Hold B Exit",12,228);
     }
     for (unsigned i=0;i<unsigned(Item::Count);++i) {
       const auto item=Item(i);
-      const int y=43+int(i)*27;
+      const int y=39+int(i)*24;
       if (!inMenu || (item==Item::Artwork && wasArtwork!=artwork)) {
-        if (inMenu) d.fillRect(16,y-11,250,22,bg);
-        const char* label = item==Item::Bluetooth?"Bluetooth":item==Item::Speaker?
+        if (inMenu) d.fillRect(16,y-10,250,20,displayTheme::colors().bg);
+        const char* label = item==Item::Theme?displayTheme::label():item==Item::Bluetooth?"Bluetooth":item==Item::Speaker?
           "Internal Speaker":item==Item::Artwork?(artwork?"Album artwork On":"Album artwork Off"):title(item);
         text(label,16,y);
         if (info(item)) text(">",285,y);
       }
       if (!inMenu || menuCursor!=selected) {
         if (item==selected || item==menuCursor)
-          d.drawRoundRect(7,y-13,306,26,5,item==selected?accent:bg);
+          d.drawRoundRect(7,y-11,306,23,5,item==selected?displayTheme::colors().accent:displayTheme::colors().bg);
       }
       if (!info(item) && (!inMenu || active!=wasActive))
-        d.fillCircle(290,y,4,item==active?accent:bg);
+        d.fillCircle(290,y,4,item==active?displayTheme::colors().accent:displayTheme::colors().bg);
     }
     if (!inMenu || error!=lastError) {
-      d.fillRect(8,196,304,20,bg);
+      d.fillRect(8,196,304,20,displayTheme::colors().bg);
       if (error) text(error,12,206);
     }
     lastError=error;

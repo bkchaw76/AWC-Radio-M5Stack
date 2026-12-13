@@ -1,4 +1,5 @@
 #include "StationLogo.h"
+#include "DisplayTheme.h"
 
 #include <Arduino.h>
 #include <M5Unified.h>
@@ -149,8 +150,8 @@ bool decodeLogo(M5Canvas& canvas, const uint8_t* data, size_t size) {
 
 void showStationLogo(M5Canvas& canvas) {
   auto& display = M5.Display;
-  display.fillRect(0, 0, 40, logoSide, TFT_BLACK);
-  display.fillRect(280, 0, 40, logoSide, TFT_BLACK);
+  display.fillRect(0, 0, 40, logoSide, displayTheme::colors().bg);
+  display.fillRect(280, 0, 40, logoSide, displayTheme::colors().bg);
   canvas.pushSprite(40, 0);
   display.waitDMA();
 }

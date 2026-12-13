@@ -1,4 +1,5 @@
 #include "NowPlaying.h"
+#include "DisplayTheme.h"
 #include "InterFonts.generated.h"
 #include "SpectrumAnalyzer.h"
 #include "SpectrumDisplay.h"
@@ -43,9 +44,6 @@ constexpr int spectrumWidth = 288;
 constexpr int spectrumHeight = spectrumBaseline - spectrumTop;
 constexpr int bandCount = SpectrumAnalyzer::bandCount;
 constexpr uint32_t spectrumMeasureInterval = 80;
-constexpr uint16_t background = 0x0000;
-constexpr uint16_t panelColor = 0x2128;
-constexpr uint16_t blue = 0x045f;
 constexpr size_t headerLimit = 2048;
 constexpr size_t metadataLimit = 4096;
 constexpr size_t requestLimit = 640;
@@ -451,23 +449,23 @@ void drawMetadata(View& view, const char* stationName) {
   view.frame.setClipRect(metadataLeft, metadataTop, screenWidth - metadataLeft,
                          metadataBottom - metadataTop);
   view.frame.fillRect(metadataLeft, metadataTop, screenWidth - metadataLeft,
-                      metadataBottom - metadataTop, background);
-  const char* rest = drawLine(view.frame, stationFont, stationName, metadataLeft, 40, TFT_WHITE, true);
-  if (*rest) drawLine(view.frame, stationFont, rest, metadataLeft, 59, TFT_WHITE);
+                      metadataBottom - metadataTop, displayTheme::colors().bg);
+  const char* rest = drawLine(view.frame, stationFont, stationName, metadataLeft, 40, displayTheme::colors().fg, true);
+  if (*rest) drawLine(view.frame, stationFont, rest, metadataLeft, 59, displayTheme::colors().fg);
   copyStationOverlap(view, true);
   strlcpy(view.paintedTitle, view.hasMetadata ? view.title : "", sizeof(view.paintedTitle));
   strlcpy(view.paintedArtist, view.hasMetadata ? view.artist : "", sizeof(view.paintedArtist));
-  if (*view.paintedTitle) drawLine(view.frame, songFont, view.paintedTitle, metadataLeft, titleY, TFT_WHITE);
-  if (*view.paintedArtist) drawLine(view.frame, songFont, view.paintedArtist, metadataLeft, artistY, TFT_LIGHTGREY);
+  if (*view.paintedTitle) drawLine(view.frame, songFont, view.paintedTitle, metadataLeft, titleY, displayTheme::colors().fg);
+  if (*view.paintedArtist) drawLine(view.frame, songFont, view.paintedArtist, metadataLeft, artistY, displayTheme::colors().secondary);
   view.frame.clearClipRect();
 }
 
 void drawSpectrum(View& view) {
-  view.frame.fillRect(spectrumLeft, spectrumTop, spectrumWidth, spectrumHeight, background);
+  view.frame.fillRect(spectrumLeft, spectrumTop, spectrumWidth, spectrumHeight, displayTheme::colors().bg);
   for (int i = 0; i < bandCount; ++i) {
     const int height = view.heights[i];
     if (height) view.frame.fillRect(spectrumLeft + i * 37, spectrumTop + spectrumHeight - height,
-                                    29, height, blue);
+                                    29, height, displayTheme::colors().spectrum);
   }
 }
 
@@ -476,7 +474,7 @@ void drawArtwork(View& view, M5Canvas* logo, M5Canvas* album) {
     album->pushSprite(&view.frame, artworkLeft, artworkTop);
     return;
   }
-  view.frame.fillRoundRect(artworkLeft, artworkTop, artworkSide, artworkSide, 8, panelColor);
+  view.frame.fillRoundRect(artworkLeft, artworkTop, artworkSide, artworkSide, 8, displayTheme::colors().panel);
   if (logo) {
     const float scale = float(artworkSide) / logo->width();
     view.frame.setClipRect(artworkLeft, artworkTop, artworkSide, artworkSide);
@@ -486,16 +484,16 @@ void drawArtwork(View& view, M5Canvas* logo, M5Canvas* album) {
   } else {
     const int x = artworkLeft + artworkSide / 2;
     const int y = artworkTop + artworkSide / 2;
-    view.frame.drawCircle(x, y, 34, 0x6473);
-    view.frame.drawCircle(x, y, 13, blue);
-    view.frame.fillCircle(x, y, 3, TFT_WHITE);
+    view.frame.drawCircle(x, y, 34, displayTheme::colors().border);
+    view.frame.drawCircle(x, y, 13, displayTheme::colors().spectrum);
+    view.frame.fillCircle(x, y, 3, displayTheme::colors().fg);
   }
 }
 
 void render(View& view, const NowPlayingRequest& request, const char* stationName,
             M5Canvas* logo, M5Canvas* album) {
   if (!request.current()) return;
-  view.frame.fillScreen(background);
+  view.frame.fillScreen(displayTheme::colors().bg);
   drawArtwork(view, logo, album);
   drawMetadata(view, stationName);
   drawSpectrum(view);
@@ -548,7 +546,7 @@ void serviceSpectrum(View& view, const NowPlayingRequest& request, bool redraw) 
     const auto strip = spectrumChangedStrip(spectrumBaseline, view.heights[band], heights[band]);
     if (!strip.height) continue;
     const int x = spectrumLeft + band * 37;
-    const uint16_t color = strip.grow ? blue : background;
+    const uint16_t color = strip.grow ? displayTheme::colors().spectrum : displayTheme::colors().bg;
     view.frame.fillRect(x, strip.y, 29, strip.height, color);
     display.fillRect(x, strip.y, 29, strip.height, color);
     view.heights[band] = heights[band];
@@ -560,7 +558,7 @@ void repaintSongRow(View& view, const NowPlayingRequest& request, const char* te
                     int y, uint16_t color, MetadataTiming& timing) {
   const uint32_t started = micros();
   view.frame.setClipRect(metadataLeft, y, metadataPanelWidth, songRowHeight);
-  view.frame.fillRect(metadataLeft, y, metadataPanelWidth, songRowHeight, background);
+  view.frame.fillRect(metadataLeft, y, metadataPanelWidth, songRowHeight, displayTheme::colors().bg);
   if (y == titleY) copyStationOverlap(view, false);
   if (*text) drawLine(view.frame, metadataFont(false), text, metadataLeft, y, color);
   view.frame.clearClipRect();
@@ -578,14 +576,14 @@ void repaintMetadata(View& view, const NowPlayingRequest& request) {
   const uint32_t started = micros();
   MetadataTiming timing;
   if (titleChanged) {
-    repaintSongRow(view, request, title, titleY, TFT_WHITE, timing);
+    repaintSongRow(view, request, title, titleY, displayTheme::colors().fg, timing);
     strlcpy(view.paintedTitle, title, sizeof(view.paintedTitle));
   }
   // The first row's transfer and clip are finished. Use the ordinary
   // refresh gate before painting the second row if the spectrum is due.
   if (titleChanged && artistChanged) serviceSpectrum(view, request, false);
   if (artistChanged && request.current()) {
-    repaintSongRow(view, request, artist, artistY, TFT_LIGHTGREY, timing);
+    repaintSongRow(view, request, artist, artistY, displayTheme::colors().secondary, timing);
     strlcpy(view.paintedArtist, artist, sizeof(view.paintedArtist));
   }
 
@@ -953,7 +951,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   albumImage = album.image();
   if (!redraw && artworkChanged && request.current()) {
     const uint32_t regionStart = micros();
-    view->frame.fillRect(artworkLeft, artworkTop, artworkSide, artworkSide, background);
+    view->frame.fillRect(artworkLeft, artworkTop, artworkSide, artworkSide, displayTheme::colors().bg);
     drawArtwork(*view, logo, albumImage);
     for (int row = 0; row < artworkSide && request.current(); row += 32) {
       pushRegion(*view, request, artworkLeft, artworkTop + row, artworkSide,

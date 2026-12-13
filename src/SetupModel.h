@@ -7,7 +7,7 @@ enum class Item : uint8_t { Bluetooth, Speaker,
 #if AWC_UDP_ARTWORK
   Artwork,
 #endif
-  Power, Network, Link, Count
+  Theme, Power, Network, Link, Count
 #if !AWC_UDP_ARTWORK
   , Artwork
 #endif
