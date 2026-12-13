@@ -1,7 +1,7 @@
-name: AudioTools AAC 03.1.54 Core2 Touch Mapping Correction
+name: AudioTools AAC 03.1.55 Wi-Fi Network Manager
 on:
   push:
-    branches: [test/audiotools-aac-03154-touch-mapping]
+    branches: [test/audiotools-aac-03155-wifi-manager]
   workflow_dispatch:
 permissions:
   actions: read
@@ -55,6 +55,28 @@ jobs:
         run: |
           g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -I.pio/libdeps/m5stack-core2/M5Unified/src tests/core2_buttons.cpp -o /tmp/core2-buttons
           /tmp/core2-buttons
+      - name: Validate pinned Arduino Wi-Fi ownership
+        run: python scripts/check_wifi.py
+      - name: Check offline boot, IP validation, cancellation and recovery gates
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/wifi_manager.cpp -o /tmp/wifi-manager
+          /tmp/wifi-manager
+      - name: Check profile migration, torn writes, forget and fallback
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi tests/wifi_profiles.cpp -o /tmp/wifi-profiles
+          /tmp/wifi-profiles
+      - name: Check bounded scan ownership, memory and late completion
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi tests/wifi_scan.cpp -o /tmp/wifi-scan
+          /tmp/wifi-scan
+      - name: Check password input, diagnostic suppression and strip isolation
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi tests/wifi_ui.cpp -o /tmp/wifi-ui
+          /tmp/wifi-ui
+      - name: Check fragmented catalogue reception, status, schema and deadlines
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/wifi_probe.cpp -o /tmp/wifi-probe
+          /tmp/wifi-probe
       - name: Identify SDK recipe
         id: recipe
         run: echo "key=esp32-bt-4.4.7-${{ hashFiles('scripts/bt_sdk.py', 'scripts/bt_sdk.sh') }}" >> "$GITHUB_OUTPUT"
@@ -62,7 +84,7 @@ jobs:
         with:
           name: ${{ steps.recipe.outputs.key }}
           github-token: ${{ github.token }}
-          run-id: '49074871905'
+          run-id: '49078387026'
           path: bt-sdk
       - name: Verify SDK inputs, configuration, object list and Xtensa relocations
         env:
@@ -74,6 +96,8 @@ jobs:
           python scripts/bt_sdk.py install
       - run: python scripts/art_sd.py
       - run: pio run
+      - name: Verify Wi-Fi ownership in the linked application
+        run: python scripts/check_wifi.py linked
       - name: Verify preferred allocator in final Bluedroid functions
         run: python scripts/bt_sdk.py linked
       - uses: actions/cache/save@v4
@@ -95,11 +119,11 @@ jobs:
           cp "$boot_app" "$build/boot_app0.bin"
           python "$esptool" --chip esp32 image_info "$build/bootloader.bin"
           python "$esptool" --chip esp32 image_info "$build/firmware.bin"
-          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.54-UDP-Metadata-Test-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
+          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.55-UDP-Metadata-Test-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
           python - <<'PY'
           from pathlib import Path
           p = Path('.pio/build/m5stack-core2')
-          data = (p / 'AWC-Radio-Core2-03.1.54-UDP-Metadata-Test-Full.bin').read_bytes()
+          data = (p / 'AWC-Radio-Core2-03.1.55-UDP-Metadata-Test-Full.bin').read_bytes()
           assert data[0x1000] == 0xe9 and data[0x10000] == 0xe9
           for offset, name in [(0x8000, 'partitions.bin'), (0xe000, 'boot_app0.bin'), (0x10000, 'firmware.bin')]:
               source = (p / name).read_bytes()
@@ -107,18 +131,18 @@ jobs:
           assert len(data) <= 16*1024*1024
           print('Merged image verified:', len(data), 'bytes; flash at 0x0')
           PY
-          (cd "$build" && sha256sum firmware.bin AWC-Radio-Core2-03.1.54-UDP-Metadata-Test-Full.bin firmware.elf | tee SHA256SUMS.txt)
+          (cd "$build" && sha256sum firmware.bin AWC-Radio-Core2-03.1.55-UDP-Metadata-Test-Full.bin firmware.elf | tee SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: AWC-Radio-Core2-03.1.54-UDP-Metadata-Test-Full
+          name: AWC-Radio-Core2-03.1.55-UDP-Metadata-Test-Full
           include-hidden-files: true
           if-no-files-found: error
           path: |
-            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.54-UDP-Metadata-Test-Full.bin
+            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.55-UDP-Metadata-Test-Full.bin
             Inter-OFL.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: audiotools-aac-03.1.54-udp-metadata-test
+          name: audiotools-aac-03.1.55-udp-metadata-test
           include-hidden-files: true
           if-no-files-found: error
           path: |
@@ -152,7 +176,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: firmware-symbols-03.1.54
+          name: firmware-symbols-03.1.55
           include-hidden-files: true
           path: |
             .pio/build/**/*.map
