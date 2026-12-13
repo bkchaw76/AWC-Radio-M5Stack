@@ -1,7 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
-#include "WifiKeyboard.h"
+#include "WifiFrame.h"
 #include "WifiResponse.h"
 #include "WifiScanAdapter.h"
 
@@ -75,13 +75,6 @@ struct Probe : CatalogueResponse {
   int poll(uint32_t) {return fake::probeResult;}
   void closeSocket() {}
   void end() {}
-};
-enum class Page : uint8_t { Closed, Home, List, Saved, Options, Forget, Password, Status, Busy, Message };
-struct Frame {
-  Page page;
-  char title[44],note[64],rows[6][64];
-  int cursor,keys,masked;
-  void line(int i,const char* txt) {snprintf(rows[i],sizeof(rows[i]),"%s",txt);}
 };
 struct Panel {Frame staging{};bool publish(){return true;}};
 }

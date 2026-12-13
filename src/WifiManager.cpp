@@ -112,6 +112,7 @@ void Manager::begin() {
 }
 
 void Manager::view(Page next,const char* note) {
+  if(next==Page::Password || editing()) keyboard.reset();
   page=next;
   cursor=0;
   notice=note;
@@ -404,7 +405,9 @@ void Manager::tick(bool wasPlaying) {
       break;
     }
   }
-  if(visible() && now-lastRefresh>=1000) {dirty=true;lastRefresh=now;}
+  if(editing()) {
+    if(keyboard.expire(now)) dirty=true;
+  } else if(visible() && now-lastRefresh>=1000) {dirty=true;lastRefresh=now;}
   if(dirty) render();
 }
 
@@ -470,7 +473,7 @@ void Manager::choose() {
       candidate.security=row.security;
       candidate.automatic=1;
       if(row.security==Security::Open) join();
-      else {keyboard=Keyboard{};view(Page::Password);}
+      else view(Page::Password);
       break;
     }
     case Page::Saved:
@@ -491,7 +494,6 @@ void Manager::choose() {
           slot=selected;
           candidate=store.current.list[slot];
           wipe(candidate.key,sizeof(candidate.key));
-          keyboard=Keyboard{};
           view(Page::Password);
           break;
         case 2:
@@ -563,7 +565,7 @@ void Manager::input(bool left,bool right,bool select,bool hold) {
     const int key=keyboard.sample(M5.Touch);
     if(key==Keyboard::Cancel) {back();return;}
     if(key==Keyboard::Join) {join();return;}
-    if(key) {keyboard.type(key,candidate.key);notice=nullptr;dirty=true;return;}
+    if(key) {keyboard.type(key,candidate.key,millis());notice=nullptr;dirty=true;return;}
   }
   if(left || right) {
     const int n=count();
@@ -634,8 +636,8 @@ void Manager::render() {
     case Page::Password:
       safeName(name,candidate.ssid);title(name);
       f.keys=keyboard.page;
-      f.masked=int(strlen(candidate.key));
-      snprintf(f.note,sizeof(f.note),"Password  %.*s  (%d)",std::min(f.masked,12),"************",f.masked);
+      f.password=PasswordField{};
+      keyboard.format(f.password,candidate.key,millis());
       break;
     case Page::Status: {
       title("Network Status");note(connected?name:"Disconnected");
@@ -664,6 +666,8 @@ void Manager::render() {
   }
   if(notice) note(notice);
   if(cancel) note("Cancelling");
-  if(panel.publish()) {dirty=false;wakeDisplay();}
+  const bool published=panel.publish();
+  f.scrub(); // also when the display mailbox was busy
+  if(published) {dirty=false;wakeDisplay();}
 }
 } // namespace radioWifi

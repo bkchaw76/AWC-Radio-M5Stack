@@ -1,5 +1,5 @@
 #pragma once
-#include "WifiKeyboard.h"
+#include "WifiFrame.h"
 #include "NowPlaying.h"
 #include "DisplayTheme.h"
 #include <atomic>
@@ -8,14 +8,7 @@
 #include <cstring>
 
 namespace radioWifi {
-enum class Page : uint8_t { Closed, Home, List, Saved, Options, Forget, Password, Status, Busy, Message };
-struct Frame {
-  Page page;
-  char title[44],note[64],rows[6][64];
-  int cursor,keys,masked;
-  void line(int i,const char* txt) {snprintf(rows[i],sizeof(rows[i]),"%s",txt);}
-};
-// PSRAM mailbox. The display worker never sees a password or profile pointer.
+// No credential pointers cross this PSRAM mailbox.
 struct Panel {
   Frame staging{},pending{},shown{},next{};
   static std::atomic_flag lock;
@@ -24,6 +17,7 @@ struct Panel {
   bool publish() {
     if(lock.test_and_set(std::memory_order_acquire)) return false;
     if(staging.page==Page::Closed) reset=true;
+    pending.scrub();
     pending=staging;
     changed=true;
     visible.store(pending.page!=Page::Closed);
@@ -57,11 +51,67 @@ struct Panel {
     button(160,162,80,36,"Space");
     button(240,162,80,36,"Delete");
   }
+  void passwordField(const Frame& f,bool full) {
+    auto& d=M5.Display;
+    const auto& c=displayTheme::colors();
+    const auto& field=f.password;
+    d.startWrite();
+    const bool recount=full || field.count!=shown.password.count;
+    const bool toggle=full || field.visible!=shown.password.visible;
+    // If frames coalesced, redraw the entire value from this snapshot.
+    const bool tail=!toggle && !f.note[0] && !shown.note[0] &&
+        (field.count>16)==(shown.password.count>16) &&
+        field.revision-shown.password.revision==1;
+    const int first=tail?std::max(0,std::min<int>(field.count,shown.password.count)-1):0;
+    if(!tail) d.fillRect(0,26,232,26,c.bg);
+    if(f.note[0]) text(f.note,6,39,221,true);
+    else {
+      // A fixed pitch keeps spaces and the end caret visible. Two compact
+      // rows fit the full 64-character key, including wide ASCII glyphs.
+      const bool compact=field.count>16;
+      const int pitch=compact?7:14;
+      d.setTextDatum(middle_left);
+      d.setTextSize(compact?1:2);
+      d.setTextColor(c.fg,c.bg);
+      char glyph[2]={};
+      if(tail) {
+        // Clear the old caret, last glyph and any erased character.
+        const auto& old=shown.password;
+        d.fillRect(old.caretX(),old.caretY()-(compact?5:9),2,compact?10:18,c.bg);
+        for(int i=first;i<std::max<int>(field.count,old.count);++i)
+          d.fillRect(5+pitch*(i%32),compact?(i<32?27:39):29,pitch,compact?12:20,c.bg);
+      }
+      for(int i=first;i<field.count;++i) {
+        glyph[0]=field.value[i];
+        d.drawString(glyph,5+pitch*(i%32),compact?(i<32?33:45):39,&fonts::Font0);
+      }
+      *static_cast<volatile char*>(glyph)=0;
+      d.setTextSize(1);
+      d.fillRect(field.caretX(),field.caretY()-(compact?5:9),2,compact?10:18,c.accent);
+    }
+    if(recount) {
+      char count[8];
+      snprintf(count,sizeof(count),"%u/64",unsigned(field.count));
+      d.fillRect(232,26,44,26,c.bg);
+      text(count,233,39,43);
+    }
+    if(toggle) {
+      const auto ink=field.visible?c.accent:c.fg;
+      d.fillRect(276,26,44,26,c.bg);
+      d.drawEllipse(298,39,12,7,ink);
+      d.fillCircle(298,39,3,ink);
+      if(!field.visible) {
+        d.drawLine(287,29,309,49,c.bg);
+        d.drawLine(287,30,309,50,ink);
+      }
+    }
+    d.endWrite();
+  }
   // loopTask before radio startup, then exclusively the display task.
   void draw() {
     if(lock.test_and_set(std::memory_order_acquire)) return;
     const bool update=changed;
-    if(update) {next=pending;changed=false;}
+    if(update) {next=pending;pending.scrub();changed=false;}
     if(reset) {shown.page=Page::Closed;reset=false;}
     lock.clear(std::memory_order_release);
     if(!update || next.page==Page::Closed) return;
@@ -72,11 +122,16 @@ struct Panel {
       d.fillScreen(bg);
       text(next.title,8,13,304,true);
     }
-    if(full || strcmp(next.note,shown.note)) {
+    if(next.page!=Page::Password && (full || strcmp(next.note,shown.note))) {
       d.fillRect(0,26,320,26,bg);
       text(next.note,8,39,304);
     }
     if(next.page==Page::Password) {
+      next.password.expire(millis()); // a queued frame may already be stale
+      if(full || next.password.revision!=shown.password.revision ||
+         next.password.brief!=shown.password.brief || strcmp(next.note,shown.note))
+        passwordField(next,full);
+      next.scrub(); // shown retains only non-secret display state
       if(full || next.keys!=shown.keys) {
         d.fillRect(0,54,320,144,bg);
         keyboard(next);
