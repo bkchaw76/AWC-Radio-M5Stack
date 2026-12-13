@@ -485,7 +485,7 @@ void drawArtwork(View& view, M5Canvas* logo, M5Canvas* album) {
     const int x = artworkLeft + artworkSide / 2;
     const int y = artworkTop + artworkSide / 2;
     view.frame.drawCircle(x, y, 34, displayTheme::colors().border);
-    view.frame.drawCircle(x, y, 13, displayTheme::colors().spectrum);
+    view.frame.drawCircle(x, y, 13, displayTheme::colors().disc);
     view.frame.fillCircle(x, y, 3, displayTheme::colors().fg);
   }
 }

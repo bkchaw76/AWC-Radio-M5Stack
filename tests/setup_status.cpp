@@ -41,7 +41,9 @@ int main() {
     const auto& p=displayTheme::colors();
     assert(p.bg==(useLight?0xffff:0) && p.fg==(useLight?0:0xffff));
     assert(volumeUi::lightSurface(p.surface)==useLight);
-    for(auto ink : {p.fg,p.secondary,p.accent,p.spectrum})
+    assert(p.spectrum==0x045f);
+    assert(p.disc==(useLight?0x0295:0x045f));
+    for(auto ink : {p.fg,p.secondary,p.accent})
       assert(volumeUi::lightSurface(ink)!=useLight);
     assert(p.track!=p.accent && p.border!=p.surface);
   }
