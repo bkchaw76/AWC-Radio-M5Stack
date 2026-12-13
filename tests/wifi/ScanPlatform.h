@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cassert>
+#include "EspErrors.h"
 namespace fake {
 static uint32_t now=0,marker=0,ack=0;
 static unsigned freeBytes=40000,largest=16000,allocations=0,starts=0,stops=0,clears=0;
@@ -10,7 +11,7 @@ static bool failStop=false,failClear=false,failGet=false;
 inline uint32_t millis() {return fake::now;}
 struct Console {template<class... Args> void printf(const char*,Args...) {}};
 static Console Serial;
-enum {ESP_OK=0,MALLOC_CAP_INTERNAL=1,MALLOC_CAP_SPIRAM=2,MALLOC_CAP_8BIT=4,WIFI_SCAN_TYPE_PASSIVE=1};
+enum {MALLOC_CAP_INTERNAL=1,MALLOC_CAP_SPIRAM=2,MALLOC_CAP_8BIT=4,WIFI_SCAN_TYPE_PASSIVE=1};
 enum wifi_auth_mode_t {WIFI_AUTH_OPEN,WIFI_AUTH_WEP,WIFI_AUTH_WPA_PSK,WIFI_AUTH_WPA2_PSK,
   WIFI_AUTH_WPA_WPA2_PSK,WIFI_AUTH_WPA3_PSK,WIFI_AUTH_WPA2_WPA3_PSK,WIFI_AUTH_WPA2_ENTERPRISE};
 struct wifi_ap_record_t {char ssid[33];int8_t rssi;wifi_auth_mode_t authmode;char pad[40];};

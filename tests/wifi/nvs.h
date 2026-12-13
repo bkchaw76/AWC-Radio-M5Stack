@@ -1,9 +1,10 @@
 #pragma once
 // Minimal in-memory NVS for migration, power-cut and readback scenarios.
 #include "WifiProfiles.h"
+#include "EspErrors.h"
 using esp_err_t=int;
 using nvs_handle_t=unsigned;
-enum { ESP_OK,ESP_ERR_NVS_NOT_FOUND,Failure,NVS_READWRITE,NVS_READONLY };
+enum { NVS_READWRITE=3, NVS_READONLY=4 };
 namespace mock {
 static radioWifi::Profiles records[2]{};
 static bool exist[2]={},fail=false,legacy=true;
