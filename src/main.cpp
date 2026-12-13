@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.49 requires the verified custom Bluedroid SDK"
+#error "03.1.50 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -1031,7 +1031,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.49 - AAC-LC 128kbps - Core2 Setup status pages");
+ Serial.println("AudioTools AAC 03.1.50 - AAC-LC 128kbps - Core2 speaker mixer affinity");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1048,6 +1048,7 @@ void setup(){
  speakerConfig.magnification=Core2SpeakerDsp::mixerMagnification;
  speakerConfig.dma_buf_len=128;
  speakerConfig.dma_buf_count=4;
+ speakerConfig.task_pinned_core=1;
  M5.Speaker.config(speakerConfig);
  mem("after M5.begin");
  Serial.printf("[TOUCH] enabled=%d\n",(int)M5.Touch.isEnabled());
@@ -1270,6 +1271,7 @@ void loop(){
                    "source_rail_frames=%u limited_frames=%u\n",
                    speaker.queued,(unsigned)speaker.underruns,(unsigned)speaker.enqueueFailures,
                    (unsigned)speaker.sourceRailFrames,(unsigned)speaker.limitedFrames);
+     speakerPcm.reportMixer(report);
    }
    report.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u output_us=%u non_output_us=%u\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs,(unsigned)pcmOutputUs,(unsigned)(decodeUs>=pcmOutputUs?decodeUs-pcmOutputUs:0));
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;

@@ -6,6 +6,8 @@
 #include <esp_heap_caps.h>
 #include "AudioTools/Communication/A2DPStream.h"
 #include "Core2SpeakerDsp.h"
+#include "SpeakerTiming.h"
+#include <soc/i2s_struct.h>
 
 class Core2SpeakerPcm {
  public:
@@ -26,6 +28,7 @@ class Core2SpeakerPcm {
     if (!blocks_) return false;
     M5.Speaker.setBufferReleaseCallback(this, released);
     setVolume(volumePercent);
+    timing_.reset(millis());
     running_ = M5.Speaker.begin();
     if (running_ && xTaskCreatePinnedToCore(
           feedTask, "awc-speaker", 3072, this, 3, &feeder_, 1) == pdPASS) {
@@ -90,6 +93,31 @@ class Core2SpeakerPcm {
     M5.Speaker.setVolume(static_cast<uint8_t>((percent * 255 + 50) / 100));
   }
 
+  // Called only on loopTask, which also owns begin/end/flush. A release
+  // proves spk_task has programmed the clock and supplies its real handle.
+  template<class Report>
+  void reportMixer(Report& report) {
+    if (!active()) return;
+    const auto w = timing_.take(millis());
+    const auto cfg = M5.Speaker.config();
+    const int feederFree = feeder_ ? int(uxTaskGetStackHighWaterMark(feeder_)) : -1;
+    const int mixerFree = w.mixer ? int(uxTaskGetStackHighWaterMark(w.mixer)) : -1;
+    report.printf("[SPK MIX] cpu=%d in_hz=%u out_cfg_hz=%u span_ms=%u blocks=%u max_gap_us=%u stack_f/m=%d/%d\n",
+                  w.core, sampleRate_, unsigned(cfg.sample_rate), unsigned(w.spanMs),
+                  unsigned(w.blocks), unsigned(w.maxGapUs), feederFree, mixerFree);
+    if (!w.mixer) return;
+    const auto& dev = cfg.i2s_port == I2S_NUM_1 ? I2S1 : I2S0;
+    const unsigned n = dev.clkm_conf.clkm_div_num;
+    const unsigned a = dev.clkm_conf.clkm_div_a;
+    const unsigned b = dev.clkm_conf.clkm_div_b;
+    const unsigned apll = dev.clkm_conf.clka_en;
+    const unsigned m = dev.sample_rate_conf.tx_bck_div_num;
+    const unsigned bits = dev.sample_rate_conf.tx_bits_mod;
+    report.printf("[SPK I2S] port=%u n=%u a=%u b=%u bck=%u bits=%u apll=%u div_hz=%u\n",
+                  unsigned(cfg.i2s_port), n, a, b, m, bits, apll,
+                  speakerDividerHz(n, a, b, m, bits, apll != 0));
+  }
+
   Diagnostics snapshot() {
     return {static_cast<unsigned>(M5.Speaker.isPlaying(channel)),
             underruns_.exchange(0, std::memory_order_relaxed),
@@ -119,12 +147,14 @@ class Core2SpeakerPcm {
   size_t block_ = 0;
   unsigned sampleRate_ = 0;
   Core2SpeakerDsp dsp_;
+  SpeakerTiming<TaskHandle_t> timing_;
   std::atomic<uint32_t> underruns_{0}, enqueueFailures_{0};
   std::atomic<uint32_t> sourceRailFrames_{0}, limitedFrames_{0};
 
   void resetBlocks() {
     // Called after end() joins the mixer. Cancelled requests may have no callback.
     for (auto& busy : busy_) busy.store(false, std::memory_order_relaxed);
+    timing_.reset(millis());
     block_ = sampleRate_ = 0;
     priming_ = true;
   }
@@ -135,6 +165,7 @@ class Core2SpeakerPcm {
     for (size_t i = 0; i < blockCount; ++i) {
       if (pcm == self.blocks_[i].samples) {
         if (self.busy_[i].load(std::memory_order_acquire)) {
+          self.timing_.note(micros(), xPortGetCoreID(), xTaskGetCurrentTaskHandle());
           audio_tools::awc_pcm_played.store(self.blocks_[i].endPosition, std::memory_order_release);
         }
         self.busy_[i].store(false, std::memory_order_release);
