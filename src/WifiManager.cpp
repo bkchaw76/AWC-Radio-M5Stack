@@ -113,6 +113,7 @@ void Manager::begin() {
 
 void Manager::view(Page next,const char* note) {
   if(next==Page::Password || editing()) keyboard.reset();
+  if(next!=Page::Password) remoteField=false;
   page=next;
   cursor=0;
   notice=note;
@@ -405,6 +406,16 @@ void Manager::tick(bool wasPlaying) {
       break;
     }
   }
+  if(page==Page::RemoteTest) {
+    if(!hasIP() || downSerial!=downEvent.load()) test.cancel();
+    auto r=test.state.load();
+    if(r!=remote::Result::Running) {
+      if(test.stop.load()) r=remote::Result::Cancelled;
+      account.verified=r==remote::Result::Success;
+      showRemote(account.verified?nullptr:remote::status(r));
+      cursor=account.verified?3:2;
+    }
+  }
   if(editing()) {
     if(keyboard.expire(now)) dirty=true;
   } else if(visible() && now-lastRefresh>=1000) {dirty=true;lastRefresh=now;}
@@ -413,7 +424,9 @@ void Manager::tick(bool wasPlaying) {
 
 int Manager::count() {
   switch(page) {
-    case Page::Home:return 6;
+    case Page::Home:return 7;
+    case Page::Remote:return 6;
+    case Page::RemoteClear:return 2;
     case Page::List:return scanner.results.count+2;
     case Page::Saved: {
       int n=0;
@@ -435,6 +448,19 @@ void Manager::join() {
   }
   request(Action::Select);
 }
+void Manager::acceptField() {
+  if(!remoteField) {join();return;}
+  if(!account.accept()) {
+    notice=account.user?"Enter username without colon":"Enter password";
+    dirty=true;
+    return;
+  }
+  showRemote();
+  cursor=account.user?1:2;
+}
+void Manager::showRemote(const char* message) {
+  view(Page::Remote,message);
+}
 void Manager::choose() {
   switch(page) {
     case Page::Home:
@@ -451,9 +477,45 @@ void Manager::choose() {
           if(hasIP()) {resume=true;request(Action::Retry);}
           else request(Action::Auto);
           break;
-        case 5:back();break;
+        case 5:
+          account.reset();
+          showRemote(remote::Store::load(account.draft)?nullptr:"Storage error. Clear to reset");
+          break;
+        case 6:back();break;
       }
       break;
+    case Page::Remote:
+      switch(cursor) {
+        case 0:case 1:
+          account.edit(cursor==0);
+          remoteField=true;
+          view(Page::Password);
+          keyboard.visible=account.user;
+          break;
+        case 2:
+          account.verified=false;
+          downSerial=downEvent.load();
+          if(!account.draft.valid()) showRemote("Enter username and password");
+          else if(!hasIP()) showRemote("Connect Wi-Fi first");
+          else if(test.start(account.draft)) view(Page::RemoteTest);
+          else showRemote("Insufficient resources");
+          break;
+        case 3:
+          if(!account.verified) showRemote("Test connection before saving");
+          else showRemote(remote::Store::save(account)?"Saved":"Save failed. Check storage");
+          break;
+        case 4:view(Page::RemoteClear);break;
+        default:back();break;
+      }
+      break;
+    case Page::RemoteClear:
+      if(!cursor) showRemote();
+      else {
+        account.reset();
+        showRemote(remote::Store::clear()?"Credentials cleared":"Clear failed. Check storage");
+      }
+      break;
+    case Page::RemoteTest:back();break;
     case Page::List: {
       if(cursor==scanner.results.count) {request(Action::Browse);break;}
       if(cursor>scanner.results.count) {back();break;}
@@ -509,7 +571,7 @@ void Manager::choose() {
       if(!cursor) back();
       else request(Action::Forget);
       break;
-    case Page::Password:if(cursor) join();else back();break;
+    case Page::Password:if(cursor) acceptField();else back();break;
     case Page::Message:
       if(suspended && !cursor) request(hasIP()?Action::Retry:Action::Auto);
       else back();
@@ -550,7 +612,16 @@ void Manager::back() {
       break;
     case Page::Options:view(Page::Saved);break;
     case Page::Forget:view(Page::Options);break;
+    case Page::Remote:account.reset();home();cursor=5;break;
+    case Page::RemoteClear:showRemote();cursor=4;break;
+    case Page::RemoteTest:
+      test.cancel();notice="Cancelling";dirty=true;break;
     case Page::Password:
+      if(remoteField) {
+        account.discard();
+        showRemote();cursor=account.user?0:1;
+        break;
+      }
       wipe(&candidate,sizeof(candidate));
       if(suspended && initialized()) request(Action::Retry);
       else home();
@@ -564,8 +635,8 @@ void Manager::input(bool left,bool right,bool select,bool hold) {
   if(editing()) {
     const int key=keyboard.sample(M5.Touch);
     if(key==Keyboard::Cancel) {back();return;}
-    if(key==Keyboard::Join) {join();return;}
-    if(key) {keyboard.type(key,candidate.key,millis());notice=nullptr;dirty=true;return;}
+    if(key==Keyboard::Join) {acceptField();return;}
+    if(key) {keyboard.type(key,remoteField?account.field:candidate.key,millis());notice=nullptr;dirty=true;return;}
   }
   if(left || right) {
     const int n=count();
@@ -592,12 +663,34 @@ void Manager::render() {
       title("Wi-Fi");
       if(connected) snprintf(f.note,sizeof(f.note),"Connected  %s",name);
       else note("Disconnected");
+      if(first) {title("Wi-Fi    2/2");f.line(0,initialized()?"Back":"Offline status");break;}
+      title("Wi-Fi    1/2");
       f.line(0,"Available Networks");
       f.line(1,"Saved Networks");
       f.line(2,store.current.automatic?"Auto Connect     On":"Auto Connect     Off");
       f.line(3,"Network Status");
       f.line(4,connected?"Retry radio / Play":"Retry saved networks");
-      f.line(5,initialized()?"Back":"Offline status");
+      f.line(5,"Remote Access");
+      break;
+    case Page::Remote:
+      title("Remote Access");
+      if(account.verified) snprintf(f.note,sizeof(f.note),"Verified   %u stations",test.stations);
+      else note(remote::host);
+      f.line(0,account.draft.user[0]?"Username     Set":"Username     Empty");
+      f.line(1,account.draft.secret[0]?"Password      Set":"Password      Empty");
+      f.line(2,"Test Connection");
+      f.line(3,"Save");
+      f.line(4,"Clear Credentials");
+      f.line(5,"Back");
+      break;
+    case Page::RemoteClear:
+      title("Clear remote credentials?");
+      note(remote::host);
+      f.line(0,"Cancel");f.line(1,"Clear");
+      break;
+    case Page::RemoteTest:
+      title("Testing remote access");
+      note(remote::host);f.line(0,"Cancel");
       break;
     case Page::List:
     case Page::Saved:
@@ -634,10 +727,12 @@ void Manager::render() {
       safeName(name,store.current.list[selected].ssid);note(name);
       f.line(0,"Cancel");f.line(1,"Forget and disconnect");break;
     case Page::Password:
-      safeName(name,candidate.ssid);title(name);
+      f.remoteField=remoteField;
+      if(remoteField) title(account.user?"Remote username":"Remote password");
+      else {safeName(name,candidate.ssid);title(name);}
       f.keys=keyboard.page;
       f.password=PasswordField{};
-      keyboard.format(f.password,candidate.key,millis());
+      keyboard.format(f.password,remoteField?account.field:candidate.key,millis());
       break;
     case Page::Status: {
       title("Network Status");note(connected?name:"Disconnected");

@@ -117,7 +117,7 @@ struct Panel {
     if(!update || next.page==Page::Closed) return;
     auto& d=M5.Display;
     const auto bg=displayTheme::colors().bg;
-    const bool full=next.page!=shown.page || strcmp(shown.title,next.title);
+    const bool full=next.page!=shown.page || next.remoteField!=shown.remoteField || strcmp(shown.title,next.title);
     if(full) {
       d.fillScreen(bg);
       text(next.title,8,13,304,true);
@@ -138,7 +138,7 @@ struct Panel {
       }
       if(full || next.cursor!=shown.cursor) {
         button(0,198,160,34,"Cancel",next.cursor==0);
-        button(160,198,160,34,"Connect",next.cursor==1);
+        button(160,198,160,34,next.remoteField?"Done":"Connect",next.cursor==1);
       }
     } else {
       for(int i=0;i<6;++i) {

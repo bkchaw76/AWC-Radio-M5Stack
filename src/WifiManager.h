@@ -1,6 +1,7 @@
 #pragma once
 #include "WifiPolicy.h"
 #include "WifiStore.h"
+#include "RemoteStore.h"
 #ifdef AWC_WIFI_TEST
 #include "WifiPlatform.h"
 #else
@@ -38,6 +39,11 @@ class Manager {
   Scanner scanner;
   Probe probe;
   Keyboard keyboard;
+  remote::Editor account;
+  remote::Probe test;
+  bool remoteField=false;
+  void acceptField();
+  void showRemote(const char* message=nullptr);
   Profile candidate{},current{};
   Attempt attempt;
   Bootstrap radio;

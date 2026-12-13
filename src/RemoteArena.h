@@ -1,0 +1,90 @@
+#pragma once
+#include "RemotePolicy.h"
+#include "WifiProfiles.h"
+#include <atomic>
+#ifndef AWC_ARENA_TEST
+#include <esp_heap_caps.h>
+#include <soc/soc_memory_layout.h>
+#include <multi_heap.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <mbedtls/platform.h>
+
+#if !defined(CONFIG_IDF_TARGET_ESP32) || !defined(MBEDTLS_PLATFORM_MEMORY) || \
+    defined(MBEDTLS_PLATFORM_CALLOC_MACRO) || defined(MBEDTLS_PLATFORM_FREE_MACRO)
+#error Review TLS allocation and hardware buffers for this SDK
+#endif
+#endif
+
+namespace remote {
+// Single private heap for one short-lived task. No runtime changes to global
+// mbedTLS callbacks. No DMA clients, object transfer or asynchronous frees.
+// Exactly one translation unit owns these GNU ld wrappers (RemoteTls.cpp).
+struct Arena {
+  std::atomic<uintptr_t> owner{0};
+  multi_heap_handle_t heap=nullptr;
+  void* region=nullptr;
+  size_t baseline=0;
+  unsigned allocations=0,frees=0,large=0,failed=0;
+  bool current() const {
+    const auto task=owner.load(std::memory_order_acquire);
+    if(!task || xPortInIsrContext()) return false;
+    return isolated(task,reinterpret_cast<uintptr_t>(xTaskGetCurrentTaskHandle()),false);
+  }
+  bool owns(const void* ptr) const {
+    return uintptr_t(ptr)-uintptr_t(region)<arenaBytes;
+  }
+  bool begin() {
+    region=heap_caps_malloc(arenaBytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    if(!region) return false;
+    if(!esp_ptr_external_ram(region) ||
+       !esp_ptr_external_ram(static_cast<uint8_t*>(region)+arenaBytes-1)) {
+      heap_caps_free(region);region=nullptr;return false;
+    }
+    heap=multi_heap_register(region,arenaBytes);
+    if(!heap) {heap_caps_free(region);region=nullptr;return false;}
+    baseline=multi_heap_free_size(heap);
+    allocations=frees=large=failed=0;
+    owner.store(reinterpret_cast<uintptr_t>(xTaskGetCurrentTaskHandle()),std::memory_order_release);
+    return true;
+  }
+  void* allocate(size_t n,size_t size) {
+    const size_t bytes=checkedBytes(n,size);
+    void* p=bytes?multi_heap_malloc(heap,bytes):nullptr;
+    if(!p) {++failed;return nullptr;}
+    ++allocations;
+    if(bytes>=16384) ++large;
+    return memset(p,0,bytes);
+  }
+  void release(void* p) {
+    ++frees;
+    multi_heap_free(heap,p);
+  }
+  bool end(size_t& peak) {
+    owner.store(0,std::memory_order_release);
+    peak=baseline-multi_heap_minimum_free_size(heap);
+    bool clean=allocations==frees && multi_heap_free_size(heap)==baseline &&
+               multi_heap_check(heap,false);
+    // Even an aborted handshake cannot strand allocations across attempts.
+    radioWifi::wipe(region,arenaBytes);
+    heap_caps_free(region);
+    region=nullptr;heap=nullptr;
+    return clean;
+  }
+};
+static Arena tlsHeap;
+}
+
+extern "C" void* __real_mbedtls_calloc(size_t,size_t);
+extern "C" void __real_mbedtls_free(void*);
+extern "C" void* __wrap_mbedtls_calloc(size_t n,size_t size) {
+  auto& a=remote::tlsHeap;
+  if(a.current()) return a.allocate(n,size);
+  return __real_mbedtls_calloc(n,size);
+}
+extern "C" void __wrap_mbedtls_free(void* p) {
+  if(!p) return;
+  auto& a=remote::tlsHeap;
+  if(a.current() && a.owns(p)) a.release(p);
+  else __real_mbedtls_free(p);
+}

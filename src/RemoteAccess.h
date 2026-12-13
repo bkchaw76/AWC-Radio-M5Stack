@@ -1,0 +1,79 @@
+#pragma once
+#include <atomic>
+#include <stdint.h>
+#include <string.h>
+#include "WifiProfiles.h"
+
+namespace remote {
+constexpr char host[]="radio.jdemak.com";
+
+struct Credentials {
+  char user[65],secret[65];
+  static bool validField(const char (&s)[65],bool username) {
+    for(unsigned i=0;i<65;++i) {
+      if(!s[i]) return i>0;
+      if(s[i]<32 || s[i]>126 || (username && s[i]==':')) return false;
+    }
+    return false;
+  }
+  bool valid() const {return validField(user,true) && validField(secret,false);}
+  bool same(const Credentials& b) const {return !memcmp(this,&b,sizeof(b));}
+  void clear() {radioWifi::wipe(this,sizeof(*this));}
+};
+
+// The single worker receives a private copy. No references to editable fields.
+enum class Result : unsigned {Idle,Running,Success,Cancelled,Memory,Clock,Dns,
+                              Tcp,Security,Redirect,Auth,Protocol,Timeout,Allocator};
+struct Probe {
+  std::atomic<Result> state{Result::Idle};
+  std::atomic<bool> stop{false};
+  Credentials input{};
+  unsigned stations=0;
+  bool start(const Credentials&);
+  bool running() const {return state.load()==Result::Running;}
+  void cancel() {stop.store(true);}
+  void finish(Result r) {
+    input.clear();
+    state.store(r); // release input and stations to loopTask as the last access
+  }
+};
+
+// User edits are provisional until a successful test and explicit Save.
+struct Editor {
+  Credentials draft{};
+  char field[65]={};
+  bool user=false,verified=false;
+  void edit(bool username) {
+    user=username;
+    memcpy(field,user?draft.user:draft.secret,sizeof(field));
+  }
+  void discard() {radioWifi::wipe(field,sizeof(field));}
+  bool accept() {
+    if(!Credentials::validField(field,user)) return false;
+    auto dest=user?draft.user:draft.secret;
+    if(strcmp(dest,field)) verified=false;
+    memcpy(dest,field,sizeof(field));
+    discard();
+    return true;
+  }
+  void reset() {draft.clear();discard();user=verified=false;}
+};
+
+inline const char* status(Result r) {
+  switch(r) {
+    case Result::Success:return "Verified";
+    case Result::Cancelled:return "Cancelled";
+    case Result::Memory:return "Low memory. Retry later";
+    case Result::Clock:return "Time unavailable";
+    case Result::Dns:return "DNS failed";
+    case Result::Tcp:return "Connection failed";
+    case Result::Security:return "TLS verification failed";
+    case Result::Redirect:return "Redirect rejected";
+    case Result::Auth:return "Authentication failed";
+    case Result::Protocol:return "Invalid catalogue";
+    case Result::Timeout:return "Test timed out";
+    case Result::Allocator:return "TLS memory check failed";
+    default:return "Test failed";
+  }
+}
+}

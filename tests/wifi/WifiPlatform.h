@@ -13,6 +13,15 @@ struct arduino_event_t {
 };
 struct wifi_config_t {int unused;};
 enum {WIFI_IF_STA,WL_IDLE_STATUS,WL_NO_SSID_AVAIL,WL_CONNECT_FAILED};
+namespace remote {
+static Probe* active=nullptr;
+inline bool Probe::start(const Credentials& pair) {
+  assert(!running());
+  input=pair;stop=false;stations=0;state=Result::Running;
+  active=this;
+  return true;
+}
+}
 namespace fake {
 static bool ip=false,workers=false,held=false,play=false;
 static int joins=0,bootCalls=0,probeResult=0;
