@@ -709,6 +709,8 @@ struct UdpMetadata {
 
 // Created in setup before A2DP and then owned exclusively by the display task.
 UdpMetadata* udpMetadata = nullptr;
+View* networkView = nullptr;
+bool networkSuspended = false;
 
 bool canSendUdpMetadata() {
   // Leave internal heap for the shared Wi-Fi and Bluetooth drivers.
@@ -724,7 +726,7 @@ bool updateUdpText(char (&text)[512], const uint8_t* bytes, size_t size) {
 }
 
 bool serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char* stationName) {
-  if (!udpMetadata || !request.currentStation()) return false;
+  if (!udpMetadata || udpMetadata->fd<0 || networkSuspended || !request.currentStation()) return false;
   auto& udp = *udpMetadata;
   const uint32_t now = millis();
   if (!udp.active || udp.stationGeneration != request.stationGeneration || udp.station != request.station ||
@@ -813,27 +815,44 @@ int16_t readSample(const uint8_t* data) {
 
 const lgfx::IFont& setupFont(bool heading) { return metadataFont(heading); }
 
+// Display task only. No UI traffic may outlive its Wi-Fi session.
+void suspendNowPlayingNetwork() {
+#if AWC_UDP_METADATA
+  networkSuspended=true;
+#if AWC_UDP_ARTWORK
+  if(networkView) album.hide(true,networkView->stationGeneration,networkView->title,networkView->artist);
+#endif
+  if(udpMetadata) {
+    if(udpMetadata->fd>=0) ::close(udpMetadata->fd);
+    udpMetadata->fd=-1;
+    udpMetadata->active=udpMetadata->hasSequence=false;
+  }
+#endif
+}
+
 void prepareNowPlayingMetadata() {
 #if AWC_UDP_METADATA
+  networkSuspended=false;
+  if(udpMetadata && udpMetadata->fd>=0) return;
   const size_t before = heap_caps_get_free_size(internalCaps);
   if (before < 5632 || heap_caps_get_largest_free_block(internalCaps) < 2048) {
     Serial.println("[NOW UDP] boot socket skipped: low internal heap");
     return;
   }
-  void* storage = heap_caps_malloc(sizeof(UdpMetadata), psramCaps);
+  void* storage = udpMetadata ? static_cast<void*>(udpMetadata) : heap_caps_malloc(sizeof(UdpMetadata), psramCaps);
   if (!storage) {
     Serial.println("[NOW UDP] PSRAM allocation failed");
     return;
   }
-  auto* udp = new (storage) UdpMetadata;
+  auto* udp = udpMetadata ? udpMetadata : new (storage) UdpMetadata;
   udp->fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   const sockaddr_in peer = metadataServer(8089);
   if (udp->fd < 0 || ::fcntl(udp->fd, F_SETFL, O_NONBLOCK) != 0 ||
       ::connect(udp->fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0) {
     const int error = errno;
     if (udp->fd >= 0) ::close(udp->fd);
-    udp->~UdpMetadata();
-    free(storage);
+    udp->fd=-1;
+    if(!udpMetadata) {udp->~UdpMetadata();free(storage);}
     Serial.printf("[NOW UDP] boot socket failed errno=%d\n", error);
     return;
   }
@@ -874,6 +893,9 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     return storage ? new (storage) View : nullptr;
   }();
   if (!view || !request.currentStation()) return;
+#if AWC_UDP_METADATA
+  networkView=view;
+#endif
   spectrumInput.store(&view->capture, std::memory_order_release);
   if (view->station != request.station || view->stationGeneration != request.stationGeneration) {
     view->station = request.station;
@@ -948,7 +970,11 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
 #if AWC_UDP_ARTWORK
   SpectrumDuringArtwork spectrum{*view, request};
   const albumArtwork::Job artworkJob{request, redraw ? nullptr : artworkSpectrum, &spectrum};
-  const bool artworkChanged = album.update(artworkJob, stationName, view->title, view->artist,
+  const bool artworkChanged =
+#if AWC_UDP_METADATA
+      !networkSuspended &&
+#endif
+      album.update(artworkJob, stationName, view->title, view->artist,
                                             view->positionedText);
   albumImage = album.image();
   if (!redraw && artworkChanged && request.current()) {

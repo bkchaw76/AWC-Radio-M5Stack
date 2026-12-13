@@ -14,6 +14,7 @@ class SingaporeMetadata;
 class StationLogo;
 
 void prepareNowPlayingMetadata();
+void suspendNowPlayingNetwork();
 // Display-task only. Share the existing Inter indexes and Unicode fallback.
 const lgfx::IFont& setupFont(bool heading);
 

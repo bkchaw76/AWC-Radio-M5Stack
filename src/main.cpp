@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.54 requires the verified custom Bluedroid SDK"
+#error "03.1.55 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -25,10 +25,17 @@
 #include "Core2Buttons.h"
 #include "SetupPanel.h"
 #include "DisplayTheme.h"
+#include "WifiManager.h"
 #include <esp_bt.h>
 
 static PeriodicReport report;
 static TouchTrace touchTrace;
+static radioWifi::Manager* wifiMenu=nullptr;
+static radioWifi::Privacy wifiPrivacy;
+// Nonzero ticket fences old HTTP, logo, UDP and decoder sessions.
+static std::atomic<unsigned> wifiHold{0},httpAck{0},displayAck{0};
+static std::atomic<bool> wifiLost{false};
+static bool parked=false;
 
 static uint32_t pcmWriteUs=0;
 static uint32_t pcmDelivered=0;
@@ -40,6 +47,7 @@ enum class PlaybackOutput : uint8_t { Bluetooth, Speaker };
 enum class SetupStatus : uint8_t { None, StartFailed, SaveFailed };
 using SetupItem = setupUi::Item;
 static std::atomic<bool> setupDetails{false};
+static PlaybackOutput savedOutput=PlaybackOutput::Bluetooth;
 static std::atomic<PlaybackOutput> playbackOutput{PlaybackOutput::Bluetooth};
 static std::atomic<SetupItem> setupChoice{SetupItem::Bluetooth};
 #if AWC_UDP_ARTWORK
@@ -203,15 +211,12 @@ static std::atomic<unsigned> requestedStation{0};
 static TaskHandle_t logoWorker=nullptr;
 static constexpr char DEFAULT_STATION_NAME[]="Emotion 98.3";
 static const char* DEFAULT_URL="http://192.168.8.8:8088/api/stations/Emotion%2098.3/stream?codec=aac&bitrate=128";
-static void loadStationCatalog(){
- stationUrls=(char (*)[512])heap_caps_malloc(MAX_STATIONS*512,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+static void loadStationCatalog(char* json,size_t bytes){
+ if(!stationUrls) stationUrls=(char (*)[512])heap_caps_malloc(MAX_STATIONS*512,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
  if(!stationUrls){Serial.println("[STATIONS] PSRAM allocation failed");return;}
- BoundedWiFiClient client;
- URLStream catalog(client);
- catalog.setPowerSave(true);catalog.setConnectionClose(true);catalog.setTimeout(3000);
- if(catalog.begin("http://192.168.8.8:8088/api/stations","application/json")){
+ {
    JsonDocument doc;
-   DeserializationError error=deserializeJson(doc,catalog);
+   DeserializationError error=deserializeJson(doc,json,bytes);
    if(error){
      Serial.printf("[STATIONS] JSON error: %s\n",error.c_str());
    }else{
@@ -239,10 +244,7 @@ static void loadStationCatalog(){
        strlcpy(stationUrls[stationCount++],url.c_str(),512);
      }
    }
- }else{
-   Serial.printf("[STATIONS] HTTP open failed status=%d\n",catalog.httpRequest().reply().statusCode());
  }
- catalog.end();client.stop();
  Serial.printf("[STATIONS] loaded=%u\n",stationCount);
 }
 static unsigned savedStation=MAX_STATIONS;
@@ -329,7 +331,7 @@ static void drawFallbackSetup(){
  display.setTextDatum(middle_center);
  display.setTextColor(displayTheme::colors().fg,displayTheme::colors().bg);
  display.setTextSize(3);
- display.drawString("Setup",display.width()/2,29);
+ display.drawString(selected==SetupItem::Network?"Wi-Fi >":"Setup",display.width()/2,29);
  display.setTextSize(2);
  display.drawString("Audio output",display.width()/2,62);
  for(auto output : {PlaybackOutput::Bluetooth,PlaybackOutput::Speaker}){
@@ -362,7 +364,8 @@ static MetadataPlaybackGate nowPlayingPlaybackGate(unsigned station, bool openin
 
 static void stationDisplayTask(void*){
  static setupUi::Panel panel;
- bool setupWasVisible=false;
+ bool setupWasVisible=false, wifiWasVisible=false;
+ unsigned pausedAt=0;
  StationLogo logo;
  VolumeOverlay volumeOverlay;
  unsigned logoStation=MAX_STATIONS, shownRevision=0;
@@ -396,22 +399,42 @@ static void stationDisplayTask(void*){
      report.endFill=a2dpPtr->buffer().available();
      report.duration=end-report.started;
    });
+   const unsigned ticket=wifiHold.load();
+   if(ticket && pausedAt!=ticket){
+     suspendNowPlayingNetwork();
+     pausedAt=ticket;
+     displayAck.store(ticket);
+   }else if(!ticket && pausedAt){
+     prepareNowPlayingMetadata();
+     pausedAt=0;
+   }
+   const bool wifiVisible=wifiMenu->panel.visible.load();
+   if(wifiVisible){
+     wifiMenu->panel.draw();
+     wifiWasVisible=true;
+   }else if(wifiWasVisible){
+     panel.leave();
+     setupWasVisible=false;
+     wifiWasVisible=false;
+     redraw=true;
+     shownRevision=displayRevision.load()-1;
+   }
    bool pageRepainted=false;
    unsigned station=logoRequest.load();
    const unsigned grantRevision=displayRevision.load();
    // Use the requested palette even if a station grant arrived with a theme change.
    bool changedBeforeGrant=false;
-   if(station!=MAX_STATIONS && logoDone.load()!=station){
+   if(!ticket && station!=MAX_STATIONS && logoDone.load()!=station){
      if(requestedStation.load()==station){
        changedBeforeGrant=displayTheme::apply(lightRequested.load());
-       if(!setupPage.load() && !nowPlayingPage.load() && shownRevision!=grantRevision){
+       if(!wifiVisible && !setupPage.load() && !nowPlayingPage.load() && shownRevision!=grantRevision){
          drawStationName(station);
          pageRepainted=true;
          shownRevision=grantRevision;
        }
        logoStation=logo.load(stationCount ? stationUrls[station] : DEFAULT_URL,
                              requestedStation,station,singaporeStation[station])?station:MAX_STATIONS;
-       if(!setupPage.load() && !nowPlayingPage.load() && displayRevision.load()==grantRevision &&
+       if(!wifiVisible && !setupPage.load() && !nowPlayingPage.load() && displayRevision.load()==grantRevision &&
           logoStation==station && requestedStation.load()==station){
          if(auto* image=logo.current())showStationLogo(*image);
          pageRepainted=true;
@@ -432,7 +455,7 @@ static void stationDisplayTask(void*){
    const unsigned stationGeneration=stationRevision.load();
    station=requestedStation.load();
    const bool showingSetup=setupPage.load();
-   const bool nowPlaying=!showingSetup && nowPlayingPage.load();
+   const bool nowPlaying=!wifiVisible && !showingSetup && nowPlayingPage.load();
    const NowPlayingRequest request{displayRevision,revision,stationRevision,stationGeneration,
                                    requestedStation,station,nowPlayingPlaybackGate,
                                    singaporeStation[station]?singaporeMetadata:nullptr
@@ -440,7 +463,9 @@ static void stationDisplayTask(void*){
                                    ,artworkEnabled
 #endif
                                    };
-   if(showingSetup && request.current()){
+   if(wifiVisible){
+     // Manager owns the LCD. Keep hidden metadata service until drained.
+   }else if(showingSetup && request.current()){
      const auto choice=setupChoice.load();
      if(setupDetails.load() && setupUi::info(choice)){
        panel.show(choice,volumeOverlay);
@@ -473,7 +498,7 @@ static void stationDisplayTask(void*){
    serviceNowPlaying(request,stationCount ? stationUrls[station] : DEFAULT_URL,
                      name ? name : "",logoStation==station ? &logo : nullptr,
                      nowPlaying,redrawNowPlaying);
-   if(request.current()){
+   if(!wifiVisible && request.current()){
      uint32_t state=volumeNotice.load(std::memory_order_relaxed);
      if(state!=volumeUi::hidden && !volumeUi::timeLeft(state,millis())){
        if(volumeNotice.compare_exchange_strong(state,volumeUi::hidden,std::memory_order_relaxed))
@@ -489,6 +514,10 @@ static void stationDisplayTask(void*){
 }
 static void changeStation(int delta){
  touchTrace.action(stationCount<2?"ignored":(delta<0?"station-":"station+"));
+ if(parked && !wifiHold.load()){
+   parked=false;
+   netWanted=playbackOutput.load()==PlaybackOutput::Speaker?speakerPcm.active():btWasConnected;
+ }
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  stationPcmPaused=true;
@@ -534,6 +563,26 @@ static void serviceVolume(){
  M5.update();
  static Core2Buttons<m5::Touch_Class> radioButtons(M5.Touch);
  radioButtons.update(M5.getUpdateMsec(),now);
+ if(!wifiMenu){
+   if(radioButtons.BtnB.wasClicked()){
+     void* memory=radioWifi::external(sizeof(radioWifi::Manager));
+     if(memory){
+       wifiMenu=new(memory) radioWifi::Manager{};
+       wifiMenu->begin();
+     }
+   }
+   return;
+ }
+ const bool managerVisible=wifiMenu->visible();
+ if(wifiPrivacy.suppress(managerVisible,M5.Touch.getCount()!=0)){
+   // Never collect password coordinates, including the final release.
+   // Already published reports predate this screen.
+   if(!wifiPrivacy.cleared) {touchTrace=TouchTrace{};wifiPrivacy.cleared=true;}
+   if(managerVisible) wifiMenu->input(radioButtons.BtnA.wasClicked(),radioButtons.BtnC.wasClicked(),
+                                     radioButtons.BtnB.wasClicked(),radioButtons.BtnB.wasHold());
+   return;
+ }
+ if(!ready)return;
  touchTrace.sample(now,radioButtons);
  saveVolumeIfIdle(now,radioButtons.BtnA.isPressed() || radioButtons.BtnC.isPressed());
  saveThemeIfIdle(now,radioButtons.BtnB.isPressed());
@@ -560,12 +609,17 @@ static void serviceVolume(){
      const bool back=radioButtons.BtnA.wasClicked();
      touchTrace.action(setupDetails.load()?(back?"page-":"page+"):(back?"menu-":"menu+"));
      auto choice=setupUi::step(setupChoice.load(),back,setupDetails.load());
-     while(!logoWorker && setupUi::info(choice))choice=setupUi::step(choice,back,false);
+     while(!logoWorker && setupUi::info(choice) && choice!=SetupItem::Network)choice=setupUi::step(choice,back,false);
      setupChoice.store(choice);
      setupStatus.store(SetupStatus::None);
      refreshSetup();
    }else if(radioButtons.BtnB.wasClicked()){
      const auto selected=setupChoice.load();
+     if(selected==SetupItem::Network && !setupDetails.load()){
+       touchTrace.action("wifi");
+       wifiMenu->enter();
+       return;
+     }
      if(selected==SetupItem::Theme){
        touchTrace.action("theme");
        themePreference.toggle(now);
@@ -838,17 +892,23 @@ static void networkTask(void*){
  bool opened=false,deadPending=false;
  bool sessionSingapore=false,sessionLegacy=false;
  uint32_t last=0,deadSince=0,retry=0,attempts=0;
- uint32_t lastWifiReconnect=millis()-10000;
+ unsigned pausedAt=0;
  unsigned currentStation=requestedStation.load();
  unsigned preparedStation=MAX_STATIONS;
  for(;;){
    uint32_t now=millis();
-   if(!netWanted.load()){
+   const unsigned ticket=wifiHold.load();
+   if(ticket || !netWanted.load()){
      if(opened){
        radioRx.pause(9);
        urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;
        // If an earlier boundary is pending, no new data has been published.
        if(!boundary.load()){boundaryAt=nh.load();boundary=true;}
+     }
+     if(ticket && pausedAt!=ticket){
+       if(!boundary.load()){boundaryAt=nh.load();boundary=true;}
+       pausedAt=ticket;
+       httpAck.store(ticket);
      }
      delay(20);continue;
    }
@@ -862,11 +922,7 @@ static void networkTask(void*){
    if(!opened){
      if(now-retry<500){delay(10);continue;}
      if(WiFi.status()!=WL_CONNECTED){
-       if(now-lastWifiReconnect>=10000){
-         Serial.println("[NET] WiFi reconnect (10s cooldown)");
-         WiFi.reconnect();
-         lastWifiReconnect=millis();
-       }
+       wifiLost=true; // loopTask owns the existing ten-second cooldown
        delay(200);continue;
      }
      if(preparedStation!=currentStation){
@@ -876,7 +932,8 @@ static void networkTask(void*){
          logoRequest.store(currentStation);
          xTaskNotifyGive(logoWorker);
          // Do not open audio until the logo worker has released its socket and buffers.
-         while(logoDone.load(std::memory_order_acquire)!=currentStation)delay(10);
+         while(logoDone.load(std::memory_order_acquire)!=currentStation && !wifiHold.load())delay(10);
+         if(wifiHold.load())continue;
        }
        preparedStation=currentStation;
        if(requestedStation.load()!=currentStation || !netWanted.load())continue;
@@ -930,6 +987,7 @@ static void networkTask(void*){
    const size_t n=sessionSingapore?singaporeMetadata->strip(chunk,wire,h):wire;
    now=millis();
    if(wire){last=now;deadPending=false;}
+   if(wifiHold.load())continue;
    if(n){
      uint32_t pos=h&(NET_CAP-1),first=min((uint32_t)n,NET_CAP-pos);
      memcpy(netData+pos,chunk,first);memcpy(netData,chunk+first,n-first);
@@ -1009,7 +1067,7 @@ static void pausePcm(){
  uiStableSince=0;
 }
 static void resumePcm(){
- if(stationPcmPaused)return;
+ if(stationPcmPaused || wifiHold.load() || parked)return;
  if(playbackOutput.load()==PlaybackOutput::Speaker){
    if(speakerPcm.active())audio_tools::awc_pcm_resume(audio_tools::AwcPcmReader::Speaker);
  }else if(bluetoothStarted){
@@ -1046,7 +1104,7 @@ static bool switchOutput(PlaybackOutput next){
  btConnectedThisBoot=false;
  btDownSince=0;
  uiStableSince=0;
- netWanted=next==PlaybackOutput::Speaker || a2dpPtr->isConnected();
+ netWanted=!wifiHold.load() && !parked && (next==PlaybackOutput::Speaker || a2dpPtr->isConnected());
  resumePcm();
  Serial.printf("[OUTPUT] %s\n",outputName(next));
  return true;
@@ -1060,10 +1118,48 @@ static bool saveOutput(PlaybackOutput output){
  prefs.end();
  return saved;
 }
+namespace radioWifi {
+void wakeDisplay(){
+ if(logoWorker)xTaskNotifyGive(logoWorker);
+ else if(wifiMenu->panel.visible.load())wifiMenu->panel.draw();
+ else if(ready && setupPage.load())drawFallbackSetup();
+}
+void suspendRadio(){
+ static unsigned next=0;
+ if(!++next) ++next;
+ stationPcmPaused=true;
+ netWanted=false;
+ wifiHold.store(next);
+ pausePcm();
+ if(speakerPcm.active() && !speakerPcm.flush())Serial.println("[WIFI] speaker flush failed");
+ if(!logoWorker){
+   suspendNowPlayingNetwork();
+   displayAck.store(next);
+ }
+ wakeDisplay();
+}
+bool released(){
+ return workersReady(wifiHold.load(),httpAck.load(),displayAck.load(),boundary.load());
+}
+void releaseRadio(bool play){
+ // stationPcmPaused stays true until normal .54 prefill and output readiness.
+ ++stationRevision;
+ ++displayRevision;
+ parked=!play;
+ wifiLost=false;
+ wifiHold.store(0);
+ if(!logoWorker)prepareNowPlayingMetadata();
+ netWanted=canResume(play,true,playbackOutput.load()==PlaybackOutput::Speaker ?
+                     speakerPcm.active():btWasConnected,false);
+ wakeDisplay();
+}
+} // namespace radioWifi
+
+static void initializeRadio();
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.54 - AAC-LC 128kbps - Core2 Touch Mapping Correction");
+ Serial.println("AudioTools AAC 03.1.55 - AAC-LC 128kbps - Wi-Fi Network Manager");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1086,8 +1182,7 @@ void setup(){
  Serial.printf("[TOUCH] enabled=%d\n",(int)M5.Touch.isEnabled());
  Preferences p;
  p.begin("awc-radio",true);
- String ssid=p.getString("ssid",""),password=p.getString("password","");
- const auto savedOutput=p.getUChar("audioOutput",0)==static_cast<uint8_t>(PlaybackOutput::Speaker)                         ?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
+ savedOutput=p.getUChar("audioOutput",0)==static_cast<uint8_t>(PlaybackOutput::Speaker)                         ?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
  volumePercent=volumeUi::restoredLevel(p.getUChar(volumeKey,volumeUi::maxLevel));
  volumePreference.saved=volumePercent;
  themePreference.restore(p.getUChar(themeKey,0));
@@ -1097,16 +1192,29 @@ void setup(){
  artworkEnabled.store(p.getBool("albumArtwork",false));
 #endif
  p.end();
- if(ssid.isEmpty()){Serial.println("No saved WiFi");return;}
- mem("before WiFi");
- WiFi.mode(WIFI_STA);
- WiFi.begin(ssid.c_str(),password.c_str());
- uint32_t start=millis();
- while(WiFi.status()!=WL_CONNECTED && millis()-start<20000)delay(200);
- if(WiFi.status()!=WL_CONNECTED){Serial.println("WiFi failed");return;}
- WiFi.setSleep(true);
+ void* memory=radioWifi::external(sizeof(radioWifi::Manager));
+ if(!memory){
+   M5.Display.fillScreen(displayTheme::colors().bg);
+   M5.Display.setTextColor(displayTheme::colors().fg,displayTheme::colors().bg);
+   M5.Display.drawString("Low memory. B to retry Wi-Fi",8,90,&setupFont(false));
+   return;
+ }
+ wifiMenu=new(memory) radioWifi::Manager{};
+ Serial.printf("[WIFI MEM] PSRAM state=%u\n",unsigned(sizeof(*wifiMenu)));
+ wifiMenu->begin();
+}
+
+bool radioWifi::bootRadio(char* catalogue,size_t bytes){
+ static Gate once;
+ if(once.started)return ready;
+ loadStationCatalog(catalogue,bytes);
+ if(!stationCount || !once.claim(true,true))return false;
+ initializeRadio();
+ return ready;
+}
+
+static void initializeRadio(){
  mem("WiFi connected (modem sleep enabled)");
- loadStationCatalog();
  for(unsigned i=0;i<stationCount;++i){
    if(!singaporeStation[i])continue;
    void* storage=heap_caps_malloc(sizeof(SingaporeMetadata),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -1182,8 +1290,16 @@ void setup(){
  ready=true;
 }
 void loop(){
- if(!ready){delay(100);return;}
  serviceVolume();
+ if(!ready){
+   if(wifiMenu)wifiMenu->tick(false);
+   delay(10);
+   return;
+ }
+ if(wifiLost.load() && !wifiHold.load()){
+   if(WiFi.status()==WL_CONNECTED)wifiLost=false;
+   else wifiMenu->recover();
+ }
  touchTrace.finishPoll();
  const auto link=sampleMedia();
  const bool usingBluetooth=playbackOutput.load()==PlaybackOutput::Bluetooth;
@@ -1196,7 +1312,7 @@ void loop(){
      netWanted=false;
      pausePcm();
    }else{
-     netWanted=true;
+     netWanted=!wifiHold.load() && !parked;
      resumePcm();
    }
  }
@@ -1206,7 +1322,8 @@ void loop(){
    if(btConnected){
      btConnectedThisBoot=true;
      btDownSince=0;
-   }else if(btConnectedThisBoot && millis()-btDownSince>=BT_RECONNECT_TIMEOUT_MS &&
+   }else if(radioWifi::permitRecovery(wifiMenu->intentional(),btConnected,btConnectedThisBoot,
+                                      millis(),btDownSince,BT_RECONNECT_TIMEOUT_MS) &&
             !a2dpPtr->isConnected()){
      Serial.println("[BT RECOVERY] Disconnected for 60 seconds; rebooting");
      Serial.flush();
@@ -1237,7 +1354,7 @@ void loop(){
    recoveryPrefill=false;
    Serial.printf("[BUFFER] Ready: %u bytes\n",(unsigned)netFill());
  }
- if(stationPcmPaused && outputReady && !boundary.load() && !recoveryPrefill &&
+ if(!wifiHold.load() && !parked && stationPcmPaused && outputReady && !boundary.load() && !recoveryPrefill &&
     netOnline.load() && streamStation.load()==requestedStation.load()){
    stationPcmPaused=false;
    resumePcm();
@@ -1279,6 +1396,7 @@ void loop(){
  saveLastStation(playing);
  uint32_t now=millis();
  sampleDisplayAudio(playing,now);
+ wifiMenu->tick(playing);
  report.collect();
  if(now-lastLogMs>=5000 && report.idle()){
    // Freeze the interval before formatting. The consumer never reads

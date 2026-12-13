@@ -203,7 +203,7 @@ class Panel {
       if (!inMenu || (item==Item::Artwork && wasArtwork!=artwork)) {
         if (inMenu) d.fillRect(16,y-10,250,20,displayTheme::colors().bg);
         const char* label = item==Item::Theme?displayTheme::label():item==Item::Bluetooth?"Bluetooth":item==Item::Speaker?
-          "Internal Speaker":item==Item::Artwork?(artwork?"Album artwork On":"Album artwork Off"):title(item);
+          "Internal Speaker":item==Item::Artwork?(artwork?"Album artwork On":"Album artwork Off"):item==Item::Network?"Wi-Fi":title(item);
         text(label,16,y);
         if (info(item)) text(">",285,y);
       }
