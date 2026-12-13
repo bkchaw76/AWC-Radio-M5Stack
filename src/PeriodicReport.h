@@ -12,7 +12,7 @@ class PeriodicReport {
   std::atomic<unsigned> state{Empty};
   char *data = nullptr;
   size_t capacity = 0, used = 0, cursor = 0;
-  bool failed = false;
+  bool failed = false, eventOnly = false;
  public:
   uint32_t startFill = 0, endFill = 0, duration = 0, formatUs = 0, maxSendUs = 0;
   uint32_t started = 0, errors = 0;
@@ -33,7 +33,10 @@ class PeriodicReport {
     }
     used += size_t(n);
   }
-  bool publish(uint32_t now, uint32_t fill, uint32_t cost) {
+  // An event borrows the same idle slot without replacing periodic timing
+  // or signalling a periodic report completion to Bluetooth pacing.
+  bool publishEvent() { return publish(0,0,0,true); }
+  bool publish(uint32_t now, uint32_t fill, uint32_t cost, bool event = false) {
     if (failed || !used) {
       ++errors;
       used = 0;
@@ -41,10 +44,13 @@ class PeriodicReport {
       return false;
     }
     cursor = 0;
-    started = now;
-    startFill = fill;
-    formatUs = cost;
-    maxSendUs = 0;
+    eventOnly = event;
+    if (!eventOnly) {
+      started = now;
+      startFill = fill;
+      formatUs = cost;
+      maxSendUs = 0;
+    }
     state.store(Ready);
     return true;
   }
@@ -62,11 +68,11 @@ class PeriodicReport {
     if (port.availableForWrite() < int(bytes < 120 ? bytes : 120)) return;
     size_t n = port.write(reinterpret_cast<const uint8_t*>(line),bytes);
     uint32_t took = clockUs()-before;
-    if (took > maxSendUs) maxSendUs = took;
+    if (!eventOnly && took > maxSendUs) maxSendUs = took;
     if (n > bytes) n = bytes;
     cursor += n;
     if (cursor == used) {
-      finish();
+      if (!eventOnly) finish();
       used = 0;
       state.store(Done);
     } else {

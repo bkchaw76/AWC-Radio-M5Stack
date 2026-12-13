@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.52 requires the verified custom Bluedroid SDK"
+#error "03.1.53 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -21,11 +21,13 @@
 #include "SingaporeMetadata.h"
 #include "VolumeOverlay.h"
 #include "PeriodicReport.h"
+#include "TouchTrace.h"
 #include "SetupPanel.h"
 #include "DisplayTheme.h"
 #include <esp_bt.h>
 
 static PeriodicReport report;
+static TouchTrace touchTrace;
 
 static uint32_t pcmWriteUs=0;
 static uint32_t pcmDelivered=0;
@@ -487,6 +489,7 @@ static void stationDisplayTask(void*){
  }
 }
 static void changeStation(int delta){
+ touchTrace.action(stationCount<2?"ignored":(delta<0?"station-":"station+"));
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  stationPcmPaused=true;
@@ -537,14 +540,17 @@ static void serviceVolume(){
  if(now-lastTouchPoll<20) return;
  lastTouchPoll=now;
  M5.update();
+ touchTrace.sample(now,M5);
  saveVolumeIfIdle(now);
  saveThemeIfIdle(now);
  if(M5.BtnB.wasHold()){
    setupDetails.store(false);
    if(setupPage.load()){
+     touchTrace.action("exitSetup");
      nowPlayingPage.store(resumeNowPlaying.load());
      setupPage.store(false);
    }else{
+     touchTrace.action("enterSetup");
      resumeNowPlaying=nowPlayingPage.load();
      nowPlayingPage.store(false);
      setupChoice.store(static_cast<SetupItem>(playbackOutput.load()));
@@ -560,6 +566,7 @@ static void serviceVolume(){
  if(setupPage.load()){
    if(M5.BtnA.wasClicked() || M5.BtnC.wasClicked()){
      const bool back=M5.BtnA.wasClicked();
+     touchTrace.action(setupDetails.load()?(back?"page-":"page+"):(back?"menu-":"menu+"));
      auto choice=setupUi::step(setupChoice.load(),back,setupDetails.load());
      while(!logoWorker && setupUi::info(choice))choice=setupUi::step(choice,back,false);
      setupChoice.store(choice);
@@ -568,6 +575,7 @@ static void serviceVolume(){
    }else if(M5.BtnB.wasClicked()){
      const auto selected=setupChoice.load();
      if(selected==SetupItem::Theme){
+       touchTrace.action("theme");
        themePreference.toggle(now);
        lightRequested.store(themePreference.selected);
        if(!logoWorker)displayTheme::apply(themePreference.selected);
@@ -576,12 +584,14 @@ static void serviceVolume(){
        return;
      }
      if(setupUi::info(selected)){
+       touchTrace.action(setupDetails.load()?"back":"open");
        setupDetails.store(!setupDetails.load());
        refreshSetup();
        return;
      }
 #if AWC_UDP_ARTWORK
      if(selected==SetupItem::Artwork){
+       touchTrace.action("artwork");
        const bool enabled=!artworkEnabled.load();
        artworkEnabled.store(enabled);
        Preferences p;
@@ -596,6 +606,7 @@ static void serviceVolume(){
      }
 #endif
      const auto next=static_cast<PlaybackOutput>(selected);
+     touchTrace.action(next==PlaybackOutput::Speaker?"speaker":"bluetooth");
      if(!switchOutput(next))setupStatus.store(SetupStatus::StartFailed);
      else setupStatus.store(saveOutput(next)?SetupStatus::None:SetupStatus::SaveFailed);
      refreshSetup();
@@ -605,6 +616,7 @@ static void serviceVolume(){
  if(M5.BtnA.wasClicked())changeStation(-1);
  else if(M5.BtnC.wasClicked())changeStation(1);
  else if(M5.BtnB.wasClicked() && logoWorker){
+   touchTrace.action(nowPlayingPage.load()?"radio":"nowPlaying");
    nowPlayingPage.store(!nowPlayingPage.load());
    ++displayRevision;
    xTaskNotifyGive(logoWorker);
@@ -617,6 +629,7 @@ static void serviceVolume(){
  if(button!=heldButton){heldButton=-1;return;}
  if((button!=1 && button!=3)||now-holdStart<500||now-lastVolumeStep<200) return;
  lastVolumeStep=now;
+ touchTrace.action(button==1?"vol-":"vol+");
  int next=constrain(volumePercent+(button==1?-5:5),0,100);
  if(next!=volumePercent){
    volumePercent=next;
@@ -1064,7 +1077,7 @@ static bool saveOutput(PlaybackOutput output){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.52 - AAC-LC 128kbps - Core2 Singapore Logo Transparency");
+ Serial.println("AudioTools AAC 03.1.53 - AAC-LC 128kbps - Core2 Touch Diagnostics");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1185,6 +1198,7 @@ void setup(){
 void loop(){
  if(!ready){delay(100);return;}
  serviceVolume();
+ touchTrace.finishPoll();
  const auto link=sampleMedia();
  const bool usingBluetooth=playbackOutput.load()==PlaybackOutput::Bluetooth;
  const bool btConnected=bluetoothStarted && link.connected;
@@ -1325,6 +1339,8 @@ void loop(){
    const uint32_t cost=micros()-reportStart;
    pacing.endLog(usingBluetooth?cost/1000:0);
    report.publish(now,reportFill,cost);
+ }else{
+   touchTrace.publish(report);
  }
  report.grant();
  delay(outputReady?1:20);
