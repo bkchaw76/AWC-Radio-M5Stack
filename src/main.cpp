@@ -28,6 +28,7 @@ BtOutputPolicy awcOutput;
 #include "SetupPanel.h"
 #include "DisplayTheme.h"
 #include "WifiManager.h"
+#include "HttpScratch.h"
 #include <esp_bt.h>
 
 static PeriodicReport report;
@@ -893,8 +894,9 @@ static __attribute__((noinline)) size_t pollRadio(uint8_t* buf,size_t capacity,u
  return wire;
 }
 
-static void networkTask(void*){
- uint8_t chunk[1024];
+static HttpScratch* httpScratch=nullptr;
+static void networkTask(void* storage){
+ auto& chunk=static_cast<HttpScratch*>(storage)->bytes;
  bool opened=false,deadPending=false;
  bool sessionSingapore=false,sessionLegacy=false;
  uint32_t last=0,deadSince=0,retry=0,attempts=0;
@@ -1273,6 +1275,13 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      }
      Serial.printf("[NET] PSRAM verified: %u bytes; PSRAM free=%u bytes\n",
                    (unsigned)NET_CAP,(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+     if(!HttpScratch::prepare(httpScratch,
+           [](size_t n){return heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);},
+           [](uint8_t* p){return esp_ptr_external_ram(p);},
+           [](uint8_t* p){heap_caps_free(p);})){
+       Serial.println("[NET] HTTP scratch PSRAM allocation failed");
+       return false;
+     }
      if(!audio_tools::awc_pcm_init()){
        Serial.println("[PCM] PSRAM allocation failed");
        return false;
@@ -1298,7 +1307,7 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
    // idle until the logo worker is published, so it cannot skip the first logo.
    const bool startupWantsNetwork=netWanted.load();
    netWanted.store(false);
-   if(xTaskCreatePinnedToCore(networkTask,"awc-http",4096,nullptr,1,nullptr,0)!=pdPASS){
+   if(!httpScratch || xTaskCreatePinnedToCore(networkTask,"awc-http",4096,httpScratch,1,nullptr,0)!=pdPASS){
      netWanted.store(startupWantsNetwork);
      Serial.println("[NET] task creation failed");
      return false;
