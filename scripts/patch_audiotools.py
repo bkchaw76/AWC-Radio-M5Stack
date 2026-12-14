@@ -79,7 +79,8 @@ s = replace_once(s, "      connection_state = a2d->conn_stat.state;", '      if 
 # scans, RSSI requests or additional connections. Leave SDK archives intact.
 s = replace_once(s, "    get_name_from_eir(eir, s_peer_bdname, nullptr);",
     "    const bool awcNamed = get_name_from_eir(eir, s_peer_bdname, nullptr);")
-s = replace_once(s, "      set_last_connection(peer_bd_addr);", """      set_last_connection(peer_bd_addr);
+if "awcOutput.found.store(true)" not in s:
+    s = replace_once(s, "      set_last_connection(peer_bd_addr);", """      set_last_connection(peer_bd_addr);
       extern void awcStatusName(const uint8_t*, const char*);
       if (awcNamed) awcStatusName(peer_bd_addr, (const char*)s_peer_bdname);""")
 s = replace_once(s, "      if (connection_state_callback != nullptr) {", """      extern void awcStatusAddress(const uint8_t*);
@@ -87,7 +88,9 @@ s = replace_once(s, "      if (connection_state_callback != nullptr) {", """    
                        ? a2d->conn_stat.remote_bda : nullptr);
       if (connection_state_callback != nullptr) {""")
 p.write_text(s)
-print("AWC: restartable Bluetooth shutdown and reason logging applied")
+import runpy
+runpy.run_path("scripts/patch_bt_output.py")["patch"](p)
+print("AWC: pinned Bluetooth output policy and reason logging applied")
 
 # PCM diagnostics: counters only, no logging or allocation in audio callback.
 matches = list(root.glob("*/src/AudioTools/Communication/A2DPStream.h"))
@@ -241,7 +244,7 @@ static void awc_pcm_resume(AwcPcmReader reader) {
 }""")
 s = replace_once(s, "static bool is_a2dp_active = false;", "static std::atomic<bool> is_a2dp_active{false};")
 s = replace_once(s, """            // at first call we start with some empty data
-            if (is_a2dp_active){""", """            // In speaker mode the Bluetooth link stays up and gets silence.
+            if (is_a2dp_active){""", """            // During A2DP retirement the old link only gets silence.
             const bool owns_pcm = awc_pcm_claim(AwcPcmReader::Bluetooth);
             if (owns_pcm && is_a2dp_active){""")
 s = replace_once(s, '            LOGD("a2dp_stream_source_sound_data: %d -> %d", len, result_len);',

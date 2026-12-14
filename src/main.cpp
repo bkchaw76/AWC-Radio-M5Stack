@@ -11,6 +11,8 @@
 #include <Preferences.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include "BtOutputPolicy.h"
+BtOutputPolicy awcOutput;
 #include "AudioTools.h"
 #include "AudioTools/Communication/AudioHttp.h"
 #include "AudioTools/AudioCodecs/CodecAACHelix.h"
@@ -712,6 +714,10 @@ static void onA2dpConnectionState(esp_a2d_connection_state_t state){
  const bool connected=state==ESP_A2D_CONNECTION_STATE_CONNECTED;
  const uint32_t now=millis();
  portENTER_CRITICAL(&mediaMux);
+ if(connected && !awcOutput.live()){
+   portEXIT_CRITICAL(&mediaMux);
+   return;
+ }
  if(connected && !media.connected) ++btConnectEdges;
  if(connected || media.connected){
    // A CONNECTED event opens a generation. Link and audio events arrive
@@ -1096,14 +1102,22 @@ static bool switchOutput(PlaybackOutput next){
    }
    a2dpPtr->setVolume(volumePercent/100.0f);
  }
+ // Retire the media generation synchronously. The source task owns all
+ // link commands, including cancellation of a connection still in flight.
+ awcOutput.select(next==PlaybackOutput::Bluetooth);
+ if(next==PlaybackOutput::Speaker){
+   onA2dpConnectionState(ESP_A2D_CONNECTION_STATE_DISCONNECTED);
+   awcStatusAddress(nullptr);
+ }
  playbackOutput.store(next);
+ if(bluetoothStarted)awcWakeSource();
  // Intentional output changes never count as Bluetooth outages.
  btWasConnected=false;
  btConnectedThisBoot=false;
  recoveryTimer.deferred=false;
  btDownSince=0;
  uiStableSince=0;
- netWanted=!wifiHold.load() && !parked && (next==PlaybackOutput::Speaker || a2dpPtr->isConnected());
+ netWanted=!wifiHold.load() && !parked && (next==PlaybackOutput::Speaker || netWanted.load() || readMedia().connected);
  resumePcm();
  Serial.printf("[OUTPUT] %s\n",outputName(next));
  return true;
@@ -1266,8 +1280,8 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
    }
    if(stage==Bootstrap::Output){
      if(!switchOutput(savedOutput)){
-       const auto fallback=savedOutput==PlaybackOutput::Bluetooth?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
-       if(!switchOutput(fallback))return false;
+       // Explicit Speaker must never implicitly initialize the controller.
+       if(savedOutput==PlaybackOutput::Speaker || !switchOutput(PlaybackOutput::Speaker))return false;
      }
      Serial.printf("[VOLUME] %d%% - hold A/C to adjust\n",volumePercent);
      return true;
@@ -1309,6 +1323,7 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
 }
 void loop(){
  serviceVolume();
+ if(bluetoothStarted && awcOutput.needsWake())awcWakeSource();
  if(!ready){
    if(wifiMenu){wifiMenu->tick(false);wifiMenu->emitTls(nullptr);}
    delay(10);
@@ -1322,7 +1337,7 @@ void loop(){
  const auto link=sampleMedia();
  const bool usingBluetooth=playbackOutput.load()==PlaybackOutput::Bluetooth;
  const bool btConnected=bluetoothStarted && link.connected;
- if(usingBluetooth && btConnected!=btWasConnected){
+ if(usingBluetooth && awcOutput.live() && btConnected!=btWasConnected){
    btWasConnected=btConnected;
    Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
    if(!btConnected){
@@ -1336,7 +1351,7 @@ void loop(){
  }
  // A successful connection arms recovery for this boot and clears the outage.
  // With the speaker still off after a reboot, auto-reconnect can keep waiting.
- if(usingBluetooth){
+ if(usingBluetooth && awcOutput.live()){
    if(btConnected)btConnectedThisBoot=true;
    if(recoveryTimer.due(wifiMenu->intentional(),btConnected,btConnectedThisBoot,
                                       millis(),btDownSince,BT_RECONNECT_TIMEOUT_MS) &&
@@ -1432,6 +1447,8 @@ void loop(){
    }else{
      report.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
    }
+   report.printf("[BT OUTPUT] attempts=%u requested=%u generation=%u\n",
+     unsigned(awcOutput.attempts.load()),unsigned(awcOutput.enabled()),unsigned(awcOutput.applied.load()));
    if(usingBluetooth && (pcm.underruns || pcm.short_writes))uiStableSince=0;
    report.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",reportFill,(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
    if(!usingBluetooth){
