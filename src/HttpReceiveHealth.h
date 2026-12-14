@@ -115,6 +115,16 @@ struct History {
       deficit+=span; // exhaustion does not cure a previously detected deficit
     } else deficit=0;
   }
+  // A paused player spends no AAC. A live but unready transport must not
+  // inherit a previous output's rate or take the stopped-player exception.
+  bool allows(Context live,uint32_t now,uint32_t fill,uint32_t capacity) const {
+    if(live.mode==Mode::Stopped) return true;
+    if(live.mode!=Mode::Play || !key.same(live) || !live.session ||
+       count!=4 || !demand || now-end>1500 || fill>capacity || deficit) return false;
+    for(const auto& w:windows) if(!w.used) return false;
+    // Compare without truncating the measured byte rate.
+    return uint64_t(fill)*duration>=uint64_t(demand)*10000;
+  }
   uint32_t reserve(uint32_t fill) const {
     return count==4 && demand ? uint32_t(uint64_t(fill)*duration/demand) : 0;
   }

@@ -102,6 +102,17 @@ int main() {
   appendQ(0);appendQ(1);
   Credentials draft=saved;
   strcat(draft.user,"q");strcat(draft.secret,"q");
+  // A rejected manual test may not create a worker or overwrite the draft.
+  const unsigned priorReaps=reaped;
+  m.playbackReady=[](){return false;};
+  row(2);select();
+  assert(frame.page==Page::Remote && frame.cursor==2 && !active);
+  assert(!strcmp(frame.note,"Audio buffer low. Retry shortly or stop playback."));
+  assert(strstr(frame.rows[0],"Set") && strstr(frame.rows[1],"Set"));
+  assert(strstr(frame.rows[3],"verify first") && reaped==priorReaps);
+  unchanged();
+  m.playbackReady=[](){return true;};
+  tick();tick();assert(!active); // no deferred auto-start
   const Result failures[]={Result::Auth,Result::Dns,Result::Tcp,Result::Clock,
     Result::Security,Result::Redirect,Result::Protocol,Result::Timeout,
     Result::Memory,Result::Allocator};

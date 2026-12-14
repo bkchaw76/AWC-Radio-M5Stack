@@ -1261,6 +1261,8 @@ void setup(){
  wifiMenu->begin();
 }
 
+static bool allowManualTls();
+
 bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
  const bool retry=boot.state==Startup::Failed;
  const bool ok=boot.run([&](Bootstrap::Stage stage)->bool{
@@ -1371,6 +1373,7 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      else Serial.println("[STAT] PSRAM unavailable, periodic reports disabled");
    }
    netWanted.store(startupWantsNetwork,std::memory_order_release);
+   wifiMenu->playbackReady=allowManualTls;
    ready=true;
    return true;
  });
@@ -1390,6 +1393,13 @@ static httpRx::Context receiveContext(const MediaSnapshot& link){
    boundary.load(),waiting,!netOnline.load() || !netWanted.load() || wifiHold.load() || wifiLost.load(),
    stationPcmPaused || recoveryPrefill);
  return {mode,rxSession.load(),stationRevision.load(),bt?link.connectionGeneration*2+1:0};
+}
+
+static bool allowManualTls(){
+ const auto live=receiveContext(readMedia());
+ const auto fill=netFill();
+ const auto& history=diagnostic->monitor.history;
+ return history.allows(live,millis(),fill,NET_CAP) && live.same(receiveContext(readMedia()));
 }
 
 static void serviceHealth(const MediaSnapshot& link,uint32_t now){

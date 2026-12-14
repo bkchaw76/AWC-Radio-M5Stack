@@ -3,6 +3,7 @@
 #include <cstdio>
 
 namespace radioWifi {
+constexpr char lowAudio[]="Audio buffer low. Retry shortly or stop playback.";
 enum class Page : uint8_t { Closed, Home, List, Saved, Options, Forget, Password, Status, Busy, Message, Remote, RemoteClear, RemoteTest };
 struct Frame {
   Page page;

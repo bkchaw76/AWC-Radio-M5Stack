@@ -124,7 +124,13 @@ struct Panel {
     }
     if(next.page!=Page::Password && (full || strcmp(next.note,shown.note))) {
       d.fillRect(0,26,320,26,bg);
-      text(next.note,8,39,304);
+      if(next.page==Page::Remote && !strcmp(next.note,lowAudio)) {
+        static_assert((sizeof(lowAudio)-1)*6<=304,"Keep the complete retry notice visible");
+        d.setTextDatum(middle_left);
+        d.setTextSize(1);
+        d.setTextColor(displayTheme::colors().fg,bg);
+        d.drawString(next.note,8,39,&fonts::Font0);
+      } else text(next.note,8,39,304);
     }
     if(next.page==Page::Password) {
       next.password.expire(millis()); // a queued frame may already be stale

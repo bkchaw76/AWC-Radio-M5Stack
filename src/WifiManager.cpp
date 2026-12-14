@@ -498,6 +498,7 @@ void Manager::choose() {
           downSerial=downEvent.load();
           if(!account.draft.valid()) showRemote("Enter username and password");
           else if(!hasIP()) {showRemote("Connect Wi-Fi first");cursor=2;}
+          else if(playbackReady && !playbackReady()) {showRemote(lowAudio);cursor=2;}
           else if(test.start(account.draft)) view(Page::RemoteTest);
           else {showRemote("Insufficient resources");cursor=2;}
           break;

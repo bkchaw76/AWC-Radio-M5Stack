@@ -24,6 +24,9 @@ enum class Action : uint8_t { Browse, Select, Restore, Forget, Retry, Auto };
 class Manager {
  public:
   Panel panel;
+  // Installed by the player once boot has completed. Offline provisioning
+  // has no playback or HTTP task and uses the original resource checks.
+  bool (*playbackReady)()=nullptr;
   bool testing() const {return page==Page::RemoteTest;}
   const char* tlsPhase() const {return remote::label(test.observed.load());}
   bool emitTls(PeriodicReport* out) {return test.emit(out);}
