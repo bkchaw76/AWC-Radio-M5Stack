@@ -30,6 +30,12 @@ struct Probe {
   std::atomic<bool> stop{false};
   Credentials input{};
   unsigned stations=0;
+  // loopTask samples this marker only, never live worker counters.
+  std::atomic<Stage> observed{Stage::Start};
+  void cleanup(Result result,uint32_t now) {
+    observed.store(Stage::Cleanup);
+    timing.cleanup(result,now);
+  }
   Timing timing{};
   Summary pending{};
   Profile profile{},frozen{};

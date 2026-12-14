@@ -253,10 +253,10 @@ Result exchange(Socket& link,Metrics& stats,Response& body) {
     else if(link.active(true)) {
       Connection* session=new(storage) Connection(link,stats,body);
       result=session->exchange();
-      link.time().cleanup(tlsHeap.failed?Result::Memory:result,millis());
+      link.probe.cleanup(tlsHeap.failed?Result::Memory:result,millis());
       session->~Connection(); // wipes the request on every exit, including partial sends
     }
-    link.time().cleanup(result,millis());
+    link.probe.cleanup(result,millis());
     if(!tlsHeap.end(stats.peak)) result=Result::Allocator;
     else if(tlsHeap.failed) result=Result::Memory;
   }
@@ -268,7 +268,7 @@ Result exchange(Socket& link,Metrics& stats,Response& body) {
 Result run(Probe& probe,Metrics& stats) {
   Socket link(probe,pressureOk);
   auto abortStage=[&](Result r) {
-    probe.timing.cleanup(r,millis());
+    probe.cleanup(r,millis());
     return r;
   };
   if(!link.active(true) || !link.sync()) return abortStage(Result::Clock);
@@ -283,7 +283,7 @@ Result run(Probe& probe,Metrics& stats) {
   if(!storage) return abortStage(Result::Memory);
   auto* body=new(storage) Response{};
   Result result=exchange(link,stats,*body);
-  probe.timing.cleanup(result,millis());
+  probe.cleanup(result,millis());
   probe.input.clear();
   link.closeFd();
   // The arena, TLS buffers and TCP socket are gone before parsing.
@@ -294,7 +294,7 @@ Result run(Probe& probe,Metrics& stats) {
     probe.stations=body->count(doc);
     if(!probe.stations) result=allocator.exhausted?Result::Memory:Result::Protocol;
     if(!link.active(true) && result==Result::Success) result=Result::Timeout;
-    probe.timing.cleanup(result,millis());
+    probe.cleanup(result,millis());
   }
   body->~Response();
   radioWifi::wipe(storage,sizeof(Response));
@@ -398,6 +398,7 @@ bool Probe::start(const Credentials& pair) {
   if(why==Admission::Ok) {
     profile.reset();
     timing=Timing{};
+    observed.store(Stage::Start);
     timing.begin(stats.began,sampleLink());
     job.probe=this;
     input=pair;stations=0;stop=false;state=Result::Running;

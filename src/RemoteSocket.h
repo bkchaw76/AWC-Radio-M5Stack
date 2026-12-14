@@ -40,7 +40,7 @@ struct Socket {
   void closeFd() {if(fd>=0) {::close(fd);fd=-1;}}
   ~Socket() {closeFd();}
   Timing& time() const {return probe.timing;}
-  void stage(Stage s) const {time().enter(s,millis());}
+  void stage(Stage s) const {probe.observed.store(s);time().enter(s,millis());}
   bool active(bool force=false) const {
     if(probe.stop.load()) time().failure(Result::Cancelled);
     else if(time().deadline(millis())) time().failure(Result::Timeout);

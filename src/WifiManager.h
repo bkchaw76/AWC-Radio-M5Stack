@@ -24,6 +24,8 @@ enum class Action : uint8_t { Browse, Select, Restore, Forget, Retry, Auto };
 class Manager {
  public:
   Panel panel;
+  bool testing() const {return page==Page::RemoteTest;}
+  const char* tlsPhase() const {return remote::label(test.observed.load());}
   bool emitTls(PeriodicReport* out) {return test.emit(out);}
   bool visible() const {return page!=Page::Closed;}
   bool intentional() const {return visible() || (manual && (suspended || phase!=Phase::Idle));}

@@ -29,6 +29,7 @@ BtOutputPolicy awcOutput;
 #include "DisplayTheme.h"
 #include "WifiManager.h"
 #include "HttpScratch.h"
+#include "HttpReceiveHealth.h"
 #include <esp_bt.h>
 
 static PeriodicReport report;
@@ -153,28 +154,54 @@ class RadioPcmOutput : public Print, public AudioInfoSupport {
   bool internal_ = false;
 };
 
+// Packet counters are internal. Only fixed arithmetic runs under this mux.
+// All history, event and UART staging storage is in PSRAM.
+static httpRx::Diagnostics* diagnostic=nullptr;
+static httpRx::Meter rxMeter;
+static portMUX_TYPE rxMux=portMUX_INITIALIZER_UNLOCKED;
+static std::atomic<unsigned> rxSession{0};
+using NetEvent=httpRx::Events;
+static void httpMemory(NetEvent::Kind stage){
+ constexpr uint32_t ram=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT,ps=MALLOC_CAP_SPIRAM;
+ diagnostic->events.post(stage,heap_caps_get_free_size(ram),heap_caps_get_minimum_free_size(ram),
+    heap_caps_get_largest_free_block(ram),heap_caps_get_free_size(ps),heap_caps_get_largest_free_block(ps));
+}
+static void receiveMode(httpRx::Meter::Hold mode){
+ portENTER_CRITICAL(&rxMux);
+ rxMeter.enter(mode,millis());
+ portEXIT_CRITICAL(&rxMux);
+}
+static void receiveSleep(uint32_t ms){
+ const uint32_t start=millis();
+ delay(ms);
+ const uint32_t elapsed=millis()-start;
+ portENTER_CRITICAL(&rxMux);
+ rxMeter.woke(ms,elapsed);
+ portEXIT_CRITICAL(&rxMux);
+}
+
 // URLStream uses Client::connect(host, port); bound that actual socket attempt.
 class BoundedWiFiClient : public WiFiClient {
  public:
-  int connect(const char* host,uint16_t port) override { Serial.println("[TCP] host/2"); return connect(host,port,1500); }
-  int connect(IPAddress ip,uint16_t port) override { Serial.println("[TCP] ip/2"); return connect(ip,port,1500); }
+  int connect(const char* host,uint16_t port) override { return connect(host,port,1500); }
+  int connect(IPAddress ip,uint16_t port) override { return connect(ip,port,1500); }
   int connect(const char* host,uint16_t port,int32_t timeout) override {
     stop();
     int32_t t=(timeout>0 && timeout<1500)?timeout:1500;
     IPAddress ip;
-    Serial.printf("[TCP] host/3 timeout=%ld\n",(long)t);
+    diagnostic->events.post(NetEvent::TcpHost,unsigned(t));
     uint32_t started=millis();
     int result=ip.fromString(host)?WiFiClient::connect(ip,port,t):WiFiClient::connect(host,port,t);
-    Serial.printf("[TCP] host/3 duration_ms=%u result=%d\n",(unsigned)(millis()-started),result);
+    diagnostic->events.post(NetEvent::TcpDone,millis()-started,unsigned(result));
     return result;
   }
   int connect(IPAddress ip,uint16_t port,int32_t timeout) override {
     stop();
     int32_t t=(timeout>0 && timeout<1500)?timeout:1500;
-    Serial.printf("[TCP] ip/3 timeout=%ld\n",(long)t);
+    diagnostic->events.post(NetEvent::TcpIP,unsigned(t));
     uint32_t started=millis();
     int result=WiFiClient::connect(ip,port,t);
-    Serial.printf("[TCP] ip/3 duration_ms=%u result=%d\n",(unsigned)(millis()-started),result);
+    diagnostic->events.post(NetEvent::TcpDone,millis()-started,unsigned(result));
     return result;
   }
 };
@@ -841,6 +868,7 @@ static RadioChunks radioChunks;
 struct RadioRxStats {
  std::atomic<unsigned> gap{0}, poll{0}, readUs{0}, ring{0}, fence{0};
  std::atomic<unsigned> phase{0}, idle{0}, left{0}, raw{0}, cause{0};
+ unsigned backlog=0;
  bool offered=false;
  uint32_t previous=0; // time after the previous receive call, HTTP task only
 
@@ -890,6 +918,10 @@ static __attribute__((noinline)) size_t pollRadio(uint8_t* buf,size_t capacity,u
  radioRx.left.store(radioChunks.remaining());
  radioRx.raw.store(radioChunks.phase()==RadioChunks::Phase::Plain?
    (avail>int(wire)?unsigned(avail)-unsigned(wire):0u):radioChunks.pending());
+ // Reconstruct available() before the parser consumed framing/body.
+ // No second socket probe, even on a one-byte CR/LF fragment.
+ radioRx.backlog=radioChunks.phase()==RadioChunks::Phase::Plain?
+   (avail>0?unsigned(avail):0u):radioChunks.pending()+wire+(radioChunks.framingBytes()-before);
  radioRx.idle.store(radioRx.previous-last);
  return wire;
 }
@@ -907,6 +939,7 @@ static void networkTask(void* storage){
    uint32_t now=millis();
    const unsigned ticket=wifiHold.load();
    if(ticket || !netWanted.load()){
+     receiveMode(httpRx::Meter::Off);
      if(opened){
        radioRx.pause(9);
        urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;
@@ -925,7 +958,8 @@ static void networkTask(void* storage){
      if(opened){urlPtr->end();httpClientPtr->stop();}
      opened=false;netOnline=false;currentStation=nextStation;
      boundaryAt=nh.load();stationBoundary=true;boundary.store(true,std::memory_order_release);retry=now-500;
-     Serial.printf("[STATION] network accepted=%u/%u\n",currentStation+1,stationCount);
+     receiveMode(httpRx::Meter::Off);
+     diagnostic->events.post(NetEvent::Station,currentStation+1,stationCount);
    }
    if(!opened){
      if(now-retry<500){delay(10);continue;}
@@ -934,7 +968,8 @@ static void networkTask(void* storage){
        delay(200);continue;
      }
      if(preparedStation!=currentStation){
-       if(boundary.load()){delay(5);continue;}
+       if(boundary.load()){receiveMode(httpRx::Meter::Boundary);receiveSleep(5);continue;}
+       receiveMode(httpRx::Meter::Off);
        if(logoWorker){
          logoDone.store(MAX_STATIONS);
          logoRequest.store(currentStation);
@@ -947,13 +982,15 @@ static void networkTask(void* storage){
        if(requestedStation.load()!=currentStation || !netWanted.load())continue;
      }
      uint32_t started=millis();
-     Serial.printf("[NET] attempt=%u station=%u start=%u\n",(unsigned)++attempts,stationCount?currentStation+1:0,(unsigned)started);
-     mem("before HTTP open");
+     rxSession.store(++attempts);
+     diagnostic->events.post(NetEvent::Open,attempts,stationCount?currentStation+1:0,started);
+     httpMemory(NetEvent::BeforeHeap);
      const char* stream=stationCount?stationUrls[currentStation]:DEFAULT_URL;
      sessionSingapore=singaporeMetadata && singaporeStation[currentStation];
      if(sessionSingapore){
        auto& request=singaporeMetadata->requestUrl;
-       snprintf(request,sizeof(request),"%s&awc_icy=1",stream);
+       strlcpy(request,stream,sizeof(request));
+       strlcat(request,"&awc_icy=1",sizeof(request));
        stream=request;
      }
      radioChunks.reset(false);
@@ -965,19 +1002,17 @@ static void networkTask(void* storage){
        sessionLegacy=!header;
        if(header && !SingaporeMetadata::parseInterval(header,interval))opened=false;
        singaporeMetadata->open(interval,attempts);
-       Serial.printf("[SG TEXT] mode=%s interval=%u http=%u station=%u gen=%u\n",
-                     !opened?"invalid":sessionLegacy?"legacy":"positioned",(unsigned)interval,
-                     (unsigned)attempts,currentStation+1,stationRevision.load());
+       diagnostic->events.post(NetEvent::Singapore,!opened?0:sessionLegacy?1:2,interval,
+                               attempts,currentStation+1,stationRevision.load());
      }
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
-     Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
-     mem("after HTTP open");
+     diagnostic->events.post(NetEvent::Result,attempts,millis()-started,opened,stackFree.load());
+     httpMemory(NetEvent::AfterHeap);
      streamStation.store(opened?currentStation:MAX_STATIONS);
      netOnline=opened;last=retry=millis();deadPending=false;
-     Serial.printf("[NET] open=%d\n",opened);
      if(!opened){
        urlPtr->end();httpClientPtr->stop();
-       mem("after HTTP cleanup");
+       httpMemory(NetEvent::CleanupHeap);
        delay(3000);
      }
      continue;
@@ -989,8 +1024,10 @@ static void networkTask(void* storage){
    if(waiting || free<sizeof(chunk)){
      if(waiting)++radioRx.fence;else ++radioRx.ring;
      radioRx.pause(waiting?8:7);
-     last=now;deadPending=false;delay(5);continue;
+     receiveMode(waiting?httpRx::Meter::Boundary:httpRx::Meter::Full);
+     last=now;deadPending=false;receiveSleep(5);continue;
    }
+   receiveMode(httpRx::Meter::Receiving);
    const size_t wire=pollRadio(chunk,sizeof(chunk),last);
    const size_t n=sessionSingapore?singaporeMetadata->strip(chunk,wire,h):wire;
    now=millis();
@@ -1002,6 +1039,9 @@ static void networkTask(void* storage){
      if(sessionSingapore)singaporeLegacy.store(sessionLegacy,std::memory_order_relaxed);
      nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);
    }
+   portENTER_CRITICAL(&rxMux);
+   rxMeter.poll(millis(),radioRx.backlog,n);
+   portEXIT_CRITICAL(&rxMux);
    // A valid final chunk or broken framing ends this response even on a
    // persistent socket. Use the same 500 ms dead-response grace period.
    bool dead=radioChunks.terminal() || (!wire && !httpClientPtr->connected() && !radioRx.offered);
@@ -1013,12 +1053,13 @@ static void networkTask(void* storage){
        (httpClientPtr->connected()?16u:0u) | (WiFi.status()==WL_CONNECTED?32u:0u) |
        ((pending>0?unsigned(pending):0u)&65535u)<<8);
      radioRx.pause(9);
-     Serial.printf("[NET RECOVERY] dead=%d idle=%u fill=%u\n",dead,(unsigned)(now-last),(unsigned)netFill());
+     receiveMode(httpRx::Meter::Off);
+     diagnostic->events.post(NetEvent::Recovery,dead,now-last,netFill(),attempts,now);
      urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;netRecoveries.fetch_add(1);
      boundaryAt=nh.load();boundary=true;retry=millis()-500;
    }
    stackFree=uxTaskGetStackHighWaterMark(nullptr);
-   delay(wire?1:5);
+   receiveSleep(wire?1:5);
  }
 }
 static bool resetCodec(){
@@ -1275,6 +1316,11 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      }
      Serial.printf("[NET] PSRAM verified: %u bytes; PSRAM free=%u bytes\n",
                    (unsigned)NET_CAP,(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+     if(!diagnostic){
+       void* area=radioWifi::external(sizeof(httpRx::Diagnostics));
+       if(!area){Serial.println("[NET] HTTP diagnostics PSRAM allocation failed");return false;}
+       diagnostic=new(area) httpRx::Diagnostics;
+     }
      if(!HttpScratch::prepare(httpScratch,
            [](size_t n){return heap_caps_malloc(n,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);},
            [](uint8_t* p){return esp_ptr_external_ram(p);},
@@ -1307,7 +1353,7 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
    // idle until the logo worker is published, so it cannot skip the first logo.
    const bool startupWantsNetwork=netWanted.load();
    netWanted.store(false);
-   if(!httpScratch || xTaskCreatePinnedToCore(networkTask,"awc-http",4096,httpScratch,1,nullptr,0)!=pdPASS){
+   if(!diagnostic || !httpScratch || xTaskCreatePinnedToCore(networkTask,"awc-http",4096,httpScratch,1,nullptr,0)!=pdPASS){
      netWanted.store(startupWantsNetwork);
      Serial.println("[NET] task creation failed");
      return false;
@@ -1332,8 +1378,67 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
  if(!ok && boot.next>Bootstrap::Bind)suspendNowPlayingNetwork();
  return ok;
 }
+// loopTask alone owns these playback flags and the health history. Recheck
+// them at Test Connection too, before the next decoder iteration.
+static httpRx::Context receiveContext(const MediaSnapshot& link){
+ const bool bt=playbackOutput.load()==PlaybackOutput::Bluetooth;
+ const bool stopped=!ready || parked ||
+    (bt && !netWanted.load() && !link.connected && !btConnectedThisBoot && !wifiHold.load());
+ const bool changing=requestedStation.load()!=streamStation.load() && netOnline.load();
+ const bool waiting=bt && !mediaStarted(link,link.connectionGeneration);
+ const auto mode=httpRx::classify(stopped,stationBoundary.load() || changing,
+   boundary.load(),waiting,!netOnline.load() || !netWanted.load() || wifiHold.load() || wifiLost.load(),
+   stationPcmPaused || recoveryPrefill);
+ return {mode,rxSession.load(),stationRevision.load(),bt?link.connectionGeneration*2+1:0};
+}
+
+static void serviceHealth(const MediaSnapshot& link,uint32_t now){
+ auto& monitor=diagnostic->monitor;
+ auto& trace=diagnostic->trace;
+ monitor.observe(receiveContext(link));
+ const bool sample=monitor.due(now);
+ if(sample){
+   portENTER_CRITICAL(&rxMux);
+   const uint32_t stamp=millis();
+   const auto counts=rxMeter.take(stamp);
+   portEXIT_CRITICAL(&rxMux);
+   monitor.finish(stamp,netFill(),counts);
+   now=stamp;
+ }
+ if(wifiMenu->testing()) trace.phase(monitor.latest,now,wifiMenu->tlsPhase(),sample);
+ else if(trace.active){
+   // A short attempt can finish before even one full sampling period. Take
+   // a non-destructive partial snapshot, without resetting the rate gate.
+   httpRx::Sample end=monitor.latest;
+   if(!sample && now!=monitor.origin){
+     portENTER_CRITICAL(&rxMux);
+     now=millis();
+     rxMeter.account(now);
+     end.net=rxMeter.totals;
+     portEXIT_CRITICAL(&rxMux);
+     end.at=now;end.span=now-monitor.origin;end.used=monitor.consumed-monitor.base;
+     end.key=monitor.current;end.mixed=monitor.mixed;
+     end.fill=netFill();end.reserveMs=monitor.history.reserve(end.fill);
+     end.deficitMs=monitor.history.deficit;
+   }
+   trace.complete(end,now);
+ }
+ if(sample) trace.follow(monitor.latest,now);
+}
+
+static void publishHealth(){
+ if(!report.idle())return;
+ if(diagnostic->events.print(report) || diagnostic->trace.print(report)) report.publishEvent();
+ else touchTrace.publish(report);
+}
 void loop(){
  serviceVolume();
+ if(ready && wifiMenu->testing() && !diagnostic->trace.active){
+   auto before=diagnostic->monitor.latest;
+   before.fill=netFill();
+   before.reserveMs=diagnostic->monitor.history.reserve(before.fill);
+   diagnostic->trace.begin(before,millis());
+ }
  if(bluetoothStarted && awcOutput.needsWake())awcWakeSource();
  if(!ready){
    if(wifiMenu){wifiMenu->tick(false);wifiMenu->emitTls(nullptr);}
@@ -1423,6 +1528,7 @@ void loop(){
      pcmOutputUs+=pcmWriteUs;
      decodeUs+=cost; ++decodeCalls; if(cost>decodeMaxUs)decodeMaxUs=cost;
      nt.store(t+n,std::memory_order_release);bytesCopied+=n;
+     diagnostic->monitor.consumed+=n;
      uint32_t elapsed=millis()-start;
      if(elapsed>maxCopyMs)maxCopyMs=elapsed;
      if(elapsed>=200 && usingBluetooth && mediaStarted(readMedia(),link.connectionGeneration))++microStalls;
@@ -1439,6 +1545,7 @@ void loop(){
  uint32_t now=millis();
  sampleDisplayAudio(playing,now);
  wifiMenu->tick(playing);
+ serviceHealth(mediaNow,millis());
  report.collect();
  if(now-lastLogMs>=5000 && report.idle()){
    // Freeze the interval before formatting. The consumer never reads
@@ -1450,6 +1557,10 @@ void loop(){
    report.printf("[STAT] %u B/s RSSI=%d active=%d bt=%d media=%s recoveries=%u uptime=%u\n",(unsigned)((uint64_t)bytesCopied*1000/(now-lastLogMs)),WiFi.RSSI(),streamActive,btConnected,mediaName(mediaNow.state),(unsigned)recoveries,(unsigned)now);
    report.printf("[NET] rx=%u B/s fill=%u/%u boundary=%d stack_free=%u\n",(unsigned)((uint64_t)netBytes.exchange(0)*1000/(now-lastLogMs)),(unsigned)netFill(),(unsigned)NET_CAP,(int)boundary.load(),(unsigned)stackFree.load());
    radioRx.log();
+   auto& interval=diagnostic->monitor.interval;
+   interval.print(report,"period",diagnostic->trace.sequence,0,wifiMenu->testing()?wifiMenu->tlsPhase():"idle");
+   interval=httpRx::Sample{};
+   report.printf("[HTTP DROP] event=%u trace=%u\n",diagnostic->events.lost.load(),diagnostic->trace.dropped);
    if(usingBluetooth){
      report.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u pace=%u/%u/%u/%u/%u/%u\n",
        (unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls,
@@ -1487,8 +1598,8 @@ void loop(){
    const uint32_t cost=micros()-reportStart;
    pacing.endLog(usingBluetooth?cost/1000:0);
    report.publish(now,reportFill,cost);
- }else if(!report.idle() || !wifiMenu->emitTls(&report)){
-   touchTrace.publish(report);
+ }else if(report.idle() && !wifiMenu->emitTls(&report)){
+   publishHealth();
  }
  report.grant();
  delay(outputReady?1:20);
