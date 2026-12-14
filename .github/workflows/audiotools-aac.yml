@@ -1,7 +1,7 @@
-name: AudioTools AAC 03.1.56 Wi-Fi Password Visibility
+name: AudioTools AAC 03.1.57 Remote Access Stage A
 on:
   push:
-    branches: [test/audiotools-aac-03156-password-visibility]
+    branches: [test/audiotools-aac-03157-remote-access]
   workflow_dispatch:
 permissions:
   actions: read
@@ -77,6 +77,24 @@ jobs:
         run: |
           g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/wifi_probe.cpp -o /tmp/wifi-probe
           /tmp/wifi-probe
+      - name: Validate manual TLS policy and trust anchor
+        run: python scripts/check_remote.py
+      - name: Check remote credential editing, storage, privacy and worker retirement
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/remote_access.cpp -o /tmp/remote_access
+          /tmp/remote_access
+      - name: Check authenticated catalogue framing, rejection and schema
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/remote_http.cpp -o /tmp/remote_http
+          /tmp/remote_http
+      - name: Check TLS memory admission, deadlines and certificate dates
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/remote_policy.cpp -o /tmp/remote_policy
+          /tmp/remote_policy
+      - name: Check private TLS allocation, concurrent callers and cleanup
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/remote_arena.cpp -o /tmp/remote_arena
+          /tmp/remote_arena
       - name: Identify SDK recipe
         id: recipe
         run: echo "key=esp32-bt-4.4.7-${{ hashFiles('scripts/bt_sdk.py', 'scripts/bt_sdk.sh') }}" >> "$GITHUB_OUTPUT"
@@ -84,7 +102,7 @@ jobs:
         with:
           name: ${{ steps.recipe.outputs.key }}
           github-token: ${{ github.token }}
-          run-id: '49142866860'
+          run-id: '49147115518'
           path: bt-sdk
       - name: Verify SDK inputs, configuration, object list and Xtensa relocations
         env:
@@ -100,6 +118,21 @@ jobs:
         run: python scripts/check_wifi.py linked
       - name: Verify preferred allocator in final Bluedroid functions
         run: python scripts/bt_sdk.py linked
+      - name: Verify TLS allocator redirection in final ELF
+        run: python scripts/check_remote.py linked
+      - name: Measure static internal RAM and IRAM against 03.1.56
+        run: |
+          python - <<'PY'
+          from elftools.elf.elffile import ELFFile
+          with open('.pio/build/m5stack-core2/firmware.elf', 'rb') as image:
+              elf = ELFFile(image)
+              data, bss = [elf.get_section_by_name(s)['sh_size'] for s in ('.dram0.data', '.dram0.bss')]
+              end = elf.get_section_by_name('.symtab').get_symbol_by_name('_iram_end')[0]['st_value']
+              iram = end - 0x40080000
+              print(f'Static internal RAM {data+bss} bytes ({data} data + {bss} bss), delta {data+bss-75996:+d}')
+              print(f'IRAM {iram} bytes, delta {iram-130012:+d}, headroom {131072-iram} bytes')
+              assert 0 < iram <= 131072
+          PY
       - uses: actions/cache/save@v4
         with:
           path: bt-sdk
@@ -119,11 +152,11 @@ jobs:
           cp "$boot_app" "$build/boot_app0.bin"
           python "$esptool" --chip esp32 image_info "$build/bootloader.bin"
           python "$esptool" --chip esp32 image_info "$build/firmware.bin"
-          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.56-UDP-Metadata-Test-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
+          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
           python - <<'PY'
           from pathlib import Path
           p = Path('.pio/build/m5stack-core2')
-          data = (p / 'AWC-Radio-Core2-03.1.56-UDP-Metadata-Test-Full.bin').read_bytes()
+          data = (p / 'AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full.bin').read_bytes()
           assert data[0x1000] == 0xe9 and data[0x10000] == 0xe9
           for offset, name in [(0x8000, 'partitions.bin'), (0xe000, 'boot_app0.bin'), (0x10000, 'firmware.bin')]:
               source = (p / name).read_bytes()
@@ -131,18 +164,18 @@ jobs:
           assert len(data) <= 16*1024*1024
           print('Merged image verified:', len(data), 'bytes; flash at 0x0')
           PY
-          (cd "$build" && sha256sum firmware.bin AWC-Radio-Core2-03.1.56-UDP-Metadata-Test-Full.bin firmware.elf | tee SHA256SUMS.txt)
+          (cd "$build" && sha256sum firmware.bin AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full.bin firmware.elf | tee SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: AWC-Radio-Core2-03.1.56-UDP-Metadata-Test-Full
+          name: AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full
           include-hidden-files: true
           if-no-files-found: error
           path: |
-            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.56-UDP-Metadata-Test-Full.bin
+            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full.bin
             Inter-OFL.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: audiotools-aac-03.1.56-udp-metadata-test
+          name: audiotools-aac-03.1.57-remote-access-stage-a
           include-hidden-files: true
           if-no-files-found: error
           path: |
@@ -176,7 +209,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: firmware-symbols-03.1.56
+          name: firmware-symbols-03.1.57
           include-hidden-files: true
           path: |
             .pio/build/**/*.map
