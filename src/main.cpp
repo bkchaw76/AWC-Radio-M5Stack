@@ -686,7 +686,7 @@ struct MediaSnapshot {
  bool connected;
 };
 static portMUX_TYPE mediaMux=portMUX_INITIALIZER_UNLOCKED;
-static uint32_t btConnectEdges=0;
+static uint32_t btConnectEdges=0,btRetired=0;
 static MediaSnapshot media={ESP_A2D_AUDIO_STATE_STOPPED,0,0,0,0,false};
 // Passive copies only. The display never reads mutable library pointers.
 static setupUi::Peer statusPeer;
@@ -719,6 +719,7 @@ static void onA2dpConnectionState(esp_a2d_connection_state_t state){
    return;
  }
  if(connected && !media.connected) ++btConnectEdges;
+ if(!connected && media.connected && !awcOutput.enabled()) ++btRetired;
  if(connected || media.connected){
    // A CONNECTED event opens a generation. Link and audio events arrive
    // in order on the same Bluetooth task.
@@ -754,7 +755,8 @@ static bool mediaStarted(const MediaSnapshot& snap,uint32_t generation){
 }
 remote::LinkSample remote::sampleLink(){
  portENTER_CRITICAL(&mediaMux);
- const LinkSample sample{btConnectEdges,media.connected,mediaStarted(media,media.connectionGeneration)};
+ const LinkSample sample{btConnectEdges,media.connected,mediaStarted(media,media.connectionGeneration),
+                         awcOutput.attempts.load(),btRetired};
  portEXIT_CRITICAL(&mediaMux);
  return sample;
 }
@@ -1308,7 +1310,7 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      Serial.println("[LOGO] task unavailable; displaying station names");
    }
    if(logoWorker){
-     constexpr size_t capacity=2048;
+     constexpr size_t capacity=4608; // PSRAM, one deferred event including per-state rows
      auto storage=static_cast<char*>(heap_caps_malloc(capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
      if(storage)report.attach(storage,capacity);
      else Serial.println("[STAT] PSRAM unavailable, periodic reports disabled");

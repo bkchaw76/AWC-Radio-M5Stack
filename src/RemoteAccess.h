@@ -4,6 +4,7 @@
 #include <string.h>
 #include "WifiProfiles.h"
 #include "RemoteTiming.h"
+#include "RemoteProfile.h"
 class PeriodicReport;
 
 namespace remote {
@@ -31,6 +32,7 @@ struct Probe {
   unsigned stations=0;
   Timing timing{};
   Summary pending{};
+  Profile profile{},frozen{};
   bool emit(PeriodicReport* out);
   bool reject(Admission why);
   bool start(const Credentials&);

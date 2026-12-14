@@ -12,10 +12,11 @@ inline const char* label(Stage s) {
   return names[unsigned(s)];
 }
 
-// Read the existing media snapshot. No change to A2DP callbacks or reconnection.
+// Attempts count actual outgoing A2DP API calls, including rejected calls.
 struct LinkSample {
   uint32_t generations;
   bool connected,started;
+  uint32_t attempts,retired;
 };
 LinkSample sampleLink();
 
@@ -33,7 +34,9 @@ struct Timing {
     btStart=bt;
   }
   uint32_t connections() const {return btEnd.generations-btStart.generations;}
-  uint32_t losses() const {return connections()+unsigned(btStart.connected)-unsigned(btEnd.connected);}
+  uint32_t attempts() const {return btEnd.attempts-btStart.attempts;}
+  uint32_t retired() const {return btEnd.retired-btStart.retired;}
+  uint32_t losses() const {return connections()+unsigned(btStart.connected)-unsigned(btEnd.connected)-retired();}
   bool deadline(uint32_t now) {
     if(!expired(now,began)) return false;
     if(deadlineStage==Stage::Done) deadlineStage=stage;
@@ -122,9 +125,9 @@ struct Summary {
       unsigned(t.steps),unsigned(t.progress),unsigned(t.state),unsigned(t.maxStep),unsigned(t.maxWake),unsigned(t.late));
     out.printf("[TLS WAIT] count/ms poll=%u/%u want_r=%u/%u want_w=%u/%u\n",
       unsigned(t.polls),unsigned(t.waitMs),unsigned(t.wantRead),unsigned(t.readMs),unsigned(t.wantWrite),unsigned(t.writeMs));
-    out.printf("[TLS BT] connected=%u/%u started=%u/%u connects=%u losses=%u\n",
+    out.printf("[TLS BT] connected=%u/%u started=%u/%u connects=%u losses=%u attempts=%u retired=%u\n",
       unsigned(t.btStart.connected),unsigned(t.btEnd.connected),unsigned(t.btStart.started),
-      unsigned(t.btEnd.started),unsigned(t.connections()),unsigned(t.losses()));
+      unsigned(t.btEnd.started),unsigned(t.connections()),unsigned(t.losses()),unsigned(t.attempts()),unsigned(t.retired()));
   }
 };
 static_assert(sizeof(Summary)<=320,"Keep the TLS event bounded");

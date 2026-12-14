@@ -1,9 +1,11 @@
 #pragma once
 #include "RemotePolicy.h"
+#include "RemoteProfile.h"
 #include "WifiProfiles.h"
 #include <atomic>
 #ifndef AWC_ARENA_TEST
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <soc/soc_memory_layout.h>
 #include <multi_heap.h>
 #include <freertos/FreeRTOS.h>
@@ -27,6 +29,7 @@ struct Arena {
   void* region=nullptr;
   size_t baseline=0;
   unsigned allocations=0,frees=0,large=0,failed=0;
+  Profile* profile=nullptr;
   bool current() const {
     const auto task=owner.load(std::memory_order_acquire);
     if(!task || xPortInIsrContext()) return false;
@@ -36,7 +39,7 @@ struct Arena {
     const uintptr_t first=base.load(std::memory_order_acquire);
     return first && uintptr_t(ptr)-first<arenaBytes;
   }
-  bool begin() {
+  bool begin(Profile* counters=nullptr) {
     region=heap_caps_malloc(arenaBytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
     if(!region) return false;
     if(!esp_ptr_external_ram(region) ||
@@ -47,6 +50,7 @@ struct Arena {
     if(!heap) {heap_caps_free(region);region=nullptr;return false;}
     baseline=multi_heap_free_size(heap);
     allocations=frees=large=failed=0;
+    profile=counters;
     wrongContext=false;
     base.store(uintptr_t(region),std::memory_order_release);
     owner.store(reinterpret_cast<uintptr_t>(xTaskGetCurrentTaskHandle()),std::memory_order_release);
@@ -54,17 +58,28 @@ struct Arena {
   }
   void* allocate(size_t n,size_t size) {
     const size_t bytes=checkedBytes(n,size);
+    const bool sample=profile && (bytes>=16384 || (allocations&63u)==0);
+    const uint32_t start=sample?uint32_t(esp_timer_get_time()):0;
     void* p=bytes?multi_heap_malloc(heap,bytes):nullptr;
     if(!p) {++failed;return nullptr;}
     ++allocations;
     if(bytes>=16384) ++large;
-    return memset(p,0,bytes);
+    memset(p,0,bytes);
+    if(profile) profile->allocation(bytes,sample,sample?uint32_t(esp_timer_get_time())-start:0);
+    return p;
   }
   void release(void* p) {
+    const bool sample=profile && (frees&63u)==0;
     ++frees;
+    const uint32_t start=sample?uint32_t(esp_timer_get_time()):0;
     multi_heap_free(heap,p);
+    if(sample) {
+      profile->freeUs+=uint32_t(esp_timer_get_time())-start;
+      ++profile->sampleF;
+    }
   }
   bool end(size_t& peak) {
+    profile=nullptr;
     owner.store(0,std::memory_order_release);
     peak=baseline-multi_heap_minimum_free_size(heap);
     bool clean=allocations==frees && multi_heap_free_size(heap)==baseline &&

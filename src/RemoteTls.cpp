@@ -96,8 +96,17 @@ struct Connection {
     if(!self.link.active(true)) return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
     return 0;
   }
+  // Include the existing active/pressure check. Compute the socket return
+  // value before timing finishes so a clock read cannot disturb errno.
+  struct BioTimer {
+    Profile& profile;
+    bool read;
+    uint32_t start;
+    ~BioTimer(){profile.socketTime(read,uint32_t(esp_timer_get_time())-start);}
+  };
   static int sendData(void* ctx,const unsigned char* bytes,size_t size) {
     auto& sock=*static_cast<Socket*>(ctx);
+    BioTimer timer{sock.probe.profile,false,uint32_t(esp_timer_get_time())};
     if(!sock.active()) return MBEDTLS_ERR_SSL_TIMEOUT;
     int n=::send(sock.fd,bytes,size,MSG_DONTWAIT);
     if(n>0) return n;
@@ -106,6 +115,7 @@ struct Connection {
   }
   static int receive(void* ctx,unsigned char* bytes,size_t size) {
     auto& sock=*static_cast<Socket*>(ctx);
+    BioTimer timer{sock.probe.profile,true,uint32_t(esp_timer_get_time())};
     if(!sock.active()) return MBEDTLS_ERR_SSL_TIMEOUT;
     int n=::recv(sock.fd,bytes,size,MSG_DONTWAIT);
     if(n>=0) return n;
@@ -157,8 +167,14 @@ struct Connection {
     while(ssl.state!=MBEDTLS_SSL_HANDSHAKE_OVER) {
       if(!link.active(true)) return Result::Timeout;
       const unsigned previous=unsigned(ssl.state);
+      auto& profile=link.probe.profile;
+      profile.beginStep(previous,tlsHeap.allocations,tlsHeap.frees);
       const uint32_t before=millis();
+      const uint32_t start=uint32_t(esp_timer_get_time());
       const int rc=mbedtls_ssl_handshake_step(&ssl);
+      profile.finishStep(unsigned(ssl.state),uint32_t(esp_timer_get_time())-start,
+                         tlsHeap.allocations,tlsHeap.frees,rc==MBEDTLS_ERR_SSL_WANT_READ,
+                         rc==MBEDTLS_ERR_SSL_WANT_WRITE);
       link.time().step(previous,unsigned(ssl.state),millis()-before);
       if(pending(rc)) {link.wait(rc==MBEDTLS_ERR_SSL_WANT_READ?Timing::Read:Timing::Write,5);continue;}
       if(!ok(rc)) return Result::Security;
@@ -166,6 +182,8 @@ struct Connection {
     }
     if(!leaf || stats.chain<2 || mbedtls_ssl_get_verify_result(&ssl)!=0 ||
         !mbedtls_ssl_get_peer_cert(&ssl)) return Result::Security;
+    const char* suite=mbedtls_ssl_get_ciphersuite(&ssl);
+    if(suite) link.probe.profile.suite=mbedtls_ssl_get_ciphersuite_id(suite);
     return Result::Success;
   }
   Result exchange() {
@@ -226,7 +244,7 @@ Result exchange(Socket& link,Metrics& stats,Response& body) {
   void* storage=radioWifi::external(sizeof(Connection));
   if(!storage) return Result::Memory;
   Result result=Result::Memory;
-  if(link.active(true) && tlsHeap.begin()) {
+  if(link.active(true) && tlsHeap.begin(&link.probe.profile)) {
     // Confirm actual redirection before asking the library for record buffers.
     void* check=mbedtls_calloc(1,32);
     const bool intercepted=check && tlsHeap.owns(check);
@@ -309,6 +327,7 @@ bool Probe::reap() {
   const auto& s=job.stats;
   pending.denied=Admission::Ok;
   pending.time=timing;
+  frozen=profile;
   pending.result=stop.load()?Result::Cancelled:state.load();
   pending.rows=pending.result==Result::Success?stations:0;
   pending.before=s.before;pending.big=s.big;pending.psram=s.psram;
@@ -343,10 +362,12 @@ bool Probe::emit(PeriodicReport* out) {
   if(out) {
     if(!out->idle()) return false;
     pending.print(*out);
+    if(pending.denied==Admission::Ok) frozen.print(*out);
     if(!out->publishEvent()) return false;
   } else {
     Offline serial;
     pending.print(serial);
+    if(pending.denied==Admission::Ok) frozen.print(serial);
   }
   pending.result=Result::Idle;
   pending.denied=Admission::Ok;
@@ -375,6 +396,7 @@ bool Probe::start(const Credentials& pair) {
   stats.psBlock=heap_caps_get_largest_free_block(external);
   Admission why=admission(stats.before,stats.big,stats.psBlock);
   if(why==Admission::Ok) {
+    profile.reset();
     timing=Timing{};
     timing.begin(stats.began,sampleLink());
     job.probe=this;

@@ -31,6 +31,7 @@ static void* multi_heap_malloc(void* region,size_t n) {
   return memset(region,0xab,n);
 }
 static void multi_heap_free(void* region,void* p){assert(used && p==region);used=0;}
+static uint32_t esp_timer_get_time(){static uint32_t clock=0;return ++clock;}
 #include "RemoteArena.h"
 extern "C" void* __real_mbedtls_calloc(size_t n,size_t size){++ordinary;return calloc(n,size);}
 extern "C" void __real_mbedtls_free(void* p){++released;free(p);}
@@ -38,7 +39,8 @@ extern "C" void __real_mbedtls_free(void* p){++released;free(p);}
 int main() {
   auto& arena=remote::tlsHeap;
   void* outside=__wrap_mbedtls_calloc(1,5);
-  assert(arena.begin());
+  remote::Profile profile{};
+  assert(arena.begin(&profile));
   __wrap_mbedtls_free(outside);
   auto independent=[](){
     void* other=__wrap_mbedtls_calloc(1,64);
@@ -59,6 +61,8 @@ int main() {
   assert(ordinary==1002 && arena.failed==2 && arena.large==32 && arena.frees==32);
   size_t high=0;
   assert(arena.end(high) && high==16384);
+  assert(profile.largeUs==32 && profile.sizes[3]==32 && profile.requested==32*16384);
+  assert(!profile.sampleA && profile.sampleF==1 && profile.freeUs==1 && !arena.profile);
   assert(!arena.current());
   exhausted=false;
   assert(arena.begin());

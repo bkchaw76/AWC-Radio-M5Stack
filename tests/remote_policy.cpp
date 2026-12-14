@@ -41,7 +41,7 @@ int main() {
   // Exercise the production stage clock, including tick rollover and a cleanup
   // which crosses the deadline after an earlier, more informative error.
   Timing t;
-  t.begin(UINT32_MAX-9,{UINT32_MAX,true,true});
+  t.begin(UINT32_MAX-9,{UINT32_MAX,true,true,UINT32_MAX,0});
   t.enter(Stage::TimeDns,5);
   t.enter(Stage::Handshake,20);
   t.step(1,1,17);t.step(1,2,3);
@@ -49,7 +49,7 @@ int main() {
   t.waited(Timing::Yield,1,4);t.waited(Timing::SocketPoll,5,6);
   t.enter(Stage::Receive,31000);
   t.cleanup(Result::Auth,34980);
-  t.btEnd=LinkSample{0,false,false};
+  t.btEnd=LinkSample{0,false,false,2,0};
   assert(t.complete(Result::Auth,35001,false,false)==Result::Auth);
   assert(t.firstStage==Stage::Receive && t.deadlineStage==Stage::Cleanup);
   assert(t.ms[unsigned(Stage::Start)]==15 && t.ms[unsigned(Stage::Cleanup)]==21);
@@ -59,7 +59,9 @@ int main() {
   assert(t.progress==1 && t.steps==2 && t.state==2 && t.maxStep==17);
   assert(t.wantRead==1 && t.readMs==12 && t.wantWrite==1 && t.writeMs==4);
   assert(t.polls==1 && t.waitMs==6 && t.late==11 && t.maxWake==7);
-  assert(t.connections()==1 && t.losses()==2);
+  assert(t.connections()==1 && t.losses()==2 && t.attempts()==3);
+  t.btEnd.retired=1;
+  assert(t.retired()==1 && t.losses()==1);
   Timing late;
   late.enter(Stage::Handshake,100);
   late.cleanup(Result::Success,35001);
