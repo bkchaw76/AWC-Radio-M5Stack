@@ -24,6 +24,7 @@ enum class Action : uint8_t { Browse, Select, Restore, Forget, Retry, Auto };
 class Manager {
  public:
   Panel panel;
+  bool emitTls(PeriodicReport* out) {return test.emit(out);}
   bool visible() const {return page!=Page::Closed;}
   bool intentional() const {return visible() || (manual && (suspended || phase!=Phase::Idle));}
   bool initialized() const {return radio.state==Startup::Ready;}

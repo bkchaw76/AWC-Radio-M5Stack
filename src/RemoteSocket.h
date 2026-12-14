@@ -33,18 +33,28 @@ struct Resolver {
 
 struct Socket {
   Probe& probe;
-  uint32_t start;
   bool (*pressureOk)(bool);
   int fd=-1;
   uint32_t utc=0,sampled=0;
-  Socket(Probe& p,uint32_t began,bool (*check)(bool)):probe(p),start(began),pressureOk(check) {}
+  Socket(Probe& p,bool (*check)(bool)):probe(p),pressureOk(check) {}
   void closeFd() {if(fd>=0) {::close(fd);fd=-1;}}
   ~Socket() {closeFd();}
+  Timing& time() const {return probe.timing;}
+  void stage(Stage s) const {time().enter(s,millis());}
   bool active(bool force=false) const {
-    return !probe.stop.load() && !expired(millis(),start) && pressureOk(force);
+    if(probe.stop.load()) time().failure(Result::Cancelled);
+    else if(time().deadline(millis())) time().failure(Result::Timeout);
+    else if(!pressureOk(force)) time().failure(Result::Memory);
+    else return true;
+    return false;
+  }
+  void wait(Timing::Wait kind,uint32_t ms) const {
+    const uint32_t before=millis();
+    delay(ms);
+    time().waited(kind,ms,millis()-before);
   }
   bool pause(uint32_t began,uint32_t limit) const {
-    delay(5);
+    wait(Timing::SocketPoll,5);
     return active() && !expired(millis(),began,limit);
   }
   bool resolve(const char* literal,uint32_t& address) {
@@ -86,7 +96,10 @@ struct Socket {
   }
   bool sync() {
     uint32_t address;
-    if(!resolve("time.cloudflare.com",address) || !open(address,false)) return false;
+    stage(Stage::TimeDns);
+    if(!resolve("time.cloudflare.com",address)) return false;
+    stage(Stage::Ntp);
+    if(!open(address,false)) return false;
     uint8_t nonce[8],packet[49]={};
     packet[0]=0x23;
     esp_fill_random(nonce,sizeof(nonce));

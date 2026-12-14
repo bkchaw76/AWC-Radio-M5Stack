@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <string.h>
 #include "WifiProfiles.h"
+#include "RemoteTiming.h"
+class PeriodicReport;
 
 namespace remote {
 constexpr char host[]="radio.jdemak.com";
@@ -22,13 +24,15 @@ struct Credentials {
 };
 
 // The single worker receives a private copy. No references to editable fields.
-enum class Result : unsigned {Idle,Running,Success,Cancelled,Memory,Clock,Dns,
-                              Tcp,Security,Redirect,Auth,Protocol,Timeout,Allocator};
 struct Probe {
   std::atomic<Result> state{Result::Idle};
   std::atomic<bool> stop{false};
   Credentials input{};
   unsigned stations=0;
+  Timing timing{};
+  Summary pending{};
+  bool emit(PeriodicReport* out);
+  bool reject(Admission why);
   bool start(const Credentials&);
   bool running() const {return state.load()==Result::Running;}
   Result poll() {

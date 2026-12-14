@@ -1,5 +1,6 @@
 // Stage A only. No local streaming, radio buffers, Wi-Fi retries or SD access.
 #include "RemoteSocket.h"
+#include "PeriodicReport.h"
 #include "RemoteHttp.h"
 #include "RemoteRoot.h"
 #include "RemoteArena.h"
@@ -22,7 +23,7 @@ unsigned available() {return heap_caps_get_free_size(internal);}
 unsigned largest() {return heap_caps_get_largest_free_block(internal);}
 
 struct Metrics {
-  uint32_t began,before,big,psram;
+  uint32_t began,before,big,psram,psBlock;
   unsigned low=UINT32_MAX,small=UINT32_MAX,chain=0;
   size_t peak=0;
   int error=0;
@@ -41,19 +42,6 @@ struct Metrics {
       pressure=!healthy(low,small);
     }
     return !pressure;
-  }
-  void report(Result result,unsigned rows) {
-    // One event per manual test, after cleanup. Only numeric diagnostics.
-    char line[240];
-    int n=snprintf(line,sizeof(line),
-      "[TLS] result=%u code=%d rows=%u depth=%u ms=%u heap=%u/%u/%u min=%u block=%u/%u/%u "
-      "ps=%u/%u peak=%u alloc=%u/%u large=%u fail=%u stack=%u\n",
-      unsigned(result),error,rows,chain,unsigned(millis()-began),unsigned(before),low,
-      available(),unsigned(heap_caps_get_minimum_free_size(internal)),unsigned(big),small,
-      largest(),unsigned(psram),unsigned(heap_caps_get_free_size(external)),unsigned(peak),
-      tlsHeap.allocations,tlsHeap.frees,tlsHeap.large,tlsHeap.failed,
-      unsigned(uxTaskGetStackHighWaterMark(nullptr)));
-    if(n>0 && size_t(n)<sizeof(line)) Serial.write(reinterpret_cast<uint8_t*>(line),size_t(n));
   }
 };
 
@@ -165,12 +153,16 @@ struct Connection {
       return Result::Allocator;
     if(!link.active(true) || !ok(mbedtls_ssl_set_hostname(&ssl,host))) return Result::Security;
     mbedtls_ssl_set_bio(&ssl,&link,sendData,receive,nullptr);
+    link.stage(Stage::Handshake);
     while(ssl.state!=MBEDTLS_SSL_HANDSHAKE_OVER) {
       if(!link.active(true)) return Result::Timeout;
+      const unsigned previous=unsigned(ssl.state);
+      const uint32_t before=millis();
       const int rc=mbedtls_ssl_handshake_step(&ssl);
-      if(pending(rc)) {delay(5);continue;}
+      link.time().step(previous,unsigned(ssl.state),millis()-before);
+      if(pending(rc)) {link.wait(rc==MBEDTLS_ERR_SSL_WANT_READ?Timing::Read:Timing::Write,5);continue;}
       if(!ok(rc)) return Result::Security;
-      delay(1); // yield between protocol states, including CPU-only progress
+      link.wait(Timing::Yield,1); // yield between protocol states, including CPU-only progress
     }
     if(!leaf || stats.chain<2 || mbedtls_ssl_get_verify_result(&ssl)!=0 ||
         !mbedtls_ssl_get_peer_cert(&ssl)) return Result::Security;
@@ -179,6 +171,7 @@ struct Connection {
   Result exchange() {
     Result r=authenticate();
     if(r!=Result::Success) return r;
+    link.stage(Stage::Send);
     if(!link.active(true) || !request.make(link.probe.input,mbedtls_base64_encode))
       return Result::Security;
     link.probe.input.clear();
@@ -186,21 +179,23 @@ struct Connection {
     while(sent<request.used) {
       if(!link.active(true)) return Result::Timeout;
       int rc=mbedtls_ssl_write(&ssl,request.bytes+sent,request.used-sent);
-      if(pending(rc)) {delay(5);continue;}
+      if(pending(rc)) {link.wait(rc==MBEDTLS_ERR_SSL_WANT_READ?Timing::Read:Timing::Write,5);continue;}
       if(rc<=0) {stats.error=rc;return Result::Tcp;}
       sent+=size_t(rc);
     }
     request.clear();
+    link.stage(Stage::Receive);
     while(link.active(true)) {
       int rc=mbedtls_ssl_read(&ssl,buffer,sizeof(buffer));
-      if(pending(rc)) {delay(5);continue;}
+      if(pending(rc)) {link.wait(rc==MBEDTLS_ERR_SSL_WANT_READ?Timing::Read:Timing::Write,5);continue;}
       if(rc<=0) {
         stats.error=rc;
         return response.eof(rc==MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY);
       }
+      link.time().rx+=unsigned(rc);
       r=response.append(buffer,size_t(rc));
       if(r!=Result::Running) return r;
-      delay(1);
+      link.wait(Timing::Yield,1);
     }
     return Result::Timeout;
   }
@@ -240,8 +235,10 @@ Result exchange(Socket& link,Metrics& stats,Response& body) {
     else if(link.active(true)) {
       Connection* session=new(storage) Connection(link,stats,body);
       result=session->exchange();
+      link.time().cleanup(tlsHeap.failed?Result::Memory:result,millis());
       session->~Connection(); // wipes the request on every exit, including partial sends
     }
+    link.time().cleanup(result,millis());
     if(!tlsHeap.end(stats.peak)) result=Result::Allocator;
     else if(tlsHeap.failed) result=Result::Memory;
   }
@@ -251,25 +248,35 @@ Result exchange(Socket& link,Metrics& stats,Response& body) {
 }
 
 Result run(Probe& probe,Metrics& stats) {
-  Socket link(probe,stats.began,pressureOk);
-  if(!link.active(true) || !link.sync()) return Result::Clock;
+  Socket link(probe,pressureOk);
+  auto abortStage=[&](Result r) {
+    probe.timing.cleanup(r,millis());
+    return r;
+  };
+  if(!link.active(true) || !link.sync()) return abortStage(Result::Clock);
   uint32_t address;
-  if(!link.resolve(host,address)) return Result::Dns;
-  if(!link.open(address,true)) return Result::Tcp;
-  if(!link.active(true)) return Result::Timeout;
+  link.stage(Stage::RadioDns);
+  if(!link.resolve(host,address)) return abortStage(Result::Dns);
+  link.stage(Stage::Tcp);
+  if(!link.open(address,true)) return abortStage(Result::Tcp);
+  link.stage(Stage::Setup);
+  if(!link.active(true)) return abortStage(Result::Timeout);
   void* storage=radioWifi::external(sizeof(Response));
-  if(!storage) return Result::Memory;
+  if(!storage) return abortStage(Result::Memory);
   auto* body=new(storage) Response{};
   Result result=exchange(link,stats,*body);
+  probe.timing.cleanup(result,millis());
   probe.input.clear();
   link.closeFd();
   // The arena, TLS buffers and TCP socket are gone before parsing.
   if(result==Result::Success && link.active(true)) {
+    link.stage(Stage::Json);
     CheckedJson allocator(link);
     JsonDocument doc(&allocator);
     probe.stations=body->count(doc);
     if(!probe.stations) result=allocator.exhausted?Result::Memory:Result::Protocol;
-    if(!link.active(true)) result=Result::Timeout;
+    if(!link.active(true) && result==Result::Success) result=Result::Timeout;
+    probe.timing.cleanup(result,millis());
   }
   body->~Response();
   radioWifi::wipe(storage,sizeof(Response));
@@ -282,11 +289,9 @@ void worker(void*) {
   auto& stats=job.stats;
   Result r=run(probe,stats);
   probe.input.clear();
-  if(!stats.check(true)) r=Result::Memory;
-  if(expired(millis(),stats.began)) r=Result::Timeout;
-  if(probe.stop.load()) r=Result::Cancelled;
-  if(r!=Result::Success) probe.stations=0;
-  stats.report(r,probe.stations);
+  stats.check(true);
+  probe.timing.btEnd=sampleLink();
+  r=probe.timing.complete(r,millis(),stats.pressure,probe.stop.load());
   // No resources, locks or stack destructors outstanding past publication.
   probe.finish(r);
   for(;;) vTaskSuspend(nullptr);
@@ -298,22 +303,80 @@ bool Probe::reap() {
      job.worker==xTaskGetCurrentTaskHandle()) return false;
   // loopTask runs on CPU 1. Unlike self-deletion, IDF 4.4.7 releases
   // a non-running same-core task's stack and TCB here, before another test.
+  const unsigned watermark=uxTaskGetStackHighWaterMark(job.worker);
   vTaskDelete(job.worker);
+  // Capture heap after stack reclamation, before releasing single-flight ownership.
+  const auto& s=job.stats;
+  pending.denied=Admission::Ok;
+  pending.time=timing;
+  pending.result=stop.load()?Result::Cancelled:state.load();
+  pending.rows=pending.result==Result::Success?stations:0;
+  pending.before=s.before;pending.big=s.big;pending.psram=s.psram;
+  pending.low=s.low;pending.small=s.small;pending.pressure=s.pressure;
+  pending.after=available();pending.block=largest();
+  pending.minimum=heap_caps_get_minimum_free_size(internal);
+  pending.psAfter=heap_caps_get_free_size(external);
+  pending.stack=watermark;pending.peak=s.peak;pending.code=s.error;pending.chain=s.chain;
+  pending.alloc=tlsHeap.allocations;pending.freed=tlsHeap.frees;
+  pending.large=tlsHeap.large;pending.failed=tlsHeap.failed;
   job.worker=nullptr;
   job.probe=nullptr;
   inFlight.clear();
   return true;
 }
 
+// Offline provisioning has no display task or active decoder. During normal
+// playback only the existing deferred UART consumer writes these lines.
+struct Offline {
+  void printf(const char* fmt,...) {
+    char line[192];
+    va_list args;
+    va_start(args,fmt);
+    const int n=vsnprintf(line,sizeof(line),fmt,args);
+    va_end(args);
+    if(n>0 && size_t(n)<sizeof(line)) Serial.write(reinterpret_cast<uint8_t*>(line),size_t(n));
+  }
+};
+
+bool Probe::emit(PeriodicReport* out) {
+  if(pending.result==Result::Idle && pending.denied==Admission::Ok) return false;
+  if(out) {
+    if(!out->idle()) return false;
+    pending.print(*out);
+    if(!out->publishEvent()) return false;
+  } else {
+    Offline serial;
+    pending.print(serial);
+  }
+  pending.result=Result::Idle;
+  pending.denied=Admission::Ok;
+  return true;
+}
+
+bool Probe::reject(Admission why) {
+  // Coalesce rapid refusals while a completed attempt awaits the UART.
+  if(pending.result==Result::Idle) {
+    pending.denied=why;
+    pending.before=available();pending.big=largest();
+    pending.external=heap_caps_get_largest_free_block(external);
+  }
+  return false;
+}
+
 bool Probe::start(const Credentials& pair) {
-  if(!pair.valid() || xPortGetCoreID()!=1 || state.load()!=Result::Idle ||
-     inFlight.test_and_set()) return false;
+  if(!pair.valid()) return reject(Admission::Invalid);
+  if(xPortGetCoreID()!=1) return reject(Admission::Core);
+  if(state.load()!=Result::Idle || inFlight.test_and_set()) return reject(Admission::Busy);
   auto& stats=job.stats;
   stats=Metrics{};
   stats.began=millis();
   stats.before=available();stats.big=largest();stats.psram=heap_caps_get_free_size(external);
   tlsHeap.allocations=tlsHeap.frees=tlsHeap.failed=tlsHeap.large=0;
-  if(admit(stats.before,stats.big,heap_caps_get_largest_free_block(external))) {
+  stats.psBlock=heap_caps_get_largest_free_block(external);
+  Admission why=admission(stats.before,stats.big,stats.psBlock);
+  if(why==Admission::Ok) {
+    timing=Timing{};
+    timing.begin(stats.began,sampleLink());
     job.probe=this;
     input=pair;stations=0;stop=false;state=Result::Running;
     // ESP-IDF stack units are bytes. Idle priority, CPU 1, manual test only.
@@ -323,6 +386,11 @@ bool Probe::start(const Credentials& pair) {
     job.probe=nullptr;
     input.clear();
     state=Result::Idle;
+    why=Admission::Task;
+  }
+  if(pending.result==Result::Idle) {
+    pending.denied=why;
+    pending.before=stats.before;pending.big=stats.big;pending.external=stats.psBlock;
   }
   inFlight.clear();
   return false;

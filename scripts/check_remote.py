@@ -33,6 +33,13 @@ assert "tlsHeap.owns(ssl.in_buf)" in tls and "tlsHeap.owns(ssl.out_buf)" in tls
 assert "xPortInIsrContext()" in policy and "multi_heap_check(heap,false)" in policy
 assert "MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT" in policy
 assert all_remote.count("Serial.") == 1 and "Serial.write(" in tls
+worker = tls[tls.index("void worker(void*)"):tls.index("bool Probe::reap()")]
+assert not any(x in worker for x in ("Serial", "printf", ".print(", "char line["))
+assert tls.index("uxTaskGetStackHighWaterMark(job.worker)") < tls.index("vTaskDelete(job.worker)")
+assert 'xTaskCreatePinnedToCore(worker,"awc-test",taskBytes,nullptr,tskIDLE_PRIORITY,' in tls
+assert "&job.worker,1)==pdPASS" in tls
+assert "probe.timing.complete(" in worker and "probe.input.clear()" in worker
+assert "pending.print(*out)" in tls and "out->publishEvent()" in tls
 assert "wifiPrivacy.protect(managerVisible" in (src/"main.cpp").read_text()
 assert "awc-remote" in (src/"RemoteStore.h").read_text()
 symbols = ("mbedtls_calloc", "mbedtls_free")

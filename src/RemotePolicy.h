@@ -6,16 +6,35 @@
 
 namespace remote {
 constexpr size_t arenaBytes=112*1024;
-constexpr size_t taskBytes=10240;
-constexpr uint32_t deadlineMs=20000;
+constexpr size_t taskBytes=7168;
+constexpr uint32_t deadlineMs=35000;
+constexpr unsigned stackFloor=2048;
 // Retain .56's 16/8 KiB scan abort floors. Reserve another 6 KiB for
 // the TCB, socket/driver activity and transient coexistence allocations.
 inline bool healthy(size_t available,size_t largest) {
   return available>=16*1024 && largest>=8*1024;
 }
+enum class Admission { Ok, Invalid, Core, Busy, Internal, Block, External, Task };
+inline Admission admission(size_t available,size_t largest,size_t external) {
+  if(available<taskBytes+22*1024) return Admission::Internal;
+  if(largest<taskBytes+2048) return Admission::Block;
+  if(external<arenaBytes+65536) return Admission::External;
+  return Admission::Ok;
+}
 inline bool admit(size_t available,size_t largest,size_t external) {
-  return available>=taskBytes+22*1024 && largest>=taskBytes+2048 &&
-         external>=arenaBytes+65536;
+  return admission(available,largest,external)==Admission::Ok;
+}
+inline const char* reason(Admission a) {
+  switch(a) {
+    case Admission::Invalid:return "invalid";
+    case Admission::Core:return "core";
+    case Admission::Busy:return "busy";
+    case Admission::Internal:return "internal-heap";
+    case Admission::Block:return "internal-block";
+    case Admission::External:return "psram-block";
+    case Admission::Task:return "task-create";
+    default:return "ok";
+  }
 }
 inline bool isolated(uintptr_t owner,uintptr_t caller,bool isr) {
   return owner && owner==caller && !isr;

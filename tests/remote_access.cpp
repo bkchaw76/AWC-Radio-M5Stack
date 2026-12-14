@@ -2,6 +2,7 @@
 #include "../src/WifiManager.cpp"
 #include <cassert>
 #include <cstdio>
+#include "PeriodicReport.h"
 
 int main() {
   using namespace remote;
@@ -167,6 +168,45 @@ int main() {
   assert(!fake::joins && !fake::held && !fake::bootCalls && !fake::starts);
   mock::bytes=2;assert(!Store::load(saved));assert(Store::clear());
   assert(Store::load(saved) && !saved.valid());
+  // Real deferred report format and capacity. An event must not be reported
+  // as completion of an audio statistics interval.
+  struct Port {
+    char data[2048]={};
+    size_t used=0;
+    int availableForWrite() const {return 128;}
+    size_t write(const uint8_t* p,size_t n) {
+      assert(used+n<sizeof(data));
+      memcpy(data+used,p,n);used+=n;return n;
+    }
+  };
+  char storage[2048]={};
+  PeriodicReport report;
+  report.attach(storage,sizeof(storage));
+  auto checkReport=[&](const Summary& sample,const char* expected) {
+    Port port;
+    sample.print(report);
+    assert(report.publishEvent());
+    for(int i=0;i<12 && !report.idle();++i) {
+      report.grant();
+      report.service(port,[](){return 0u;},[](){assert(false);});
+      report.collect();
+    }
+    assert(report.idle() && !report.errors && strstr(port.data,expected));
+    assert(!strstr(port.data,"Authorization") && !strstr(port.data,"example"));
+  };
+  Summary sample;
+  sample.denied=Admission::Internal;
+  checkReport(sample,"reject=internal-heap");
+  sample.denied=Admission::Ok;
+  sample.stack=2047;
+  sample.time.enter(Stage::Handshake,1);
+  sample.time.cleanup(Result::Security,31000);
+  sample.result=sample.time.complete(Result::Security,35010,false,false);
+  checkReport(sample,"stack_ok=0");
+  sample.stack=2048;
+  checkReport(sample,"stack_ok=1");
+  checkReport(sample,"stage=handshake deadline=cleanup");
+
   Probe cycles;
   const unsigned beforeCycles=reaped;
   for(unsigned i=0;i<30;++i) {

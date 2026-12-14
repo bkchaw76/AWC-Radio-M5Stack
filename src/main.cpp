@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.58 requires the verified custom Bluedroid SDK"
+#error "03.1.59 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -684,6 +684,7 @@ struct MediaSnapshot {
  bool connected;
 };
 static portMUX_TYPE mediaMux=portMUX_INITIALIZER_UNLOCKED;
+static uint32_t btConnectEdges=0;
 static MediaSnapshot media={ESP_A2D_AUDIO_STATE_STOPPED,0,0,0,0,false};
 // Passive copies only. The display never reads mutable library pointers.
 static setupUi::Peer statusPeer;
@@ -711,6 +712,7 @@ static void onA2dpConnectionState(esp_a2d_connection_state_t state){
  const bool connected=state==ESP_A2D_CONNECTION_STATE_CONNECTED;
  const uint32_t now=millis();
  portENTER_CRITICAL(&mediaMux);
+ if(connected && !media.connected) ++btConnectEdges;
  if(connected || media.connected){
    // A CONNECTED event opens a generation. Link and audio events arrive
    // in order on the same Bluetooth task.
@@ -743,6 +745,12 @@ static MediaSnapshot readMedia(){
 static bool mediaStarted(const MediaSnapshot& snap,uint32_t generation){
  return snap.connected && snap.state==ESP_A2D_AUDIO_STATE_STARTED &&
         snap.connectionGeneration==generation && snap.startedGeneration==generation;
+}
+remote::LinkSample remote::sampleLink(){
+ portENTER_CRITICAL(&mediaMux);
+ const LinkSample sample{btConnectEdges,media.connected,mediaStarted(media,media.connectionGeneration)};
+ portEXIT_CRITICAL(&mediaMux);
+ return sample;
 }
 static bool streamActive=false, codecStarted=false, wrapperStarted=false;
 static uint32_t lastAudioMs=0,lastRetryMs=0,lastLogMs=0,bytesCopied=0;
@@ -1149,7 +1157,7 @@ void releaseRadio(bool play){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.58 - AAC-LC 128kbps - Remote Access Stage A");
+ Serial.println("AudioTools AAC 03.1.59 - AAC-LC 128kbps - Remote Access Stage A");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1302,7 +1310,7 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
 void loop(){
  serviceVolume();
  if(!ready){
-   if(wifiMenu)wifiMenu->tick(false);
+   if(wifiMenu){wifiMenu->tick(false);wifiMenu->emitTls(nullptr);}
    delay(10);
    return;
  }
@@ -1451,7 +1459,7 @@ void loop(){
    const uint32_t cost=micros()-reportStart;
    pacing.endLog(usingBluetooth?cost/1000:0);
    report.publish(now,reportFill,cost);
- }else{
+ }else if(!report.idle() || !wifiMenu->emitTls(&report)){
    touchTrace.publish(report);
  }
  report.grant();
