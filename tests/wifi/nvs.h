@@ -11,7 +11,12 @@ static bool exist[2]={},fail=false,legacy=true;
 static bool failOpen=false,failCommit=false,failRead=false,failErase=false;
 static unsigned char account[160]={};
 static size_t bytes=0;
-static int indexOf(const char* key) {return key[8]-'0';}
+static int indexOf(const char* key) {
+  if(!key) return -1;
+  if(!strcmp(key,"profiles0")) return 0;
+  if(!strcmp(key,"profiles1")) return 1;
+  return -1;
+}
 }
 inline int nvs_open(const char* name,int,nvs_handle_t* h) {
   *h=!strcmp(name,"awc-radio")?1:!strcmp(name,"awc-remote")?3:2;
@@ -34,13 +39,14 @@ inline int nvs_erase_key(nvs_handle_t h,const char*) {
 inline int nvs_get_blob(nvs_handle_t h,const char* key,void* dst,size_t* n) {
   if(mock::failRead) return Failure;
   if(h==3) {
-    if(strcmp(key,"account") || !mock::bytes) return ESP_ERR_NVS_NOT_FOUND;
+    if(!key || strcmp(key,"account") || !mock::bytes) return ESP_ERR_NVS_NOT_FOUND;
     if(dst && *n<mock::bytes) return ESP_ERR_NVS_INVALID_LENGTH;
     if(dst) memcpy(dst,mock::account,mock::bytes);
     *n=mock::bytes;
     return ESP_OK;
   }
   int index=mock::indexOf(key);
+  if(index<0) return ESP_ERR_NVS_NOT_FOUND;
   if(!mock::exist[index]) return ESP_ERR_NVS_NOT_FOUND;
   memcpy(dst,&mock::records[index],*n);
   return ESP_OK;
@@ -48,10 +54,11 @@ inline int nvs_get_blob(nvs_handle_t h,const char* key,void* dst,size_t* n) {
 inline int nvs_set_blob(nvs_handle_t h,const char* key,const void* data,size_t n) {
   if(mock::fail) return Failure;
   if(h==3) {
-    if(strcmp(key,"account") || n>sizeof(mock::account)) return Failure;
+    if(!key || strcmp(key,"account") || n>sizeof(mock::account)) return Failure;
     memcpy(mock::account,data,n);mock::bytes=n;return ESP_OK;
   }
   int index=mock::indexOf(key);
+  if(index<0) return Failure;
   mock::exist[index]=true;
   memcpy(&mock::records[index],data,n);
   return ESP_OK;
