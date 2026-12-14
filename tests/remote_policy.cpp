@@ -5,6 +5,9 @@ using namespace remote;
 int main() {
   assert(!admit(20000,13000,250000) && !admit(40000,4096,250000));
   assert(!admit(40000,16000,65536) && admit(38000,16000,250000));
+  assert(admit(32768,12288,180224));
+  assert(!admit(32767,12288,180224) && !admit(32768,12287,180224));
+  assert(healthy(16384,8192) && !healthy(16383,8192) && !healthy(16384,8191));
   assert(!expired(998,UINT32_MAX-1000,2000) && expired(999,UINT32_MAX-1000,2000));
   assert(checkedBytes(2,16384)==32768 && !checkedBytes(SIZE_MAX,2));
   assert(!checkedBytes(0,1) && !checkedBytes(1,arenaBytes+1));

@@ -55,7 +55,7 @@ int main() {
   select();active->finish(Result::Auth);tick();
   assert(!strcmp(frame.note,"Authentication failed"));
   select();active->stations=41;active->finish(Result::Success);tick();
-  assert(strstr(frame.note,"41 stations") && !active->input.valid());
+  assert(strstr(frame.note,"41 stations") && !active && reaped==3);
   select();assert(!strcmp(frame.note,"Saved"));
   for(int i=0;i<4;++i) next();
   select();assert(frame.page==Page::RemoteClear);
@@ -64,5 +64,17 @@ int main() {
   assert(!fake::joins && !fake::held && !fake::bootCalls && !fake::starts);
   mock::bytes=2;assert(!Store::load(saved));assert(Store::clear());
   assert(Store::load(saved) && !saved.valid());
+  Probe cycles;
+  for(unsigned i=0;i<30;++i) {
+    Credentials pair{"test","sample"};
+    assert(cycles.start(pair) && cycles.poll()==Result::Running);
+    cycles.finish(Result::Success);
+    assert(!cycles.start(pair)); // completion published but stack not reclaimed
+    if(i%2) cycles.cancel();
+    assert(cycles.poll()==(i%2?Result::Cancelled:Result::Success));
+    assert(cycles.poll()==Result::Idle && !active && reaped==4+i);
+    for(char c:cycles.input.user) assert(!c);
+    for(char c:cycles.input.secret) assert(!c);
+  }
   puts("PASS private editor, verified-only save, separate storage and manual test cancellation");
 }

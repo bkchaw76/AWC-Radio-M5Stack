@@ -21,7 +21,8 @@ namespace remote {
 // mbedTLS callbacks. No DMA clients, object transfer or asynchronous frees.
 // Exactly one translation unit owns these GNU ld wrappers (RemoteTls.cpp).
 struct Arena {
-  std::atomic<uintptr_t> owner{0};
+  std::atomic<uintptr_t> owner{0},base{0};
+  std::atomic<bool> wrongContext{false};
   multi_heap_handle_t heap=nullptr;
   void* region=nullptr;
   size_t baseline=0;
@@ -32,7 +33,8 @@ struct Arena {
     return isolated(task,reinterpret_cast<uintptr_t>(xTaskGetCurrentTaskHandle()),false);
   }
   bool owns(const void* ptr) const {
-    return uintptr_t(ptr)-uintptr_t(region)<arenaBytes;
+    const uintptr_t first=base.load(std::memory_order_acquire);
+    return first && uintptr_t(ptr)-first<arenaBytes;
   }
   bool begin() {
     region=heap_caps_malloc(arenaBytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -45,6 +47,8 @@ struct Arena {
     if(!heap) {heap_caps_free(region);region=nullptr;return false;}
     baseline=multi_heap_free_size(heap);
     allocations=frees=large=failed=0;
+    wrongContext=false;
+    base.store(uintptr_t(region),std::memory_order_release);
     owner.store(reinterpret_cast<uintptr_t>(xTaskGetCurrentTaskHandle()),std::memory_order_release);
     return true;
   }
@@ -67,9 +71,12 @@ struct Arena {
                multi_heap_check(heap,false);
     // Even an aborted handshake cannot strand allocations across attempts.
     radioWifi::wipe(region,arenaBytes);
+    // All session objects have been destroyed. Keep the range protected
+    // through the wipe, then retire it before the address can be reused.
+    base.store(0,std::memory_order_release);
     heap_caps_free(region);
     region=nullptr;heap=nullptr;
-    return clean;
+    return clean && !wrongContext.load();
   }
 };
 static Arena tlsHeap;
@@ -85,6 +92,10 @@ extern "C" void* __wrap_mbedtls_calloc(size_t n,size_t size) {
 extern "C" void __wrap_mbedtls_free(void* p) {
   if(!p) return;
   auto& a=remote::tlsHeap;
-  if(a.current() && a.owns(p)) a.release(p);
-  else __real_mbedtls_free(p);
+  // Classify the address first, even in an ISR or on the other core.
+  // Never delegate a private pointer to the system heap. Only the owner
+  // can touch the lock-free private heap. A rejected free fails the test.
+  if(!a.owns(p)) {__real_mbedtls_free(p);return;}
+  if(!a.current()) {a.wrongContext.store(true);return;}
+  a.release(p);
 }

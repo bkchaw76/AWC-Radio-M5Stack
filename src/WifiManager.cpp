@@ -408,12 +408,17 @@ void Manager::tick(bool wasPlaying) {
   }
   if(page==Page::RemoteTest) {
     if(!hasIP() || downSerial!=downEvent.load()) test.cancel();
-    auto r=test.state.load();
+    const auto r=test.poll();
     if(r!=remote::Result::Running) {
-      if(test.stop.load()) r=remote::Result::Cancelled;
       account.verified=r==remote::Result::Success;
+      if(!account.verified) {
+        // Discard provisional values. Only the existing saved pair may
+        // populate the menu on retry. Avoid NVS work under pressure.
+        account.reset();
+        if(r!=remote::Result::Memory) remote::Store::load(account.draft);
+      }
       showRemote(account.verified?nullptr:remote::status(r));
-      cursor=account.verified?3:2;
+      cursor=account.verified?3:account.draft.valid()?2:0;
     }
   }
   if(editing()) {
@@ -496,13 +501,14 @@ void Manager::choose() {
           account.verified=false;
           downSerial=downEvent.load();
           if(!account.draft.valid()) showRemote("Enter username and password");
-          else if(!hasIP()) showRemote("Connect Wi-Fi first");
+          else if(!hasIP()) {account.reset();showRemote("Connect Wi-Fi first");}
           else if(test.start(account.draft)) view(Page::RemoteTest);
-          else showRemote("Insufficient resources");
+          else {account.reset();showRemote("Insufficient resources");}
           break;
         case 3:
           if(!account.verified) showRemote("Test connection before saving");
-          else showRemote(remote::Store::save(account)?"Saved":"Save failed. Check storage");
+          else if(remote::Store::save(account)) showRemote("Saved");
+          else {account.reset();showRemote("Save failed. Check storage");}
           break;
         case 4:view(Page::RemoteClear);break;
         default:back();break;

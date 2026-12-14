@@ -61,7 +61,18 @@ int main() {
   assert(arena.end(high) && high==16384);
   assert(!arena.current());
   exhausted=false;
-  assert(arena.begin() && __wrap_mbedtls_calloc(1,10));
+  assert(arena.begin());
+  void* privateBlock=__wrap_mbedtls_calloc(1,24);
+  unsigned defaults=released.load();
+  std::thread foreign([&](){__wrap_mbedtls_free(privateBlock);});
+  foreign.join();
+  assert(arena.wrongContext && !arena.frees && released==defaults);
+  irq=true;__wrap_mbedtls_free(privateBlock);irq=false;
+  assert(!arena.frees && released==defaults);
+  __wrap_mbedtls_free(privateBlock);
+  assert(arena.frees==1 && !arena.end(high));
+  assert(!arena.owns(privateBlock));
+  assert(arena.begin() && !arena.wrongContext && __wrap_mbedtls_calloc(1,10));
   assert(!arena.end(high)); // unmatched release is detected, region still reclaimed
   assert(!arena.region && !arena.current());
   puts("PASS isolated TLS allocation, simultaneous callers, overflow and failure cleanup");

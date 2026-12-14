@@ -8,6 +8,7 @@
 #include <mbedtls/base64.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
+#include <mbedtls/ecp.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/ssl_ciphersuites.h>
 #include <mbedtls/x509_crt.h>
@@ -25,9 +26,21 @@ struct Metrics {
   unsigned low=UINT32_MAX,small=UINT32_MAX,chain=0;
   size_t peak=0;
   int error=0;
+  bool pressure=false;
+  uint32_t checked=0;
   void sample() {
     low=std::min(low,available());
     small=std::min(small,largest());
+  }
+  bool check(bool force) {
+    if(pressure) return false;
+    const uint32_t now=millis();
+    if(force || now-checked>=25) {
+      checked=now;
+      sample();
+      pressure=!healthy(low,small);
+    }
+    return !pressure;
   }
   void report(Result result,unsigned rows) {
     // One event per manual test, after cleanup. Only numeric diagnostics.
@@ -44,6 +57,17 @@ struct Metrics {
   }
 };
 
+// Only loopTask starts and reaps tests. The worker is pinned to the
+// same core so it cannot still be executing when loopTask deletes it.
+static_assert(CONFIG_ARDUINO_RUNNING_CORE==1,"Review TLS worker ownership");
+struct Job {
+  Probe* probe=nullptr;
+  TaskHandle_t worker=nullptr;
+  Metrics stats{};
+};
+Job job;
+bool pressureOk(bool force) {return job.stats.check(force);}
+
 // No external ownership of any mbedTLS object. Even partial setup is freed
 // before unbinding the task from its allocation domain.
 struct Connection {
@@ -55,10 +79,10 @@ struct Connection {
   mbedtls_entropy_context entropy;
   mbedtls_ctr_drbg_context rng;
   Request request;
-  Response response;
+  Response& response;
   uint8_t buffer[1024];
   bool leaf=false;
-  Connection(Socket& s,Metrics& m):link(s),stats(m) {
+  Connection(Socket& s,Metrics& m,Response& body):link(s),stats(m),response(body) {
     mbedtls_ssl_init(&ssl);
     mbedtls_ssl_config_init(&config);
     mbedtls_x509_crt_init(&root);
@@ -81,7 +105,7 @@ struct Connection {
                         MBEDTLS_X509_BADCERT_FUTURE,MBEDTLS_X509_BADCERT_EXPIRED);
     if(!depth) self.leaf=true;
     ++self.stats.chain;
-    self.stats.sample();
+    if(!self.link.active(true)) return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
     return 0;
   }
   static int sendData(void* ctx,const unsigned char* bytes,size_t size) {
@@ -108,11 +132,18 @@ struct Connection {
     return !rc;
   }
   Result authenticate() {
-    static const int suites[]={MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,0};
+    // Permit key-type changes at renewal, retaining forward secrecy and AEAD.
+    static const int suites[]={
+      MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+      MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+      MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+      MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,0};
+    static const mbedtls_ecp_group_id curves[]={
+      MBEDTLS_ECP_DP_SECP256R1,MBEDTLS_ECP_DP_SECP384R1,MBEDTLS_ECP_DP_NONE};
     static const char* protocols[]={"http/1.1",nullptr};
-    if(!ok(mbedtls_ctr_drbg_seed(&rng,mbedtls_entropy_func,&entropy,nullptr,0)) ||
-       !ok(mbedtls_x509_crt_parse_der(&root,rootX1,sizeof(rootX1))) ||
-       !ok(mbedtls_ssl_config_defaults(&config,MBEDTLS_SSL_IS_CLIENT,
+    if(!link.active(true) || !ok(mbedtls_ctr_drbg_seed(&rng,mbedtls_entropy_func,&entropy,nullptr,0)) ||
+       !link.active(true) || !ok(mbedtls_x509_crt_parse_der(&root,rootX1,sizeof(rootX1))) ||
+       !link.active(true) || !ok(mbedtls_ssl_config_defaults(&config,MBEDTLS_SSL_IS_CLIENT,
                 MBEDTLS_SSL_TRANSPORT_STREAM,MBEDTLS_SSL_PRESET_DEFAULT)) ||
        !ok(mbedtls_ssl_conf_alpn_protocols(&config,protocols))) return Result::Security;
     mbedtls_ssl_conf_rng(&config,mbedtls_ctr_drbg_random,&rng);
@@ -120,43 +151,47 @@ struct Connection {
     mbedtls_ssl_conf_ca_chain(&config,&root,nullptr);
     mbedtls_ssl_conf_verify(&config,verify,this);
     mbedtls_ssl_conf_ciphersuites(&config,suites);
+    mbedtls_ssl_conf_curves(&config,curves);
+#if defined(MBEDTLS_SSL_RENEGOTIATION)
+    mbedtls_ssl_conf_renegotiation(&config,MBEDTLS_SSL_RENEGOTIATION_DISABLED);
+#endif
     mbedtls_ssl_conf_min_version(&config,MBEDTLS_SSL_MAJOR_VERSION_3,MBEDTLS_SSL_MINOR_VERSION_3);
     mbedtls_ssl_conf_max_version(&config,MBEDTLS_SSL_MAJOR_VERSION_3,MBEDTLS_SSL_MINOR_VERSION_3);
 #if defined(MBEDTLS_SSL_SESSION_TICKETS)
     mbedtls_ssl_conf_session_tickets(&config,MBEDTLS_SSL_SESSION_TICKETS_DISABLED);
 #endif
-    if(!ok(mbedtls_ssl_setup(&ssl,&config))) return Result::Security;
+    if(!link.active(true) || !ok(mbedtls_ssl_setup(&ssl,&config))) return Result::Security;
     if(tlsHeap.large<2 || !tlsHeap.owns(ssl.in_buf) || !tlsHeap.owns(ssl.out_buf))
       return Result::Allocator;
-    if(!ok(mbedtls_ssl_set_hostname(&ssl,host))) return Result::Security;
+    if(!link.active(true) || !ok(mbedtls_ssl_set_hostname(&ssl,host))) return Result::Security;
     mbedtls_ssl_set_bio(&ssl,&link,sendData,receive,nullptr);
-    while(link.active()) {
-      stats.sample();
-      if(available()<12288 || largest()<4096) return Result::Memory;
-      int rc=mbedtls_ssl_handshake(&ssl);
+    while(ssl.state!=MBEDTLS_SSL_HANDSHAKE_OVER) {
+      if(!link.active(true)) return Result::Timeout;
+      const int rc=mbedtls_ssl_handshake_step(&ssl);
       if(pending(rc)) {delay(5);continue;}
-      if(!ok(rc) || !leaf || stats.chain<2 || mbedtls_ssl_get_verify_result(&ssl)!=0 ||
-          !mbedtls_ssl_get_peer_cert(&ssl)) return Result::Security;
-      return Result::Success;
+      if(!ok(rc)) return Result::Security;
+      delay(1); // yield between protocol states, including CPU-only progress
     }
-    return Result::Timeout;
+    if(!leaf || stats.chain<2 || mbedtls_ssl_get_verify_result(&ssl)!=0 ||
+        !mbedtls_ssl_get_peer_cert(&ssl)) return Result::Security;
+    return Result::Success;
   }
   Result exchange() {
     Result r=authenticate();
     if(r!=Result::Success) return r;
-    if(!link.active() || !request.make(link.probe.input,mbedtls_base64_encode))
+    if(!link.active(true) || !request.make(link.probe.input,mbedtls_base64_encode))
       return Result::Security;
     link.probe.input.clear();
     size_t sent=0;
-    while(link.active() && sent<request.used) {
+    while(sent<request.used) {
+      if(!link.active(true)) return Result::Timeout;
       int rc=mbedtls_ssl_write(&ssl,request.bytes+sent,request.used-sent);
       if(pending(rc)) {delay(5);continue;}
       if(rc<=0) {stats.error=rc;return Result::Tcp;}
       sent+=size_t(rc);
     }
     request.clear();
-    while(link.active()) {
-      stats.sample();
+    while(link.active(true)) {
       int rc=mbedtls_ssl_read(&ssl,buffer,sizeof(buffer));
       if(pending(rc)) {delay(5);continue;}
       if(rc<=0) {
@@ -171,34 +206,41 @@ struct Connection {
   }
 };
 
-Result run(Probe& probe,Metrics& stats) {
-  Socket link(probe,stats.began);
-  if(!link.sync()) return Result::Clock;
-  uint32_t address;
-  if(!link.resolve(host,address)) return Result::Dns;
-  if(!link.open(address,true)) return Result::Tcp;
-  stats.sample();
-  if(!link.active() || available()<14336 || largest()<4096) return Result::Memory;
+// Preserve the catalogue validator and PSRAM-only allocation policy. Check
+// cancellation and pressure on growth, even inside deserializeJson().
+struct CheckedJson : radioWifi::CatalogueAllocator {
+  Socket& link;
+  bool exhausted=false;
+  explicit CheckedJson(Socket& s):link(s) {}
+  void* allocate(size_t n) override {
+    if(!link.active()) return nullptr;
+    void* p=CatalogueAllocator::allocate(n);
+    if(n && !p) exhausted=true;
+    return p;
+  }
+  void* reallocate(void* p,size_t n) override {
+    if(n && !link.active()) return nullptr;
+    void* result=CatalogueAllocator::reallocate(p,n);
+    if(n && !result) exhausted=true;
+    return result;
+  }
+};
+
+Result exchange(Socket& link,Metrics& stats,Response& body) {
+  if(!link.active(true)) return Result::Timeout;
   void* storage=radioWifi::external(sizeof(Connection));
   if(!storage) return Result::Memory;
   Result result=Result::Memory;
-  if(tlsHeap.begin()) {
+  if(link.active(true) && tlsHeap.begin()) {
     // Confirm actual redirection before asking the library for record buffers.
     void* check=mbedtls_calloc(1,32);
     const bool intercepted=check && tlsHeap.owns(check);
     mbedtls_free(check);
     if(!intercepted || tlsHeap.allocations!=1 || tlsHeap.frees!=1) result=Result::Allocator;
-    else {
-      Connection* session=new(storage) Connection(link,stats);
+    else if(link.active(true)) {
+      Connection* session=new(storage) Connection(link,stats,body);
       result=session->exchange();
-      link.closeFd();
-      if(result==Result::Success && link.active()) {
-        radioWifi::CatalogueAllocator allocator;
-        JsonDocument doc(&allocator);
-        probe.stations=session->response.count(doc);
-        if(!probe.stations) result=Result::Protocol;
-      }
-      session->~Connection();
+      session->~Connection(); // wipes the request on every exit, including partial sends
     }
     if(!tlsHeap.end(stats.peak)) result=Result::Allocator;
     else if(tlsHeap.failed) result=Result::Memory;
@@ -208,29 +250,64 @@ Result run(Probe& probe,Metrics& stats) {
   return result;
 }
 
-struct Job {
-  Probe* probe;
-  Metrics stats;
-};
-Job job;
+Result run(Probe& probe,Metrics& stats) {
+  Socket link(probe,stats.began,pressureOk);
+  if(!link.active(true) || !link.sync()) return Result::Clock;
+  uint32_t address;
+  if(!link.resolve(host,address)) return Result::Dns;
+  if(!link.open(address,true)) return Result::Tcp;
+  if(!link.active(true)) return Result::Timeout;
+  void* storage=radioWifi::external(sizeof(Response));
+  if(!storage) return Result::Memory;
+  auto* body=new(storage) Response{};
+  Result result=exchange(link,stats,*body);
+  probe.input.clear();
+  link.closeFd();
+  // The arena, TLS buffers and TCP socket are gone before parsing.
+  if(result==Result::Success && link.active(true)) {
+    CheckedJson allocator(link);
+    JsonDocument doc(&allocator);
+    probe.stations=body->count(doc);
+    if(!probe.stations) result=allocator.exhausted?Result::Memory:Result::Protocol;
+    if(!link.active(true)) result=Result::Timeout;
+  }
+  body->~Response();
+  radioWifi::wipe(storage,sizeof(Response));
+  heap_caps_free(storage);
+  return result;
+}
+
 void worker(void*) {
   auto& probe=*job.probe;
   auto& stats=job.stats;
-  stats.sample();
   Result r=run(probe,stats);
+  probe.input.clear();
+  if(!stats.check(true)) r=Result::Memory;
   if(expired(millis(),stats.began)) r=Result::Timeout;
   if(probe.stop.load()) r=Result::Cancelled;
-  probe.input.clear();
-  stats.sample();
+  if(r!=Result::Success) probe.stations=0;
   stats.report(r,probe.stations);
+  // No resources, locks or stack destructors outstanding past publication.
   probe.finish(r);
-  inFlight.clear();
-  vTaskDelete(nullptr);
+  for(;;) vTaskSuspend(nullptr);
 }
 }
 
+bool Probe::reap() {
+  if(xPortGetCoreID()!=1 || !job.worker || job.probe!=this ||
+     job.worker==xTaskGetCurrentTaskHandle()) return false;
+  // loopTask runs on CPU 1. Unlike self-deletion, IDF 4.4.7 releases
+  // a non-running same-core task's stack and TCB here, before another test.
+  vTaskDelete(job.worker);
+  job.worker=nullptr;
+  job.probe=nullptr;
+  inFlight.clear();
+  return true;
+}
+
 bool Probe::start(const Credentials& pair) {
-  if(!pair.valid() || running() || inFlight.test_and_set()) return false;
+  if(!pair.valid() || xPortGetCoreID()!=1 || state.load()!=Result::Idle ||
+     inFlight.test_and_set()) return false;
   auto& stats=job.stats;
   stats=Metrics{};
   stats.began=millis();
@@ -241,8 +318,11 @@ bool Probe::start(const Credentials& pair) {
     input=pair;stations=0;stop=false;state=Result::Running;
     // ESP-IDF stack units are bytes. Idle priority, CPU 1, manual test only.
     if(xTaskCreatePinnedToCore(worker,"awc-test",taskBytes,nullptr,tskIDLE_PRIORITY,
-                               nullptr,1)==pdPASS) return true;
-    finish(Result::Memory);
+                               &job.worker,1)==pdPASS) return true;
+    job.worker=nullptr;
+    job.probe=nullptr;
+    input.clear();
+    state=Result::Idle;
   }
   inFlight.clear();
   return false;

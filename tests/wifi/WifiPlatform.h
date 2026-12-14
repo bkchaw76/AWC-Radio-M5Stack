@@ -15,8 +15,15 @@ struct wifi_config_t {int unused;};
 enum {WIFI_IF_STA,WL_IDLE_STATUS,WL_NO_SSID_AVAIL,WL_CONNECT_FAILED};
 namespace remote {
 static Probe* active=nullptr;
+static unsigned reaped=0;
+inline bool Probe::reap() {
+  assert(active==this && !running() && !input.valid());
+  ++reaped;
+  active=nullptr;
+  return true;
+}
 inline bool Probe::start(const Credentials& pair) {
-  assert(!running());
+  if(active || state.load()!=Result::Idle) return false;
   input=pair;stop=false;stations=0;state=Result::Running;
   active=this;
   return true;

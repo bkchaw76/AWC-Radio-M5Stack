@@ -8,8 +8,13 @@ namespace remote {
 constexpr size_t arenaBytes=112*1024;
 constexpr size_t taskBytes=10240;
 constexpr uint32_t deadlineMs=20000;
+// Retain .56's 16/8 KiB scan abort floors. Reserve another 6 KiB for
+// the TCB, socket/driver activity and transient coexistence allocations.
+inline bool healthy(size_t available,size_t largest) {
+  return available>=16*1024 && largest>=8*1024;
+}
 inline bool admit(size_t available,size_t largest,size_t external) {
-  return available>=taskBytes+16384 && largest>=taskBytes+1024 &&
+  return available>=taskBytes+22*1024 && largest>=taskBytes+2048 &&
          external>=arenaBytes+65536;
 }
 inline bool isolated(uintptr_t owner,uintptr_t caller,bool isr) {

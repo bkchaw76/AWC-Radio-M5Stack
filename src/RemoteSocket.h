@@ -34,12 +34,15 @@ struct Resolver {
 struct Socket {
   Probe& probe;
   uint32_t start;
+  bool (*pressureOk)(bool);
   int fd=-1;
   uint32_t utc=0,sampled=0;
-  explicit Socket(Probe& p,uint32_t began):probe(p),start(began) {}
+  Socket(Probe& p,uint32_t began,bool (*check)(bool)):probe(p),start(began),pressureOk(check) {}
   void closeFd() {if(fd>=0) {::close(fd);fd=-1;}}
   ~Socket() {closeFd();}
-  bool active() const {return !probe.stop.load() && !expired(millis(),start);}
+  bool active(bool force=false) const {
+    return !probe.stop.load() && !expired(millis(),start) && pressureOk(force);
+  }
   bool pause(uint32_t began,uint32_t limit) const {
     delay(5);
     return active() && !expired(millis(),began,limit);
@@ -58,7 +61,7 @@ struct Socket {
     return active() && address;
   }
   bool open(uint32_t address,bool tcp) {
-    if(!active()) return false;
+    if(!active(true)) return false;
     fd=::socket(AF_INET,tcp?SOCK_STREAM:SOCK_DGRAM,tcp?IPPROTO_TCP:IPPROTO_UDP);
     if(fd<0 || ::fcntl(fd,F_SETFL,O_NONBLOCK)!=0) return false;
     sockaddr_in peer{};

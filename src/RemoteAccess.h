@@ -31,11 +31,22 @@ struct Probe {
   unsigned stations=0;
   bool start(const Credentials&);
   bool running() const {return state.load()==Result::Running;}
+  Result poll() {
+    const Result r=state.load(std::memory_order_acquire);
+    if(r==Result::Running || r==Result::Idle) return r;
+    if(!reap()) return Result::Running;
+    if(stop.load()) stations=0;
+    state.store(Result::Idle);
+    return stop.load()?Result::Cancelled:r;
+  }
   void cancel() {stop.store(true);}
   void finish(Result r) {
     input.clear();
+    if(r!=Result::Success) stations=0;
     state.store(r); // release input and stations to loopTask as the last access
   }
+ private:
+  bool reap();
 };
 
 // User edits are provisional until a successful test and explicit Save.
