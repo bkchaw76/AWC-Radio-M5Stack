@@ -407,18 +407,14 @@ void Manager::tick(bool wasPlaying) {
     }
   }
   if(page==Page::RemoteTest) {
-    if(!hasIP() || downSerial!=downEvent.load()) test.cancel();
+    const bool disconnected=!hasIP() || downSerial!=downEvent.load();
+    if(disconnected) test.cancel();
     const auto r=test.poll();
     if(r!=remote::Result::Running) {
+      // Probe::finish wipes the worker copy. Keep the editor's pair for retry.
       account.verified=r==remote::Result::Success;
-      if(!account.verified) {
-        // Discard provisional values. Only the existing saved pair may
-        // populate the menu on retry. Avoid NVS work under pressure.
-        account.reset();
-        if(r!=remote::Result::Memory) remote::Store::load(account.draft);
-      }
-      showRemote(account.verified?nullptr:remote::status(r));
-      cursor=account.verified?3:account.draft.valid()?2:0;
+      showRemote(account.verified?nullptr:disconnected?"Wi-Fi disconnected":remote::status(r));
+      cursor=account.verified?3:2;
     }
   }
   if(editing()) {
@@ -501,14 +497,14 @@ void Manager::choose() {
           account.verified=false;
           downSerial=downEvent.load();
           if(!account.draft.valid()) showRemote("Enter username and password");
-          else if(!hasIP()) {account.reset();showRemote("Connect Wi-Fi first");}
+          else if(!hasIP()) {showRemote("Connect Wi-Fi first");cursor=2;}
           else if(test.start(account.draft)) view(Page::RemoteTest);
-          else {account.reset();showRemote("Insufficient resources");}
+          else {showRemote("Insufficient resources");cursor=2;}
           break;
         case 3:
-          if(!account.verified) showRemote("Test connection before saving");
-          else if(remote::Store::save(account)) showRemote("Saved");
-          else {account.reset();showRemote("Save failed. Check storage");}
+          if(!account.verified) {showRemote("Test connection before saving");cursor=2;}
+          else if(remote::Store::save(account)) {account.saved();showRemote("Saved");}
+          else {showRemote("Save failed. Check storage");cursor=3;}
           break;
         case 4:view(Page::RemoteClear);break;
         default:back();break;
@@ -516,10 +512,10 @@ void Manager::choose() {
       break;
     case Page::RemoteClear:
       if(!cursor) showRemote();
-      else {
-        account.reset();
-        showRemote(remote::Store::clear()?"Credentials cleared":"Clear failed. Check storage");
-      }
+      else if(remote::Store::clear()) {
+        account.clearedSaved();
+        showRemote("Saved credentials cleared");
+      } else showRemote("Clear failed. Check storage");
       break;
     case Page::RemoteTest:back();break;
     case Page::List: {
@@ -685,7 +681,7 @@ void Manager::render() {
       f.line(0,account.draft.user[0]?"Username     Set":"Username     Empty");
       f.line(1,account.draft.secret[0]?"Password      Set":"Password      Empty");
       f.line(2,"Test Connection");
-      f.line(3,"Save");
+      f.line(3,account.verified?"Save":"Save    (verify first)");
       f.line(4,"Clear Credentials");
       f.line(5,"Back");
       break;

@@ -1,7 +1,7 @@
-name: AudioTools AAC 03.1.57 Remote Access Stage A
+name: AudioTools AAC 03.1.58 Remote Access Stage A
 on:
   push:
-    branches: [test/audiotools-aac-03157-remote-access]
+    branches: [test/audiotools-aac-03158-credential-retention]
   workflow_dispatch:
 permissions:
   actions: read
@@ -79,7 +79,7 @@ jobs:
           /tmp/wifi-probe
       - name: Validate manual TLS policy and trust anchor
         run: python scripts/check_remote.py
-      - name: Check remote credential editing, storage, privacy and worker retirement
+      - name: Check remote credential retention, retry, storage, privacy and worker retirement
         run: |
           g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/remote_access.cpp -o /tmp/remote_access
           /tmp/remote_access
@@ -152,11 +152,11 @@ jobs:
           cp "$boot_app" "$build/boot_app0.bin"
           python "$esptool" --chip esp32 image_info "$build/bootloader.bin"
           python "$esptool" --chip esp32 image_info "$build/firmware.bin"
-          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
+          python "$esptool" --chip esp32 merge_bin --flash_size 16MB --flash_mode keep --flash_freq keep -o "$build/AWC-Radio-Core2-03.1.58-Remote-Access-Stage-A-Full.bin" 0x1000 "$build/bootloader.bin" 0x8000 "$build/partitions.bin" 0xe000 "$build/boot_app0.bin" 0x10000 "$build/firmware.bin"
           python - <<'PY'
           from pathlib import Path
           p = Path('.pio/build/m5stack-core2')
-          data = (p / 'AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full.bin').read_bytes()
+          data = (p / 'AWC-Radio-Core2-03.1.58-Remote-Access-Stage-A-Full.bin').read_bytes()
           assert data[0x1000] == 0xe9 and data[0x10000] == 0xe9
           for offset, name in [(0x8000, 'partitions.bin'), (0xe000, 'boot_app0.bin'), (0x10000, 'firmware.bin')]:
               source = (p / name).read_bytes()
@@ -164,18 +164,18 @@ jobs:
           assert len(data) <= 16*1024*1024
           print('Merged image verified:', len(data), 'bytes; flash at 0x0')
           PY
-          (cd "$build" && sha256sum firmware.bin AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full.bin firmware.elf | tee SHA256SUMS.txt)
+          (cd "$build" && sha256sum firmware.bin AWC-Radio-Core2-03.1.58-Remote-Access-Stage-A-Full.bin firmware.elf | tee SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full
+          name: AWC-Radio-Core2-03.1.58-Remote-Access-Stage-A-Full
           include-hidden-files: true
           if-no-files-found: error
           path: |
-            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.57-Remote-Access-Stage-A-Full.bin
+            .pio/build/m5stack-core2/AWC-Radio-Core2-03.1.58-Remote-Access-Stage-A-Full.bin
             Inter-OFL.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: audiotools-aac-03.1.57-remote-access-stage-a
+          name: audiotools-aac-03.1.58-remote-access-stage-a
           include-hidden-files: true
           if-no-files-found: error
           path: |
@@ -209,7 +209,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: firmware-symbols-03.1.57
+          name: firmware-symbols-03.1.58
           include-hidden-files: true
           path: |
             .pio/build/**/*.map

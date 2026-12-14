@@ -16,6 +16,7 @@ enum {WIFI_IF_STA,WL_IDLE_STATUS,WL_NO_SSID_AVAIL,WL_CONNECT_FAILED};
 namespace remote {
 static Probe* active=nullptr;
 static unsigned reaped=0;
+static bool rejectStart=false;
 inline bool Probe::reap() {
   assert(active==this && !running() && !input.valid());
   ++reaped;
@@ -23,7 +24,7 @@ inline bool Probe::reap() {
   return true;
 }
 inline bool Probe::start(const Credentials& pair) {
-  if(active || state.load()!=Result::Idle) return false;
+  if(rejectStart || active || state.load()!=Result::Idle) return false;
   input=pair;stop=false;stations=0;state=Result::Running;
   active=this;
   return true;
@@ -57,10 +58,11 @@ struct Station {
 struct Device {
   struct {
     enum { TOUCH_MAX_POINTS=5 };
-    struct Point {unsigned id;int x,y;bool isPressed() const {return false;}};
-    unsigned getCount() const {return 0;}
-    Point getTouchPointRaw(unsigned) const {return Point{};}
-    Point getDetail(unsigned) const {return Point{};}
+    struct Point {unsigned id;int x,y;bool down;bool isPressed() const {return down;}};
+    Point point{};
+    unsigned getCount() const {return point.down?1:0;}
+    Point getTouchPointRaw(unsigned) const {return point;}
+    Point getDetail(unsigned) const {return point;}
   } Touch;
 } static M5;
 namespace radioWifi {

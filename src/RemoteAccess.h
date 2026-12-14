@@ -54,6 +54,7 @@ struct Editor {
   Credentials draft{};
   char field[65]={};
   bool user=false,verified=false;
+  bool userEdited=false,secretEdited=false;
   void edit(bool username) {
     user=username;
     memcpy(field,user?draft.user:draft.secret,sizeof(field));
@@ -62,12 +63,23 @@ struct Editor {
   bool accept() {
     if(!Credentials::validField(field,user)) return false;
     auto dest=user?draft.user:draft.secret;
-    if(strcmp(dest,field)) verified=false;
+    if(strcmp(dest,field)) {
+      verified=false;
+      if(user) userEdited=true;
+      else secretEdited=true;
+    }
     memcpy(dest,field,sizeof(field));
     discard();
     return true;
   }
-  void reset() {draft.clear();discard();user=verified=false;}
+  void saved() {userEdited=secretEdited=false;}
+  void clearedSaved() {
+    // Clear only fields inherited from NVS. Unsaved edits belong to this screen.
+    if(!userEdited) radioWifi::wipe(draft.user,sizeof(draft.user));
+    if(!secretEdited) radioWifi::wipe(draft.secret,sizeof(draft.secret));
+    verified=false;
+  }
+  void reset() {draft.clear();discard();user=verified=userEdited=secretEdited=false;}
 };
 
 inline const char* status(Result r) {

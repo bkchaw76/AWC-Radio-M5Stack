@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #if !defined(CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST) || !CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST
-#error "03.1.57 requires the verified custom Bluedroid SDK"
+#error "03.1.58 requires the verified custom Bluedroid SDK"
 #endif
 #include <atomic>
 #include <new>
@@ -1149,7 +1149,7 @@ void releaseRadio(bool play){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.57 - AAC-LC 128kbps - Remote Access Stage A");
+ Serial.println("AudioTools AAC 03.1.58 - AAC-LC 128kbps - Remote Access Stage A");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
