@@ -6,7 +6,10 @@ app = (src/'main.cpp').read_text()
 pump = (src/'wg/Manager.cpp').read_text()
 ui = (src/'SetupPanel.h').read_text()
 cfg = Path('platformio.ini').read_text()
-assert 'a2dpPtr->begin(' not in app and 'startBluetooth(' not in app
+# WG.04 supersedes mandatory speaker-only with opt-in, deferred startup.
+bt = (src/'BtManager.h').read_text()
+assert 'a2dpPtr->begin(' not in app and bt.count('a2dpPtr->begin(')==1
+assert 'p.saved.enabled || p.erase.valid()' in bt and 'cfg.auto_reconnect=false' in bt
 assert 'p.putUChar("audioOutput"' not in app and 'savedOutput=PlaybackOutput::Speaker' in app
 assert 'NET_CAP=262144;' in app and 'RECOVERY_PREFILL=32768;' in app
 assert 'speakerConfig.task_pinned_core=1;' in app
@@ -56,4 +59,4 @@ assert 'wifiBackoff.take()' in wifi and 'recovery.take()' in pump
 assert 'clockReady(time(nullptr))' in pump and 'valid-clock-skip' in pump
 assert 'NVS_READONLY' in (src/'wg/Settings.h').read_text()
 assert 'NVS_READWRITE' not in (src/'wg/Settings.h').read_text()
-print("PASS speaker-only, split socket binding, B Apply and preference persistence, read-only WG.01 profile and public continuity guards")
+print("PASS speaker-first, split socket binding, B Apply and preference persistence, read-only WG.01 profile and public continuity guards")

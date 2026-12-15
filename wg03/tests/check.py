@@ -16,6 +16,8 @@ assert 'getReplyHeader("icy-metaint")' in app
 assert 'directIcy=internet && singaporeMetadata' in app
 assert 'wg02::direct(stationNames[currentStation])' in app
 assert 'a2dpPtr->begin(' not in app
+assert 'savedOutput=PlaybackOutput::Speaker;' in app
+assert 'radioBt::service(' in app and 'radioBt::connected()' in view
 assert 'uint8_t chunk[384]' in app and 'speakerConfig.task_pinned_core=1;' in app
 assert 'WireGuard (on)' in policy and 'WireGuard (off)' in policy
 assert 'wgEnabled==lastEnabled' in source('SetupPanel.h') and 'artwork==wasArtwork' in source('SetupPanel.h')

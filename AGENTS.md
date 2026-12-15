@@ -165,3 +165,26 @@ reject stale IDs and credits, preserve the existing AWM2/AWR1/AWA1 path,
 GTA schedules, logo fallback and SD format. Keep Bluetooth disabled.
 Check LAN and hotspot cache hit/miss, stale packets, pressure and steady
 speaker, heap and tunnel counters on hardware. See wg03/README.md.
+
+## WG.04 Bluetooth integration
+
+The WG.03.1 tag preserves 61925058ce2fd70f4c898b6038f42f4483246ee6
+and run 49556451263. Keep companion server 8cdd25dbb368453d551e00155205efa40c23d3d1.
+Only this experiment supersedes speaker-only startup restrictions. Retain
+speaker-first boot, direct public audio, the WG.03.1 token-scoped artwork
+extension, the existing WG routing, buffers, recovery, SDK and modem sleep.
+Do not restore .56's fixed receiver name or reboot on receiver loss.
+
+One manager owns inquiry, outbound connection and NVS awc-bt/devices.
+The pinned library's automatic inquiry and heartbeat reconnect paths must
+stay suppressed. Keep its media pump, nonblocking TX callback, shared PCM
+lease and generation gate. Do not release BLE or deinitialize the controller.
+The one-shot startup worker checks default controller initialization before
+Arduino's unbounded idle wait. Existing stack sizes and priorities are retained.
+Never reallocate the speaker's live ring in AudioTools begin. Pair and
+forget by address only. Do not connect before GAP reports inquiry stopped.
+Use the existing PSRAM-first libbt.a from run 49147115518, without rebuilding.
+Check memory, timing, both routes and devices per wg04/README.md.
+WG.03.1 device reference was 145–150 KB free internal, largest block 110580,
+HTTP/WG/UI margins 1272/4496/1384 bytes. These are not WG.04 results.
+Hardware stability requires physical validation. No WG.05 or server changes.

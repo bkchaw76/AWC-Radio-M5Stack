@@ -8,6 +8,7 @@
 #include "SingaporeMetadata.h"
 #include "AlbumArtwork.h"
 #include "wg/SongHint.h"
+#include "BtMenu.h"
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -117,6 +118,7 @@ struct View {
   char artist[512] = {};
   bool hasMetadata = false;
   bool positionedText = false;
+  unsigned btIcon=0;
   uint32_t lastSingaporeLog = 0;
   bool visible = false;
   char paintedTitle[sizeof(title)] = {};
@@ -493,6 +495,25 @@ void drawArtwork(View& view, StationLogo* stationLogo, M5Canvas* album) {
   }
 }
 
+// The status glyph occupies only the unused strip above the metadata.
+void bluetoothIcon(View& v,const NowPlayingRequest& request,bool full){
+  const unsigned state=radioBt::connected()?2u:radioBt::enabled()?1u:0u;
+  if(!full && state==v.btIcon)return;
+  v.btIcon=state;
+  const auto& colors=displayTheme::colors();
+  v.frame.fillRect(290,3,20,22,colors.bg);
+  if(state){
+    const auto ink=state==2?colors.accent:colors.secondary;
+    v.frame.drawLine(299,5,299,22,ink);
+    v.frame.drawLine(299,5,305,10,ink);
+    v.frame.drawLine(305,10,294,19,ink);
+    v.frame.drawLine(294,8,305,17,ink);
+    v.frame.drawLine(305,17,299,22,ink);
+    if(state==2)v.frame.fillCircle(308,6,1,ink);
+  }
+  if(!full)pushRegion(v,request,290,3,20,22);
+}
+
 void render(View& view, const NowPlayingRequest& request, const char* stationName,
             StationLogo* logo, M5Canvas* album) {
   if (!request.current()) return;
@@ -500,6 +521,7 @@ void render(View& view, const NowPlayingRequest& request, const char* stationNam
   drawArtwork(view, logo, album);
   drawMetadata(view, stationName);
   drawSpectrum(view);
+  bluetoothIcon(view,request,true);
   pushRegion(view, request, 0, 0, screenWidth, screenHeight);
 }
 
@@ -1039,6 +1061,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   if (redraw) {
     render(*view, request, stationName, logo, albumImage);
   } else {
+    bluetoothIcon(*view,request,false);
 #if AWC_UDP_METADATA
     if (metadataChanged && request.current()) {
       repaintMetadata(*view, request);

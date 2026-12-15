@@ -190,10 +190,7 @@ static BoundedWiFiClient* httpClientPtr=nullptr;
 static uint32_t recoveries=0;
 static uint32_t pcmOutputUs=0;
 static uint32_t decodeUs=0,decodeCalls=0,decodeAccepted=0,decodeMaxUs=0;
-static uint32_t btLosses=0,btDownSince=0,maxCopyMs=0,microStalls=0;
-static bool btConnectedThisBoot=false;
-static radioWifi::RecoveryTimer recoveryTimer;
-static constexpr uint32_t BT_RECONNECT_TIMEOUT_MS=60000;
+static uint32_t btLosses=0,maxCopyMs=0,microStalls=0;
 static constexpr uint32_t DEAD_SOCKET_DEBOUNCE_MS=500;
 static uint32_t deadSocketSinceMs=0;
 static bool deadSocketPending=false;
@@ -478,7 +475,10 @@ static void stationDisplayTask(void*){
      // Manager owns the LCD. Keep hidden metadata service until drained.
    }else if(showingSetup && request.current()){
      const auto choice=setupChoice.load();
-     if(setupDetails.load() && setupUi::info(choice)){
+     const auto* bluetooth=radioBt::screen();
+     if(bluetooth && bluetooth->open){
+       panel.devices(*bluetooth);
+     }else if(setupDetails.load() && setupUi::info(choice)){
        panel.show(choice,volumeOverlay);
      }else{
        const auto status=setupStatus.load();
@@ -488,7 +488,7 @@ static void stationDisplayTask(void*){
 #if AWC_UDP_ARTWORK
        art=artworkEnabled.load();
 #endif
-       panel.menu(choice,static_cast<SetupItem>(playbackOutput.load()),art,error,volumeOverlay);
+       panel.menu(choice,static_cast<SetupItem>(playbackOutput.load()),art,error,volumeOverlay,bluetooth);
      }
      pageRepainted=!setupWasVisible || shownRevision!=revision;
      setupWasVisible=true;
@@ -596,6 +596,16 @@ static void serviceVolume(){
  touchTrace.sample(now,radioButtons);
  saveVolumeIfIdle(now,radioButtons.BtnA.isPressed() || radioButtons.BtnC.isPressed());
  saveThemeIfIdle(now,radioButtons.BtnB.isPressed());
+ if(radioBt::visible()){
+   const bool back=radioButtons.BtnB.wasHold();
+   const bool a=radioButtons.BtnA.wasClicked(),c=radioButtons.BtnC.wasClicked(),b=radioButtons.BtnB.wasClicked();
+   if(back || a || c || b){
+     touchTrace.action("btMenu");
+     radioBt::input(a,c,b,back);
+     refreshSetup();
+   }
+   return;
+ }
  if(radioButtons.BtnB.wasHold()){
    setupDetails.store(false);
    if(setupPage.load()){
@@ -619,7 +629,7 @@ static void serviceVolume(){
      const bool back=radioButtons.BtnA.wasClicked();
      touchTrace.action(setupDetails.load()?(back?"page-":"page+"):(back?"menu-":"menu+"));
      auto choice=setupUi::step(setupChoice.load(),back,setupDetails.load());
-     while(choice==SetupItem::Bluetooth || (!logoWorker && setupUi::info(choice) && choice!=SetupItem::Network))
+     while(!logoWorker && (choice==SetupItem::Bluetooth || (setupUi::info(choice) && choice!=SetupItem::Network)))
        choice=setupUi::step(choice,back,false);
      setupChoice.store(choice);
      setupStatus.store(SetupStatus::None);
@@ -675,9 +685,14 @@ static void serviceVolume(){
        return;
      }
 #endif
-     // Speaker-only experiment. Neither output row can start Classic BT
-     // or change the production radio's saved selection.
-     touchTrace.action("speakerOnly");
+     if(selected==SetupItem::Bluetooth){
+       touchTrace.action("btOpen");
+       if(!radioBt::open())setupStatus.store(SetupStatus::StartFailed);
+     }else if(selected==SetupItem::Speaker){
+       touchTrace.action("speaker");
+       radioBt::disable();
+     }
+     refreshSetup();
    }
    return;
  }
@@ -730,7 +745,7 @@ void awcStatusAddress(const uint8_t* address){
 }
 setupUi::RadioLink setupUi::cachedLink(){
  RadioLink result{};
- result.enabled=esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_ENABLED;
+ result.enabled=radioBt::enabled();
  portENTER_CRITICAL(&mediaMux);
  result.peer=statusPeer;
  result.connected=media.connected;
@@ -1114,11 +1129,14 @@ static void logBluetoothStacks(uint32_t now,const MediaSnapshot& link){
                btStackMinimum("BTU_TASK"),btStackMinimum("hciT"),btStackMinimum("BtAppT"));
 }
 
+#include "BtManager.h"
+
 static void pausePcm(){
  audio_tools::awc_pacing.interrupt();
  audio_tools::awc_pcm_pause();
  audio_tools::awc_pcm_discard_ring();
- a2dpPtr->clear();
+ if(bluetoothStarted)a2dpPtr->clear();
+ else audio_tools::a2dp_buffer.clear(); // TX config is private to the startup worker
  observePcmCut();
  uiStableSince=0;
 }
@@ -1131,7 +1149,7 @@ static void resumePcm(){
  }
 }
 static bool switchOutput(PlaybackOutput next){
- if(next!=PlaybackOutput::Speaker)return false;
+ if(next==PlaybackOutput::Bluetooth && !bluetoothStarted)return false;
  const auto current=playbackOutput.load();
  if(next==current && (next==PlaybackOutput::Speaker?speakerPcm.active():bluetoothStarted))
    return true;
@@ -1142,15 +1160,16 @@ static bool switchOutput(PlaybackOutput next){
      resumePcm();
      return false;
    }
+ }else{
+   speakerPcm.end();
+   a2dpPtr->setVolume(volumePercent/100.0f);
  }
  playbackOutput.store(next);
- // Intentional output changes never count as Bluetooth outages.
- btWasConnected=false;
- btConnectedThisBoot=false;
- recoveryTimer.deferred=false;
- btDownSince=0;
+ btWasConnected=next==PlaybackOutput::Bluetooth;
  uiStableSince=0;
- netWanted=!wifiHold.load() && !parked && (next==PlaybackOutput::Speaker || a2dpPtr->isConnected());
+ netWanted=!wifiHold.load() && !parked;
+ if(radioBt::rt && bluetoothStarted)
+   radioBt::rt->record(btWasConnected?"bt-output":"speaker-output");
  resumePcm();
  Serial.printf("[OUTPUT] %s\n",outputName(next));
  return true;
@@ -1197,7 +1216,7 @@ void releaseRadio(bool play){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC WG.03.1 - WireGuard radio / Internal Speaker");
+ Serial.println("AudioTools AAC WG.04 - WireGuard radio / A2DP + Internal Speaker");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1220,7 +1239,7 @@ void setup(){
  Serial.printf("[TOUCH] enabled=%d\n",(int)M5.Touch.isEnabled());
  Preferences p;
  p.begin("awc-radio",true);
- savedOutput=PlaybackOutput::Speaker; // Leave the radio's saved output untouched.
+ savedOutput=PlaybackOutput::Speaker; // Start here until the selected receiver enters STARTED.
  volumePercent=volumeUi::restoredLevel(p.getUChar(volumeKey,volumeUi::maxLevel));
  volumePreference.saved=volumePercent;
  themePreference.restore(p.getUChar(themeKey,0));
@@ -1230,6 +1249,7 @@ void setup(){
  artworkEnabled.store(p.getBool("albumArtwork",false));
 #endif
  p.end();
+ radioBt::init();
  wg02::begin();
  void* memory=radioWifi::external(sizeof(radioWifi::Manager));
  if(!memory){
@@ -1360,29 +1380,31 @@ void loop(){
  }
  if(wifiLost.load() && !wifiHold.load()){
    if(WiFi.status()==WL_CONNECTED)wifiLost=false;
-   else wifiMenu->recover();
+   else {
+      if(radioBt::rt && radioBt::enabled())++radioBt::rt->wifiInterruptions;
+      wifiMenu->recover();
+    }
  }
  touchTrace.finishPoll();
  const auto link=sampleMedia();
+ const bool started=mediaStarted(link,link.connectionGeneration);
+ const bool useReceiver=radioBt::service(millis(),!wifiHold.load() && !wifiMenu->visible() && !wifiLost.load(),link.connected,started);
+ if(radioBt::rt)btLosses=radioBt::rt->policy.losses;
+ // Only the decoder loop can revoke the PCM lease. Keep the HTTP producer,
+ // positioned AAC session and current station alive over output changes.
+ const auto desired=useReceiver?PlaybackOutput::Bluetooth:PlaybackOutput::Speaker;
+ static uint32_t retrySpeaker=0;
+ if(desired!=playbackOutput.load() && (!retrySpeaker || int32_t(millis()-retrySpeaker)>=0)){
+   if(!switchOutput(desired)){
+     retrySpeaker=millis()+2000;
+     setupStatus.store(SetupStatus::StartFailed);
+   }else retrySpeaker=0;
+ }
  const bool usingBluetooth=playbackOutput.load()==PlaybackOutput::Bluetooth;
  const bool btConnected=bluetoothStarted && link.connected;
- if(usingBluetooth && btConnected!=btWasConnected){
-   btWasConnected=btConnected;
-   Serial.printf("[A2DP] %s\n",btConnected?"Reconnected":"Disconnected");
-   if(!btConnected){
-     ++btLosses;btDownSince=millis();
-     netWanted=false;
-     pausePcm();
-   }else{
-     netWanted=!wifiHold.load() && !parked;
-     resumePcm();
-   }
- }
- // No Bluetooth startup or Bluetooth outage reboot in this speaker-only build.
- const bool outputReady=usingBluetooth?btConnected:speakerPcm.active();
- // A2DP transport can start with an empty PCM ring. Leave netWanted tied
- // to the connection so HTTP can fill the AAC ring while media starts.
- const bool decodeReady=usingBluetooth?btConnected && mediaStarted(link,link.connectionGeneration):outputReady;
+ const bool outputReady=usingBluetooth?btConnected && useReceiver:speakerPcm.active();
+ // Keep speaker playback and HTTP active while the receiver negotiates media.
+ const bool decodeReady=outputReady && (!usingBluetooth || mediaStarted(link,link.connectionGeneration));
  const bool hasBoundary=boundary.load(std::memory_order_acquire);
  const bool discardEndedSession=stationPcmPaused || stationBoundary.load() || !decodeReady;
  if(hasBoundary && (discardEndedSession || nt.load()==boundaryAt.load())){
@@ -1492,6 +1514,7 @@ void loop(){
                  wg.rejected,wg.rejectedFin,wg.refused,wg.stale,wg.txFull,wg.rxFull,wg.inputFail,wg.sendFail,
                  wg.rxBusy,wg.rxPeak,wg.txPeak,wg.pumpGap,wg.opened,wg.closed,wg.udpPressure);
    if(usingBluetooth && playing)logBluetoothStacks(now,mediaNow);
+   radioBt::diagnostics(report);
    report.printf("[REPORT] prev=%u span_ms=%u fill=%u/%u fmt_us=%u send_max_us=%u errors=%u\n",
      (unsigned)report.started,(unsigned)report.duration,(unsigned)report.startFill,(unsigned)report.endFill,
      (unsigned)report.formatUs,(unsigned)report.maxSendUs,(unsigned)report.errors);
@@ -1505,7 +1528,7 @@ void loop(){
    pacing.endLog(usingBluetooth?cost/1000:0);
    report.publish(now,reportFill,cost);
  }else{
-   touchTrace.publish(report);
+   if(!radioBt::event(report))touchTrace.publish(report);
  }
  report.grant();
  delay(outputReady?1:20);

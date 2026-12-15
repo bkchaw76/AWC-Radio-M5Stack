@@ -1,0 +1,383 @@
+#pragma once
+// Implementation included once by main.cpp after the .56 PCM/media hooks.
+// The decoder loop owns policy, NVS and output changes. BtAppT and BTC
+// publish bounded events only. No new persistent task or audio buffer.
+#include "BtMenu.h"
+#include <esp_gap_bt_api.h>
+#include <esp_bt_main.h>
+#include <esp_wifi.h>
+
+namespace radioBt {
+struct Signals {
+  Address expected,removing;
+  bool closing=false,linked=false,ended=false,authFailed=false;
+  int removed=0;
+  Device named;
+};
+struct Event {
+  const char* reason=nullptr;
+  unsigned heap=0,block=0,low=0,ps=0,ms=0;
+};
+struct Runtime {
+  Policy policy;
+  Menu menu;
+  Screen front,copy,previous;
+  std::atomic_flag gate=ATOMIC_FLAG_INIT;
+  std::atomic<bool> shown{false},profile{false},accepting{false};
+  std::atomic<int> startup{0};
+  std::atomic<unsigned> write{0},read{0},overflow{0};
+  Finding found[20]{};
+  std::atomic<bool> stopped{false};
+  bool changed=true,initialized=false,storageError=false,readName=false;
+  uint32_t opened=0,published=0,initAfter=0;
+  unsigned errors=0,coex=0,initStack=0,wifiInterruptions=0;
+  uint32_t lastCheck=0;
+  bool room=true;
+  Event history[12];
+  unsigned head=0,tail=0;
+  void record(const char* why){
+    auto& e=history[head++%12];
+    const auto caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    e.reason=why;e.ms=millis();
+    e.heap=heap_caps_get_free_size(caps);
+    e.block=heap_caps_get_largest_free_block(caps);
+    e.low=heap_caps_get_minimum_free_size(caps);
+    e.ps=heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    if(head-tail>12)++tail;
+    changed=true;
+  }
+};
+static Runtime* rt=nullptr;
+static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
+static Signals sig;
+static std::atomic<bool> online{false};
+bool connected(){return online.load();}
+bool enabled(){return rt && rt->shown.load();}
+bool visible(){return rt && rt->menu.page!=Menu::Closed;}
+bool open(){if(!rt)return false;rt->menu.open();rt->changed=true;return true;}
+void input(bool a,bool c,bool b,bool leave){
+  if(!rt)return;
+  if(leave)rt->menu.leave(rt->policy);
+  else rt->menu.input(rt->policy,a,c,b);
+  rt->changed=true;
+}
+void disable(){if(rt){rt->policy.power(false);rt->changed=true;}}
+void init(){
+  if(rt)return;
+  auto* mem=radioWifi::external(sizeof(Runtime));
+  if(!mem)return;
+  rt=new(mem) Runtime{};
+  auto& p=rt->policy;
+  Preferences n;
+  if(n.begin("awc-bt",true)){
+    if(n.getBytesLength("devices")!=sizeof(Store) ||
+       n.getBytes("devices",&p.saved,sizeof(Store))!=sizeof(Store) || !p.saved.valid()){
+      p.saved=Store{};p.notice="Saved data invalid";
+    }
+    n.end();
+  }else if(n.begin("connected_bda",true)){
+    // Read-only .56 migration. Never infer a name, power on, or modify
+    // the old namespace. A successful connection can supply its real name.
+    Device d;
+    if(n.getBytesLength("src_bda")==6 && n.getBytes("src_bda",d.id.bytes,6)==6 && d.id.valid())
+      p.saved.remember(d);
+    n.end();
+  }
+  p.restore();rt->shown=p.saved.enabled!=0;
+}
+static void save(){
+  auto& p=rt->policy;
+  if(!p.dirty)return;
+  Preferences n;
+  bool ok=n.begin("awc-bt",false);
+  if(ok){ok=n.putBytes("devices",&p.saved,sizeof(Store))==sizeof(Store);n.end();}
+  p.dirty=false;
+  rt->storageError=!ok;
+  rt->changed=true;
+}
+Screen& painted(){return rt->previous;}
+const Screen* screen(){
+  if(!rt)return nullptr;
+  if(!rt->gate.test_and_set(std::memory_order_acquire)){
+    rt->copy=rt->front;
+    rt->gate.clear(std::memory_order_release);
+  }
+  return &rt->copy;
+}
+static void publish(uint32_t now,bool live){
+  auto& r=*rt;
+  if(!r.changed && now-r.published<500)return;
+  if(r.gate.test_and_set(std::memory_order_acquire))return;
+  r.menu.draw(r.policy,r.front,now,live,r.startup==1);
+  if(r.storageError)copyText(r.front.heading,sizeof(r.front.heading),"NVS save failed");
+  r.gate.clear(std::memory_order_release);
+  r.published=now;r.changed=false;
+}
+static bool requested(Address id){
+  portENTER_CRITICAL(&lock);
+  const bool ok=sig.expected==id && !sig.closing;
+  portEXIT_CRITICAL(&lock);
+  return ok;
+}
+static void inquiry(esp_bt_gap_cb_param_t* data){
+  if(!rt->accepting.load())return;
+  const auto& result=data->disc_res;
+  const unsigned n=rt->write.load();
+  if(n-rt->read.load()>=20){++rt->overflow;return;}
+  auto& f=rt->found[n%20];f=Finding{};
+  f.device.id=address(result.bda);
+  for(int i=0;i<result.num_prop;++i){
+    const auto& p=result.prop[i];
+    if(!p.val || p.len<=0)continue;
+    auto bytes=static_cast<const uint8_t*>(p.val);
+    if(p.type==ESP_BT_GAP_DEV_PROP_COD && p.len>=4){
+      uint32_t c;memcpy(&c,bytes,sizeof(c));f.cod(c);
+    }else if(p.type==ESP_BT_GAP_DEV_PROP_BDNAME)f.device.rename(bytes,p.len);
+    else if(p.type==ESP_BT_GAP_DEV_PROP_EIR)f.eir(bytes,p.len);
+  }
+  rt->write.store(n+1);
+}
+static void nameFromPeer(const uint8_t* bda,const uint8_t* text,size_t size,bool success){
+  Device d;d.id=address(bda);
+  if(success)d.rename(text,size);
+  portENTER_CRITICAL(&lock);
+  if(sig.expected==d.id && !sig.closing){
+    if(!success)sig.authFailed=true;
+    else if(*d.name)sig.named=d;
+  }
+  portEXIT_CRITICAL(&lock);
+}
+} // namespace radioBt
+
+// Called on BTC. Keep the library's SSP/PIN handler for our chosen peer only.
+bool awcGap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* data){
+  using namespace radioBt;
+  switch(event){
+    case ESP_BT_GAP_DISC_RES_EVT:inquiry(data);return true;
+    case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
+      if(data->disc_st_chg.state==ESP_BT_GAP_DISCOVERY_STOPPED){
+        rt->accepting=false;rt->stopped=true;
+      }
+      return true;
+    case ESP_BT_GAP_PIN_REQ_EVT:return !requested(address(data->pin_req.bda));
+    case ESP_BT_GAP_CFM_REQ_EVT:return !requested(address(data->cfm_req.bda));
+    case ESP_BT_GAP_AUTH_CMPL_EVT:
+      nameFromPeer(data->auth_cmpl.bda,data->auth_cmpl.device_name,sizeof(data->auth_cmpl.device_name),
+                   data->auth_cmpl.stat==ESP_BT_STATUS_SUCCESS);
+      return true;
+    case ESP_BT_GAP_READ_REMOTE_NAME_EVT:
+      if(data->read_rmt_name.stat==ESP_BT_STATUS_SUCCESS)
+        nameFromPeer(data->read_rmt_name.bda,data->read_rmt_name.rmt_name,sizeof(data->read_rmt_name.rmt_name),true);
+      return true;
+    case ESP_BT_GAP_REMOVE_BOND_DEV_COMPLETE_EVT:
+      portENTER_CRITICAL(&radioBt::lock);
+      if(sig.removing==address(data->remove_bond_dev_cmpl.bda))
+        sig.removed=data->remove_bond_dev_cmpl.status==ESP_BT_STATUS_SUCCESS?1:-1;
+      portEXIT_CRITICAL(&radioBt::lock);
+      return true;
+    default:return false;
+  }
+}
+
+// Serialize user callbacks on BtAppT with the existing connection-generation gate.
+bool awcLink(uint16_t event,esp_a2d_cb_param_t* data){
+  using namespace radioBt;
+  if(event==ESP_A2D_PROF_STATE_EVT){
+    rt->profile=data->a2d_prof_stat.init_state==ESP_A2D_INIT_SUCCESS;
+    return false;
+  }
+  if(event==ESP_A2D_AUDIO_STATE_EVT)return requested(address(data->audio_stat.remote_bda));
+  if(event!=ESP_A2D_CONNECTION_STATE_EVT)return true;
+  const auto id=address(data->conn_stat.remote_bda);
+  const auto state=data->conn_stat.state;
+  portENTER_CRITICAL(&radioBt::lock);
+  const bool ours=sig.expected==id && id.valid();
+  const bool accept=ours && (!sig.closing || state==ESP_A2D_CONNECTION_STATE_DISCONNECTED);
+  if(ours && state==ESP_A2D_CONNECTION_STATE_DISCONNECTED){
+    sig.ended=true;sig.expected={};sig.linked=false;
+  }else if(accept && state==ESP_A2D_CONNECTION_STATE_CONNECTED)sig.linked=true;
+  portEXIT_CRITICAL(&radioBt::lock);
+  if(!accept && state==ESP_A2D_CONNECTION_STATE_CONNECTED)
+    esp_a2d_source_disconnect(data->conn_stat.remote_bda);
+  return accept;
+}
+
+namespace radioBt {
+static void launch(void*){
+  auto cfg=a2dpPtr->defaultConfig(TX_MODE);
+  cfg.name="AWC Core2";
+  cfg.wait_for_connection=false;
+  cfg.auto_reconnect=false;
+  cfg.tx_write_timeout_ms=1000;
+  cfg.delay_ms=0;
+  // Arduino 2.0.17 btStart spins in IDLE on a failed controller init.
+  // Check the identical default controller config before it gets there.
+  esp_bt_controller_config_t controller=BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+  wifi_ps_type_t power=WIFI_PS_MIN_MODEM;
+  bool ok=esp_wifi_get_ps(&power)==ESP_OK && power!=WIFI_PS_NONE &&
+          esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_IDLE &&
+          esp_bt_controller_init(&controller)==ESP_OK &&
+          esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_INITED;
+  if(ok){
+    audio_tools::awc_a2dp_connection_observer=onA2dpConnectionState;
+    a2dpPtr->source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
+    ok=a2dpPtr->begin(cfg) && esp_bluedroid_get_status()==ESP_BLUEDROID_STATUS_ENABLED;
+  }
+  rt->initStack=unsigned(uxTaskGetStackHighWaterMark(nullptr));
+  rt->startup.store(ok?2:-1);
+  vTaskDelete(nullptr);
+}
+static void start(uint32_t now,bool allow){
+  auto& r=*rt;
+  auto& p=r.policy;
+  if(!r.startup && (p.saved.enabled || p.erase.valid()) && allow &&
+     (!r.initAfter || int32_t(now-r.initAfter)>=0)){
+    r.initAfter=now+5000;
+    wifi_ps_type_t ps=WIFI_PS_MIN_MODEM;
+    if(esp_wifi_get_ps(&ps)!=ESP_OK || ps==WIFI_PS_NONE){
+      ++r.coex;p.notice="Wi-Fi sleep required";r.changed=true;return;
+    }
+    const auto caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    if(heap_caps_get_free_size(caps)<56*1024 || heap_caps_get_largest_free_block(caps)<20*1024){
+      p.notice="Low memory";r.changed=true;return;
+    }
+    r.record("init-before");
+    r.startup=1;r.opened=now;
+    if(xTaskCreatePinnedToCore(launch,"awc-bt-init",4096,nullptr,1,nullptr,1)!=pdPASS)
+      r.startup=-1;
+  }
+  if(!r.initialized && r.startup==2 && r.profile){
+    r.initialized=true;bluetoothStarted=true;
+    r.record("init-after");
+  }
+  if(!r.initialized && r.startup && (r.startup<0 || now-r.opened>=15000)){
+    if(r.startup!=-2){r.startup=-2;r.record("init-failed");++r.errors;}
+    p.notice="Bluetooth unavailable";
+    p.pendingScan=false;
+  }
+}
+static void removeBond(Policy& p){
+  esp_bd_addr_t bonds[16];
+  int count=esp_bt_gap_get_bond_device_num();
+  if(count<0 || count>16 || (count && esp_bt_gap_get_bond_device_list(&count,bonds)!=ESP_OK)){
+    p.removed(false);return;
+  }
+  for(int i=0;i<count;++i)if(address(bonds[i])==p.erase){
+    portENTER_CRITICAL(&lock);
+    sig.removing=p.erase;sig.removed=0;
+    portEXIT_CRITICAL(&lock);
+    if(esp_bt_gap_remove_bond_device(bonds[i])!=ESP_OK)p.removed(false);
+    return;
+  }
+  p.removed(true); // record can outlive a bond erased by the stack
+}
+static void advance(Policy& p,uint32_t now){
+  auto& r=*rt;
+  for(unsigned i=0;i<20 && r.read.load()!=r.write.load();++i){
+    const unsigned n=r.read.load();
+    if(p.phase==Phase::Searching && p.list.add(r.found[n%20],p.saved.count))r.changed=true;
+    r.read=n+1;
+  }
+  if(r.stopped.exchange(false) && p.scanning()){p.stopped();r.record("scan-done");}
+  Signals e;
+  portENTER_CRITICAL(&lock);
+  e=sig;sig.ended=sig.authFailed=false;sig.named={};sig.removed=0;
+  portEXIT_CRITICAL(&lock);
+  if(e.removed){p.removed(e.removed>0);r.record(e.removed>0?"forgot":"forget-failed");}
+  if(e.named.id.valid() && e.named.id==p.current.id){
+    p.current=e.named;
+    if(p.target.id==e.named.id)p.target=e.named;
+    const int i=p.list.find(e.named.id);
+    if(i>=0)p.list.rows[i]=e.named;
+    if(p.active())p.dirty=p.saved.remember(e.named) || p.dirty;
+    awcStatusName(e.named.id.bytes,e.named.name);r.changed=true;
+  }
+  if(e.authFailed && p.phase==Phase::Dialing && p.desired()){
+    p.failure(now,"Pairing failed");p.target={};r.record("auth-failed");
+  }
+  if(e.ended){p.gone(now);r.record("down");}
+  else if(e.linked && p.phase==Phase::Dialing && p.desired()){
+    p.linked(now);
+    awcStatusName(p.current.id.bytes,p.current.name);
+    r.readName=true;r.record("connected");
+  }
+}
+static void perform(Policy& p,Op op,uint32_t now){
+  auto& r=*rt;
+  switch(op){
+    case Op::Scan:
+      r.stopped=false;r.accepting=true;r.record("scan");
+      if(esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY,6,0)!=ESP_OK){
+        r.accepting=false;p.stopped();p.notice="Scan failed";++r.errors;
+      }
+      break;
+    case Op::Cancel:
+      r.accepting=false;
+      if(esp_bt_gap_cancel_discovery()!=ESP_OK)++r.errors;
+      r.changed=true;break;
+    case Op::Connect:
+      portENTER_CRITICAL(&lock);
+      sig.expected=p.current.id;sig.closing=sig.linked=sig.ended=false;
+      portEXIT_CRITICAL(&lock);
+      r.record("dial");
+      if(esp_a2d_source_connect(p.current.id.bytes)!=ESP_OK){
+        portENTER_CRITICAL(&lock);sig.expected={};portEXIT_CRITICAL(&lock);
+        p.gone(now);++r.errors;
+      }
+      break;
+    case Op::Disconnect:
+      portENTER_CRITICAL(&lock);sig.closing=true;portEXIT_CRITICAL(&lock);
+      if(esp_a2d_source_disconnect(p.current.id.bytes)!=ESP_OK)++r.errors;
+      r.record("closing");break;
+    case Op::Remove:removeBond(p);r.changed=true;break;
+    case Op::None:break;
+  }
+}
+static bool service(uint32_t now,bool allow,bool live,bool started){
+  if(!rt)return false;
+  auto& r=*rt;
+  auto& p=r.policy;
+  if(!r.changed && !r.startup && !p.saved.enabled && !p.erase.valid())return false; // no idle polling
+  r.shown=p.saved.enabled!=0;
+  start(now,allow);
+  if(r.initialized){
+    advance(p,now);
+    // No heap walks while connected or playing normally.
+    if((p.pendingScan || p.scanning() || (p.phase==Phase::Idle && p.target.id.valid())) &&
+       (!r.lastCheck || now-r.lastCheck>=250)){
+      const auto caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+      r.room=heap_caps_get_free_size(caps)>=16384 && heap_caps_get_largest_free_block(caps)>=4096;
+      r.lastCheck=now;
+    }
+    const bool room=r.room;
+    if(p.pendingScan && !room && !p.scanning()){p.pendingScan=false;p.notice="Low memory";r.changed=true;}
+    if(!room && p.phase==Phase::Idle && p.target.id.valid())p.notice="Low memory";
+    auto op=p.poll(now,true,allow && room,started);
+    perform(p,op,now);
+    if(r.readName && p.active() && live){
+      r.readName=false;
+      if(esp_bt_gap_read_remote_name(p.current.id.bytes)!=ESP_OK)++r.errors;
+    }
+  }
+  const bool connectedNow=live && p.phase==Phase::Linked;
+  if(online.exchange(connectedNow)!=connectedNow)r.changed=true;
+  save();
+  publish(now,connectedNow);
+  return p.active() && connectedNow && started;
+}
+static void diagnostics(PeriodicReport& out){
+  if(!rt || (!rt->startup && !rt->coex))return;
+  auto& r=*rt;
+  const auto& p=r.policy;
+  out.printf("[BT] enabled=%u phase=%u tries=%u ok=%u api_err=%u coex_guard=%u wifi_loss=%u scan_drop=%u init_stack=%u name=%.63s\n",
+    unsigned(p.saved.enabled),unsigned(p.phase),p.attempts,p.connections,r.errors,r.coex,r.wifiInterruptions,
+    r.overflow.load(),r.startup==2?r.initStack:0u,connected()?p.current.name:"-");
+}
+static bool event(PeriodicReport& out){
+  if(!rt || rt->tail==rt->head || !out.idle())return false;
+  auto& e=rt->history[rt->tail++%12];
+  out.printf("[BT MEM] %s t=%u free=%u largest=%u min=%u psram=%u\n",
+             e.reason,e.ms,e.heap,e.block,e.low,e.ps);
+  return out.publishEvent();
+}
+} // namespace radioBt

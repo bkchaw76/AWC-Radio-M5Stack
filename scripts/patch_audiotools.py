@@ -93,8 +93,15 @@ s = replace_once(s, "      if (connection_state_callback != nullptr) {", """    
       awcStatusAddress(a2d->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED
                        ? a2d->conn_stat.remote_bda : nullptr);
       if (connection_state_callback != nullptr) {""")
-p.write_text(s)
+import runpy
+devices = runpy.run_path(str(Path(env.subst("$PROJECT_DIR")) / "scripts/bt_devices.py"))
+p.write_text(devices["patch"](s))
 print("AWC: restartable Bluetooth shutdown and reason logging applied")
+
+# Do not launch BtAppT without its queue.
+common_bt, = root.glob("*/src/BluetoothA2DPCommon.cpp")
+common_bt.write_text(replace_once(common_bt.read_text(), "  if (app_task_handle == nullptr) {",
+    "  if (app_task_queue && app_task_handle == nullptr) {"))
 
 # PCM diagnostics: counters only, no logging or allocation in audio callback.
 matches = list(root.glob("*/src/AudioTools/Communication/A2DPStream.h"))
@@ -190,7 +197,10 @@ if len(paths) != 1:
     raise RuntimeError("Expected one A2DPStream.h for nonblocking PCM")
 p = paths[0]
 s = p.read_text()
-s = replace_once(s, "            switch (cfg.mode){\n                case TX_MODE:", """            a2dp_buffer.setReadMaxWait(cfg.mode == TX_MODE ? 0 : portMAX_DELAY);
+# The speaker may be consuming this ring while the one-time controller
+# startup runs. TX already owns a preallocated 15,361-byte nonblocking ring.
+s = replace_once(s, "if (!a2dp_buffer.resize(cfg.buffer_size))", "if (cfg.mode != TX_MODE && !a2dp_buffer.resize(cfg.buffer_size))")
+s = replace_once(s, "            switch (cfg.mode){\n                case TX_MODE:", """            if (cfg.mode != TX_MODE) a2dp_buffer.setReadMaxWait(portMAX_DELAY);
             switch (cfg.mode){
                 case TX_MODE:""")
 s = replace_once(s, """                // provide silence data

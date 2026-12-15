@@ -1,5 +1,6 @@
 #pragma once
 #include "SetupModel.h"
+#include "BtMenu.h"
 #include "wg/Manager.h"
 #include "DisplayTheme.h"
 #include "NowPlaying.h"
@@ -24,7 +25,24 @@ class Panel {
   char oldName[64] = {};
   int priorLevel = -1, priorSignal = -1;
   Item menuCursor = Item::Count;
-  bool inMenu = false;
+  bool inMenu = false, inDevices = false;
+  bool btEnabled=false;
+  char btStatus[64]{};
+  void fitted(const char* raw,int x,int cy,int width,bool right=false,bool heading=false){
+    auto& d=M5.Display;
+    const auto* font=&setupFont(heading);
+    char value[68];
+    strlcpy(value,raw,sizeof(value));
+    size_t n=strlen(value);
+    d.setTextSize(1);
+    while(n && d.textWidth(value,font)>width){
+      do {--n;}while(n && (uint8_t(value[n])&0xc0)==0x80);
+      memcpy(value+n,"...",4);
+    }
+    d.setTextColor(heading?displayTheme::colors().accent:displayTheme::colors().fg,displayTheme::colors().bg);
+    d.setTextDatum(right?middle_right:middle_left);
+    d.drawString(value,x,cy,font);
+  }
   bool initial = false;
   M5Canvas* row = nullptr;
 
@@ -169,12 +187,39 @@ class Panel {
     value(8,"Audio output",bt.output);
   }
  public:
-  void leave() { refresh.page=Item::Count; inMenu=false; }
+  void leave() { refresh.page=Item::Count; inDevices=inMenu=false; }
+  void devices(const radioBt::Screen& s){
+    auto& prior=radioBt::painted();
+    auto& d=M5.Display;
+    const auto& colors=displayTheme::colors();
+    if(!inDevices){
+      d.fillScreen(colors.bg);
+      text("A/C Select     B Apply     Hold B Back",12,227);
+    }
+    if(!inDevices || strcmp(prior.heading,s.heading)){
+      d.fillRect(10,3,300,26,colors.bg);
+      fitted(s.heading,12,16,296,false,true);
+    }
+    for(unsigned i=0;i<7;++i){
+      const auto& line=s.rows[i];
+      const int cy=45+int(i)*26;
+      if(!inDevices || strcmp(line.label,prior.rows[i].label) || strcmp(line.value,prior.rows[i].value)){
+        d.fillRect(12,cy-10,296,21,colors.bg);
+        if(*line.label)fitted(line.label,16,cy,*line.value?175:289);
+        if(*line.value)fitted(line.value,304,cy,107,true);
+      }
+      if(!inDevices || prior.selected!=s.selected)
+        d.drawRoundRect(7,cy-12,306,25,5,i==s.selected?colors.accent:colors.bg);
+    }
+    prior=s;
+    inMenu=false;inDevices=true;refresh.page=Item::Count;
+  }
   uint32_t remaining(uint32_t now) const {
     const uint32_t elapsed = now-refresh.last;
     return !info(refresh.page)?1000:elapsed>=1000?1:1000-elapsed;
   }
   void show(Item page, VolumeOverlay& overlay) {
+    inDevices=false;
     initial = page!=refresh.page;
     if (!refresh.due(page,millis())) return;
     inMenu=false;
@@ -190,11 +235,15 @@ class Panel {
     else if (page==Item::Network) network();
     else link();
   }
-  void menu(Item selected, Item active, bool artwork, const char* error,VolumeOverlay& overlay) {
+  void menu(Item selected, Item active, bool artwork, const char* error,VolumeOverlay& overlay,const radioBt::Screen* bluetooth) {
+    inDevices=false;
+    const bool btOn=bluetooth && bluetooth->enabled;
+    const char* receiver=bluetooth && *bluetooth->status?bluetooth->status:"Disabled";
+    const bool btChanged=btEnabled!=btOn || strcmp(btStatus,receiver);
     const bool wgEnabled=wg02::enabled();
     const auto wgState=wg02::status();
     if(wg02::saveFailed()) error="Could not save setting";
-    if(inMenu && selected==menuCursor && wgEnabled==lastEnabled && wgState==lastState && error==lastError && artwork==wasArtwork) return;
+    if(inMenu && !btChanged && active==wasActive && selected==menuCursor && wgEnabled==lastEnabled && wgState==lastState && error==lastError && artwork==wasArtwork) return;
     refresh.page=Item::Count;
     auto& d=M5.Display;
     if (!inMenu) {
@@ -205,7 +254,13 @@ class Panel {
     for (unsigned i=0;i<unsigned(Item::Count);++i) {
       const auto item=Item(i);
       const int y=36+int(i)*24;
-      if(item==Item::WireGuard) {
+      if(item==Item::Bluetooth){
+        if(!inMenu || btChanged){
+          d.fillRect(14,y-10,294,21,displayTheme::colors().bg);
+          text(btOn?"Bluetooth (on)":"Bluetooth (off)",16,y);
+          fitted(receiver,305,y,146,true);
+        }
+      }else if(item==Item::WireGuard) {
         const auto& palette=displayTheme::colors();
         if(!inMenu || wgEnabled!=lastEnabled) {
           if(inMenu) d.fillRect(16,y-10,148,20,palette.bg);
@@ -232,7 +287,7 @@ class Panel {
         }
       } else if (!inMenu || (item==Item::Artwork && wasArtwork!=artwork)) {
         if (inMenu) d.fillRect(16,y-10,250,20,displayTheme::colors().bg);
-        const char* label = item==Item::Theme?displayTheme::label():item==Item::Bluetooth?"Bluetooth (off)":item==Item::Speaker?
+        const char* label = item==Item::Theme?displayTheme::label():item==Item::Speaker?
           "Internal Speaker":item==Item::Artwork?(artwork?"Album artwork On":"Album artwork Off"):item==Item::Network?"Wi-Fi":title(item);
         text(label,16,y);
         if (info(item)) text(">",285,y);
@@ -241,13 +296,15 @@ class Panel {
         if (item==selected || item==menuCursor)
           d.drawRoundRect(7,y-11,306,23,5,item==selected?displayTheme::colors().accent:displayTheme::colors().bg);
       }
-      if (item!=Item::WireGuard && !info(item) && (!inMenu || active!=wasActive))
+      if (item!=Item::Bluetooth && item!=Item::WireGuard && !info(item) && (!inMenu || active!=wasActive))
         d.fillCircle(290,y,4,item==active?displayTheme::colors().accent:displayTheme::colors().bg);
     }
     if (!inMenu || error!=lastError) {
       d.fillRect(96,3,216,21,displayTheme::colors().bg);
       if (error) text(error,97,14);
     }
+    btEnabled=btOn;
+    strlcpy(btStatus,receiver,sizeof(btStatus));
     lastEnabled=wgEnabled;
     lastState=wgState;
     lastError=error;
