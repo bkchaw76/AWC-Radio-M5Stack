@@ -12,6 +12,9 @@
 #include <strings.h>
 #include "WifiScanAdapter.h"
 #include "WifiResponse.h"
+#ifdef AWC_WG02
+#include "wg/Manager.h"
+#endif
 
 namespace radioWifi {
 // No DNS, redirects, new worker, or synchronous URLStream login. HTTP/1.0
@@ -31,7 +34,31 @@ struct Probe : CatalogueResponse {
   bool connected=false;
   void closeSocket() {if(fd>=0) ::close(fd);fd=-1;}
   void end() {closeSocket();heap_caps_free(data);data=nullptr;}
+#ifdef AWC_WG02
+  uint32_t waitingSince=0;
   bool begin(uint32_t now) {
+    end();
+    wg02::network();
+    waitingSince=now;
+    return true;
+  }
+  int poll(uint32_t now) {
+    if(fd<0 && !wg02::selectStream(false)) {
+      return wg02::canTry() && now-waitingSince<30000 ? 0 : -1;
+    }
+    int result=(fd>=0 || dial(now))?readReply(now):-1;
+    if(result<0 && wg02::isLan()) {
+      end();
+      wg02::useTunnel();
+      waitingSince=now;
+      return 0;
+    }
+    return result;
+  }
+  bool dial(uint32_t now) {
+#else
+  bool begin(uint32_t now) {
+#endif
     end();
     start=now;size=payload=sent=expected=0;connected=false;
     data=static_cast<char*>(external(capacity+1));
@@ -45,7 +72,11 @@ struct Probe : CatalogueResponse {
     const int rc=::connect(fd,reinterpret_cast<sockaddr*>(&peer),sizeof(peer));
     return !rc || errno==EINPROGRESS;
   }
+#ifdef AWC_WG02
+  int readReply(uint32_t now) {
+#else
   int poll(uint32_t now) {
+#endif
     if(fd<0 || now-start>=4500) return -1;
     if(!connected) {
       if(now-start>=1500) return -1;

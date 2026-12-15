@@ -2,6 +2,7 @@ name: WG.01 Core2 USB and PSRAM proof
 on:
   push:
     branches: [test/wireguard-psram]
+    paths: ['wg01/**']
 permissions:
   contents: read
   actions: read

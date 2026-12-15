@@ -228,7 +228,7 @@ bool StationLogo::load(const char* streamUrl,
   bool decoded = hit;
   bool saved = false;
   uint32_t downloadMs = 0, sdWriteMs = 0;
-  if (!hit && selection.load() == station && logoHeadroom()) {
+  if (!hit && !singapore && selection.load() == station && logoHeadroom()) {
     const uint32_t start = millis();
     size = downloadLogo(route, data.get(), selection, station);
     downloadMs = millis() - start;

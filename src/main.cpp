@@ -26,6 +26,7 @@
 #include "SetupPanel.h"
 #include "DisplayTheme.h"
 #include "WifiManager.h"
+#include "wg/RadioSocket.h"
 #include <esp_bt.h>
 
 static PeriodicReport report;
@@ -59,6 +60,7 @@ static std::atomic<SetupStatus> setupStatus{SetupStatus::None};
 static std::atomic<bool> setupPage{false};
 static std::atomic<bool> resumeNowPlaying{false};
 static bool stationPcmPaused=false;
+static std::atomic<unsigned> wgCut{0},wgCutAck{0};
 static Core2SpeakerPcm speakerPcm;
 static std::atomic<bool> nowPlayingPage{false};
 static std::atomic<unsigned> displayRevision{0};
@@ -161,7 +163,9 @@ class BoundedWiFiClient : public WiFiClient {
     IPAddress ip;
     Serial.printf("[TCP] host/3 timeout=%ld\n",(long)t);
     uint32_t started=millis();
-    int result=ip.fromString(host)?WiFiClient::connect(ip,port,t):WiFiClient::connect(host,port,t);
+    if(!host || (!wg02::publicHost(host,port) &&
+       (strcmp(host,"192.168.8.8") || port!=8088 || !wg02::isLan())))return 0;
+    int result=ip.fromString(host)?connect(ip,port,t):WiFiClient::connect(host,port,t);
     Serial.printf("[TCP] host/3 duration_ms=%u result=%d\n",(unsigned)(millis()-started),result);
     return result;
   }
@@ -170,7 +174,14 @@ class BoundedWiFiClient : public WiFiClient {
     int32_t t=(timeout>0 && timeout<1500)?timeout:1500;
     Serial.printf("[TCP] ip/3 timeout=%ld\n",(long)t);
     uint32_t started=millis();
+    const auto address=ntohl(uint32_t(ip));
+    if(port==80?!wg02::publicAddress(address):(!wg02::isLan() || !wg02::radio(address,port)))return 0;
     int result=WiFiClient::connect(ip,port,t);
+    if(result){
+      const auto peer=remoteIP();
+      if(uint32_t(peer)!=uint32_t(ip) || remotePort()!=port || uint32_t(localIP())!=uint32_t(WiFi.localIP())){stop();return 0;}
+      Serial.printf("[ROUTE] WiFi peer=%u.%u.%u.%u:%u\n",peer[0],peer[1],peer[2],peer[3],unsigned(port));
+    }
     Serial.printf("[TCP] ip/3 duration_ms=%u result=%d\n",(unsigned)(millis()-started),result);
     return result;
   }
@@ -194,7 +205,7 @@ static EncodedAudioStream* decoderPtr=nullptr;
 static A2DPStream* a2dpPtr=nullptr;
 static bool bluetoothStarted=false;
 static bool switchOutput(PlaybackOutput next);
-static bool saveOutput(PlaybackOutput output);
+
 static void pausePcm();
 static void resumePcm();
 static int volumePercent=volumeUi::maxLevel;
@@ -332,6 +343,14 @@ static void drawFallbackSetup(){
    display.drawString(outputName(output),display.width()/2,y);
    if(output==active)display.fillCircle(display.width()-43,y,4,displayTheme::colors().accent);
  }
+ if(selected==SetupItem::WireGuard)display.drawRoundRect(25,136,display.width()-50,28,5,displayTheme::colors().accent);
+ display.setTextDatum(middle_left);
+ display.drawString(wg02::settingLabel(wg02::enabled()),31,150);
+ display.setTextDatum(middle_right);
+ display.setTextSize(1);
+ display.drawString(wg02::label(wg02::status()),display.width()-31,150);
+ display.setTextSize(2);
+ display.setTextDatum(middle_center);
 #if AWC_UDP_ARTWORK
  if(selected==SetupItem::Artwork)display.drawRoundRect(25,136,display.width()-50,28,5,displayTheme::colors().accent);
  display.drawString(artworkEnabled.load()?"Album artwork On":"Album artwork Off",display.width()/2,150);
@@ -461,7 +480,7 @@ static void stationDisplayTask(void*){
      const auto choice=setupChoice.load();
      if(setupDetails.load() && setupUi::info(choice)){
        panel.show(choice,volumeOverlay);
-     }else if(!setupWasVisible || shownRevision!=revision){
+     }else{
        const auto status=setupStatus.load();
        const char* error=status==SetupStatus::StartFailed?"Could not start requested output":
                          status==SetupStatus::SaveFailed?"Could not save setting":nullptr;
@@ -469,7 +488,7 @@ static void stationDisplayTask(void*){
 #if AWC_UDP_ARTWORK
        art=artworkEnabled.load();
 #endif
-       panel.menu(choice,static_cast<SetupItem>(playbackOutput.load()),art,error);
+       panel.menu(choice,static_cast<SetupItem>(playbackOutput.load()),art,error,volumeOverlay);
      }
      pageRepainted=!setupWasVisible || shownRevision!=revision;
      setupWasVisible=true;
@@ -600,7 +619,8 @@ static void serviceVolume(){
      const bool back=radioButtons.BtnA.wasClicked();
      touchTrace.action(setupDetails.load()?(back?"page-":"page+"):(back?"menu-":"menu+"));
      auto choice=setupUi::step(setupChoice.load(),back,setupDetails.load());
-     while(!logoWorker && setupUi::info(choice) && choice!=SetupItem::Network)choice=setupUi::step(choice,back,false);
+     while(choice==SetupItem::Bluetooth || (!logoWorker && setupUi::info(choice) && choice!=SetupItem::Network))
+       choice=setupUi::step(choice,back,false);
      setupChoice.store(choice);
      setupStatus.store(SetupStatus::None);
      refreshSetup();
@@ -609,6 +629,19 @@ static void serviceVolume(){
      if(selected==SetupItem::Network && !setupDetails.load()){
        touchTrace.action("wifi");
        wifiMenu->enter();
+       return;
+     }
+     if(selected==SetupItem::WireGuard){
+       touchTrace.action("wireguard");
+       wg02::toggle();
+       if(ready && wg02::shouldRevoke(singaporeStation[requestedStation.load()],wg02::isLan(),wg02::enabled())){
+         stationPcmPaused=true;
+         pausePcm();
+         if(speakerPcm.active() && !speakerPcm.flush())Serial.println("[SPEAKER] WG flush restart failed");
+         ++wgCut; // HTTP owner fences the final producer position for the decoder.
+       }
+       setupStatus.store(SetupStatus::None);
+       refreshSetup();
        return;
      }
      if(selected==SetupItem::Theme){
@@ -642,11 +675,9 @@ static void serviceVolume(){
        return;
      }
 #endif
-     const auto next=static_cast<PlaybackOutput>(selected);
-     touchTrace.action(next==PlaybackOutput::Speaker?"speaker":"bluetooth");
-     if(!switchOutput(next))setupStatus.store(SetupStatus::StartFailed);
-     else setupStatus.store(saveOutput(next)?SetupStatus::None:SetupStatus::SaveFailed);
-     refreshSetup();
+     // Speaker-only experiment. Neither output row can start Classic BT
+     // or change the production radio's saved selection.
+     touchTrace.action("speakerOnly");
    }
    return;
  }
@@ -821,6 +852,9 @@ static void sampleDisplayAudio(bool playing, uint32_t now){
 // Only awc-http touches the client and parser. Sample small counters from
 // loopTask, keeping printf and its stack use off the HTTP receive path.
 static RadioChunks radioChunks;
+static wg02::RadioSocket* wgStream=nullptr;
+static_assert(wg02::remoteTarget<=NET_CAP,"remote prefill must fit");
+static std::atomic<unsigned> streamTarget{RECOVERY_PREFILL},openedAt{0};
 struct RadioRxStats {
  std::atomic<unsigned> gap{0}, poll{0}, readUs{0}, ring{0}, fence{0};
  std::atomic<unsigned> phase{0}, idle{0}, left{0}, raw{0}, cause{0};
@@ -855,15 +889,17 @@ static RadioRxStats radioRx;
 
 // Count progress on framing as transport activity, never as AAC. Return
 // only HTTP body bytes to the existing positioned metadata stripper.
-static __attribute__((noinline)) size_t pollRadio(uint8_t* buf,size_t capacity,uint32_t& last){
+static __attribute__((noinline)) size_t pollRadio(uint8_t* buf,size_t capacity,uint32_t& last,bool remote){
  const uint32_t now=millis();
  if(radioRx.previous)RadioRxStats::peak(radioRx.gap,now-radioRx.previous);
  const uint32_t before=radioChunks.framingBytes();
  const uint32_t start=micros();
- const int avail=urlPtr->available();
+ if(remote)wgStream->advance(now,radioChunks);
+ const int avail=remote?wgStream->offered(radioChunks):urlPtr->available();
  radioRx.offered=avail>0;
  const uint32_t polled=micros();
- const size_t wire=avail>0?urlPtr->readBytes(buf,min((size_t)avail,capacity)):0;
+ const size_t count=avail>0?min((size_t)avail,capacity):0;
+ const size_t wire=count?(remote?size_t(wgStream->payload(radioChunks,buf,count)):urlPtr->readBytes(buf,count)):0;
  const uint32_t finished=micros();
  radioRx.previous=millis();
  if(wire || radioChunks.framingBytes()!=before)last=radioRx.previous;
@@ -878,21 +914,38 @@ static __attribute__((noinline)) size_t pollRadio(uint8_t* buf,size_t capacity,u
 }
 
 static void networkTask(void*){
- uint8_t chunk[1024];
- bool opened=false,deadPending=false;
- bool sessionSingapore=false,sessionLegacy=false;
- uint32_t last=0,deadSince=0,retry=0,attempts=0;
- unsigned pausedAt=0;
- unsigned currentStation=requestedStation.load();
- unsigned preparedStation=MAX_STATIONS;
+ // One exclusive PSRAM scratch area for HTTP, leaving stack for DNS and redirects.
+ auto& chunk=*reinterpret_cast<uint8_t (*)[1024]>(netData+NET_CAP);
+ bool opened=false,deadPending=false,remote=false,opening=false;
+ uint32_t last=0,deadSince=0,started=0,attempts=0,stackAt=0;
+ unsigned pausedAt=0,currentStation=requestedStation.load(),preparedStation=MAX_STATIONS;
+ wg02::HttpRetry retry;
+ auto& vpn=*wgStream;
+ auto finish=[&](){
+   netOnline=false;streamStation.store(MAX_STATIONS);
+   if(remote)vpn.release();
+   else if(opening || opened){urlPtr->end();httpClientPtr->stop();}
+   opened=opening=remote=deadPending=false;
+   radioRx.pause(9);
+ };
+ auto stale=[&](){
+   return wifiHold.load() || !netWanted.load() || requestedStation.load()!=currentStation ||
+          wgCut.load()!=wgCutAck.load() || (remote && !wg02::streamCurrent(vpn.generation));
+ };
  for(;;){
    uint32_t now=millis();
    const unsigned ticket=wifiHold.load();
+   const unsigned cut=wgCut.load();
+   if(cut!=wgCutAck.load()){
+     finish();retry.reset();
+     if(boundary.load()){delay(5);continue;}
+     boundaryAt=nh.load();stationBoundary=true;boundary.store(true,std::memory_order_release);
+     wgCutAck.store(cut);
+     continue;
+   }
    if(ticket || !netWanted.load()){
-     if(opened){
-       radioRx.pause(9);
-       urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;
-       // If an earlier boundary is pending, no new data has been published.
+     if(opened || opening){
+       finish();retry.reset();
        if(!boundary.load()){boundaryAt=nh.load();boundary=true;}
      }
      if(ticket && pausedAt!=ticket){
@@ -903,18 +956,31 @@ static void networkTask(void*){
      delay(20);continue;
    }
    unsigned nextStation=requestedStation.load();
-   if(currentStation!=nextStation && !boundary.load()){
-     if(opened){urlPtr->end();httpClientPtr->stop();}
-     opened=false;netOnline=false;currentStation=nextStation;
-     boundaryAt=nh.load();stationBoundary=true;boundary.store(true,std::memory_order_release);retry=now-500;
+   if(currentStation!=nextStation){
+     finish();retry.reset();
+     if(boundary.load()){delay(5);continue;}
+     currentStation=nextStation;
+     boundaryAt=nh.load();stationBoundary=true;boundary.store(true,std::memory_order_release);
      Serial.printf("[STATION] network accepted=%u/%u\n",currentStation+1,stationCount);
    }
-   if(!opened){
-     if(now-retry<500){delay(10);continue;}
+   if(remote && !wg02::streamCurrent(vpn.generation)){
+     bool hadAudio=opened;
+     finish();retry.reset();
+     if(hadAudio && !boundary.load()){boundaryAt=nh.load();boundary=true;}
+     if(hadAudio && wg02::enabled())++netRecoveries;
+     continue;
+   }
+   if(!opened && !opening){
+     if(!retry.dueNow(now)){delay(10);continue;}
      if(WiFi.status()!=WL_CONNECTED){
-       wifiLost=true; // loopTask owns the existing ten-second cooldown
+       wifiLost=true;
        delay(200);continue;
      }
+     const bool internet=singaporeStation[currentStation];
+     if(!wg02::selectStream(internet)){delay(25);continue;}
+     const bool viaTunnel=!internet && !wg02::isLan();
+     // Don't tie up the VPN receive slots while the previous session drains.
+     if(viaTunnel && boundary.load()){delay(5);continue;}
      if(preparedStation!=currentStation){
        if(boundary.load()){delay(5);continue;}
        if(logoWorker){
@@ -922,46 +988,47 @@ static void networkTask(void*){
          logoRequest.store(currentStation);
          xTaskNotifyGive(logoWorker);
          // Do not open audio until the logo worker has released its socket and buffers.
-         while(logoDone.load(std::memory_order_acquire)!=currentStation && !wifiHold.load())delay(10);
-         if(wifiHold.load())continue;
+         while(logoDone.load(std::memory_order_acquire)!=currentStation && !wifiHold.load() && wgCut.load()==wgCutAck.load())delay(10);
+         if(wifiHold.load() || wgCut.load()!=wgCutAck.load())continue;
        }
        preparedStation=currentStation;
        if(requestedStation.load()!=currentStation || !netWanted.load())continue;
      }
-     uint32_t started=millis();
-     Serial.printf("[NET] attempt=%u station=%u start=%u\n",(unsigned)++attempts,stationCount?currentStation+1:0,(unsigned)started);
-     mem("before HTTP open");
+     if(stale())continue;
+     started=millis();++attempts;
      const char* stream=stationCount?stationUrls[currentStation]:DEFAULT_URL;
-     sessionSingapore=singaporeMetadata && singaporeStation[currentStation];
-     if(sessionSingapore){
-       auto& request=singaporeMetadata->requestUrl;
-       snprintf(request,sizeof(request),"%s&awc_icy=1",stream);
-       stream=request;
-     }
+     if(singaporeStation[currentStation])stream=wg02::direct(stationNames[currentStation]);
      radioChunks.reset(false);
      radioRx.pause(9);
-     opened=urlPtr->begin(stream,"*/*");
-     if(opened && sessionSingapore){
-       uint32_t interval=0;
-       const char* header=urlPtr->httpRequest().reply().get("X-AWC-ICY-Interval");
-       sessionLegacy=!header;
-       if(header && !SingaporeMetadata::parseInterval(header,interval))opened=false;
-       singaporeMetadata->open(interval,attempts);
-       Serial.printf("[SG TEXT] mode=%s interval=%u http=%u station=%u gen=%u\n",
-                     !opened?"invalid":sessionLegacy?"legacy":"positioned",(unsigned)interval,
-                     (unsigned)attempts,currentStation+1,stationRevision.load());
+     opening=true;remote=viaTunnel;
+     if(remote)vpn.begin(stream,wg02::connectedGeneration(),started);
+     else opened=stream && urlPtr->begin(stream,"*/*");
+   }
+   if(opening){
+     if(stale()){finish();continue;}
+     if(remote){
+       vpn.advance(millis(),radioChunks);
+       if(vpn.step!=wg02::Stream::Failed && vpn.step!=wg02::Stream::Audio){delay(2);continue;}
+       opened=vpn.step==wg02::Stream::Audio;
+       Serial.printf("[WG HTTP] gen=%u peer=192.168.8.8:8088 result=%s errno=%d sent=%u status=%u first_ms=%u headers=%u fd=%u/%u\n",
+                     vpn.generation,vpn.reason,vpn.error,vpn.sent,vpn.status,vpn.firstMs,vpn.used,vpn.opens,vpn.closes);
      }
+     if(stale()){finish();continue;}
      stackFree=uxTaskGetStackHighWaterMark(nullptr);
-     Serial.printf("[NET] attempt=%u duration_ms=%u result=%d stack_free=%u\n",(unsigned)attempts,(unsigned)(millis()-started),opened,(unsigned)stackFree.load());
-     mem("after HTTP open");
-     streamStation.store(opened?currentStation:MAX_STATIONS);
-     netOnline=opened;last=retry=millis();deadPending=false;
-     Serial.printf("[NET] open=%d\n",opened);
+     Serial.printf("[NET] attempt=%u station=%u duration_ms=%u result=%d stack_free=%u\n",
+                   unsigned(attempts),currentStation+1,unsigned(millis()-started),opened,unsigned(stackFree.load()));
      if(!opened){
-       urlPtr->end();httpClientPtr->stop();
-       mem("after HTTP cleanup");
-       delay(3000);
+       const bool failedRemote=remote;
+       finish();
+       if(failedRemote)retry.failed(millis());
+       else {retry.start=millis();retry.wait=3000;}
+       continue;
      }
+     opening=false;
+     streamTarget.store(wg02::prefill(remote,RECOVERY_PREFILL));
+     openedAt.store(millis());
+     streamStation.store(currentStation);
+     netOnline=true;last=millis();deadPending=false;
      continue;
    }
    // Wait for decoder reset before publishing bytes of the next session.
@@ -973,33 +1040,42 @@ static void networkTask(void*){
      radioRx.pause(waiting?8:7);
      last=now;deadPending=false;delay(5);continue;
    }
-   const size_t wire=pollRadio(chunk,sizeof(chunk),last);
-   const size_t n=sessionSingapore?singaporeMetadata->strip(chunk,wire,h):wire;
+   const size_t wire=pollRadio(chunk,sizeof(chunk),last,remote);
+   const size_t n=wire;
    now=millis();
    if(wire){last=now;deadPending=false;}
-   if(wifiHold.load())continue;
+   if(stale())continue;
    if(n){
+     retry.reset();
      uint32_t pos=h&(NET_CAP-1),first=min((uint32_t)n,NET_CAP-pos);
      memcpy(netData+pos,chunk,first);memcpy(netData,chunk+first,n-first);
-     if(sessionSingapore)singaporeLegacy.store(sessionLegacy,std::memory_order_relaxed);
+
      nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);
    }
    // A valid final chunk or broken framing ends this response even on a
    // persistent socket. Use the same 500 ms dead-response grace period.
-   bool dead=radioChunks.terminal() || (!wire && !httpClientPtr->connected() && !radioRx.offered);
+   bool dead=radioChunks.terminal() || (remote?vpn.step==wg02::Stream::Failed:
+                (!wire && !httpClientPtr->connected() && !radioRx.offered));
    if(dead){if(!deadPending){deadPending=true;deadSince=now;}}
    else deadPending=false;
    if((deadPending && now-deadSince>=500)||now-last>=5000||WiFi.status()!=WL_CONNECTED){
-     const int pending=httpClientPtr->available();
+     const int pending=remote?vpn.available():httpClientPtr->available();
+     const bool connected=remote?vpn.step==wg02::Stream::Audio:httpClientPtr->connected();
      radioRx.cause.store(0x80000000u | unsigned(radioChunks.phase()) |
-       (httpClientPtr->connected()?16u:0u) | (WiFi.status()==WL_CONNECTED?32u:0u) |
+       (connected?16u:0u) | (WiFi.status()==WL_CONNECTED?32u:0u) |
        ((pending>0?unsigned(pending):0u)&65535u)<<8);
      radioRx.pause(9);
      Serial.printf("[NET RECOVERY] dead=%d idle=%u fill=%u\n",dead,(unsigned)(now-last),(unsigned)netFill());
-     urlPtr->end();httpClientPtr->stop();opened=false;netOnline=false;netRecoveries.fetch_add(1);
-     boundaryAt=nh.load();boundary=true;retry=millis()-500;
+     if(remote){
+       Serial.printf("[WG HTTP] end=%s errno=%d phase=%u remaining=%u gen=%u\n",
+         radioChunks.terminal()?(radioChunks.phase()==RadioChunks::Phase::Done?"final-chunk":"bad-chunk"):
+         connected?"idle-or-wifi":vpn.reason,vpn.error,unsigned(radioChunks.phase()),radioChunks.remaining(),vpn.generation);
+       retry.failed(now);
+     }
+     finish();netRecoveries.fetch_add(1);
+     boundaryAt=nh.load();boundary=true;
    }
-   stackFree=uxTaskGetStackHighWaterMark(nullptr);
+   if(now-stackAt>=2000){stackAt=now;stackFree=uxTaskGetStackHighWaterMark(nullptr);}
    delay(wire?1:5);
  }
 }
@@ -1025,29 +1101,6 @@ static void logBluetoothStacks(uint32_t now,const MediaSnapshot& link){
                btStackMinimum("BTU_TASK"),btStackMinimum("hciT"),btStackMinimum("BtAppT"));
 }
 
-static bool startBluetooth(){
- if(bluetoothStarted)return true;
- auto cfg=a2dpPtr->defaultConfig(TX_MODE);
- cfg.name="VAPPEBY Portable";
- // The UI must remain available even if the selected receiver is off.
- cfg.wait_for_connection=false;
- cfg.auto_reconnect=true;
- cfg.tx_write_timeout_ms=1000;
- // Keep full-ring polling and the loopTask delay. delay(0) still reschedules.
- cfg.delay_ms=0;
- audio_tools::awc_a2dp_connection_observer=onA2dpConnectionState;
- a2dpPtr->source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
- mem("before A2DP begin");
- bluetoothStarted=a2dpPtr->begin(cfg);
- mem("after A2DP begin");
- if(!bluetoothStarted){
-   Serial.println("[A2DP] begin failed");
-   return false;
- }
- WiFi.setSleep(true);
- a2dpPtr->setVolume(volumePercent/100.0f);
- return true;
-}
 static void pausePcm(){
  audio_tools::awc_pacing.interrupt();
  audio_tools::awc_pcm_pause();
@@ -1065,6 +1118,7 @@ static void resumePcm(){
  }
 }
 static bool switchOutput(PlaybackOutput next){
+ if(next!=PlaybackOutput::Speaker)return false;
  const auto current=playbackOutput.load();
  if(next==current && (next==PlaybackOutput::Speaker?speakerPcm.active():bluetoothStarted))
    return true;
@@ -1075,18 +1129,6 @@ static bool switchOutput(PlaybackOutput next){
      resumePcm();
      return false;
    }
- }else{
-   // Release the speaker task and DMA before allocating Bluetooth on first use.
-   const bool restoreSpeaker=speakerPcm.active();
-   speakerPcm.end();
-   if(!startBluetooth()){
-     if(restoreSpeaker && !speakerPcm.begin(volumePercent))
-       Serial.println("[OUTPUT] Could not restore Internal Speaker");
-     netWanted=!wifiHold.load() && !parked && speakerPcm.active();
-     resumePcm();
-     return false;
-   }
-   a2dpPtr->setVolume(volumePercent/100.0f);
  }
  playbackOutput.store(next);
  // Intentional output changes never count as Bluetooth outages.
@@ -1100,15 +1142,7 @@ static bool switchOutput(PlaybackOutput next){
  Serial.printf("[OUTPUT] %s\n",outputName(next));
  return true;
 }
-static bool saveOutput(PlaybackOutput output){
- Preferences prefs;
- if(!prefs.begin("awc-radio",false))return false;
- const uint8_t value=static_cast<uint8_t>(output);
- const bool saved=prefs.getUChar("audioOutput",0xff)==value ||
-                  prefs.putUChar("audioOutput",value)==sizeof(value);
- prefs.end();
- return saved;
-}
+
 namespace radioWifi {
 void wakeDisplay(){
  if(logoWorker)xTaskNotifyGive(logoWorker);
@@ -1136,6 +1170,7 @@ void releaseRadio(bool play){
  // stationPcmPaused stays true until normal .54 prefill and output readiness.
  ++stationRevision;
  ++displayRevision;
+ if(!play)wg02::releaseRoute();
  parked=!play;
  wifiLost=false;
  wifiHold.store(0);
@@ -1149,7 +1184,7 @@ void releaseRadio(bool play){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC 03.1.56 - AAC-LC 128kbps - Wi-Fi Password Visibility");
+ Serial.println("AudioTools AAC WG.02 - WireGuard radio / Internal Speaker");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1172,7 +1207,7 @@ void setup(){
  Serial.printf("[TOUCH] enabled=%d\n",(int)M5.Touch.isEnabled());
  Preferences p;
  p.begin("awc-radio",true);
- savedOutput=p.getUChar("audioOutput",0)==static_cast<uint8_t>(PlaybackOutput::Speaker)                         ?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
+ savedOutput=PlaybackOutput::Speaker; // Leave the radio's saved output untouched.
  volumePercent=volumeUi::restoredLevel(p.getUChar(volumeKey,volumeUi::maxLevel));
  volumePreference.saved=volumePercent;
  themePreference.restore(p.getUChar(themeKey,0));
@@ -1182,6 +1217,7 @@ void setup(){
  artworkEnabled.store(p.getBool("albumArtwork",false));
 #endif
  p.end();
+ wg02::begin();
  void* memory=radioWifi::external(sizeof(radioWifi::Manager));
  if(!memory){
    M5.Display.fillScreen(displayTheme::colors().bg);
@@ -1203,13 +1239,6 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
    }
    if(stage==Bootstrap::Bind){
      mem("WiFi connected (modem sleep enabled)");
-     for(unsigned i=0;i<stationCount;++i){
-       if(!singaporeStation[i])continue;
-       void* storage=heap_caps_malloc(sizeof(SingaporeMetadata),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-       if(storage)singaporeMetadata=new (storage) SingaporeMetadata;
-       else {Serial.println("[SG TEXT] PSRAM allocation failed");return false;}
-       break;
-     }
      restoreStation();
      drawStationName(requestedStation.load());
      prepareNowPlayingMetadata();
@@ -1240,8 +1269,13 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      return true;
    }
    if(stage==Bootstrap::Buffers){
-     if(!netData)netData=(uint8_t*)heap_caps_malloc(NET_CAP,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-     if(!netData || !esp_ptr_external_ram(netData) || !esp_ptr_external_ram(netData+NET_CAP-1)){
+     if(!wgStream){
+       void* storage=radioWifi::external(sizeof(wg02::RadioSocket));
+       if(!storage){Serial.println("[WG HTTP] PSRAM allocation failed");return false;}
+       wgStream=new(storage) wg02::RadioSocket{};
+     }
+     if(!netData)netData=(uint8_t*)heap_caps_malloc(NET_CAP+1024,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+     if(!netData || !esp_ptr_external_ram(netData) || !esp_ptr_external_ram(netData+NET_CAP+1024-1)){
        heap_caps_free(netData);
        netData=nullptr;
        Serial.println("[NET] PSRAM allocation failed");
@@ -1257,10 +1291,7 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      return true;
    }
    if(stage==Bootstrap::Output){
-     if(!switchOutput(savedOutput)){
-       const auto fallback=savedOutput==PlaybackOutput::Bluetooth?PlaybackOutput::Speaker:PlaybackOutput::Bluetooth;
-       if(!switchOutput(fallback))return false;
-     }
+     if(!switchOutput(savedOutput))return false;
      Serial.printf("[VOLUME] %d%% - hold A/C to adjust\n",volumePercent);
      return true;
    }
@@ -1286,7 +1317,7 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      Serial.println("[LOGO] task unavailable; displaying station names");
    }
    if(logoWorker){
-     constexpr size_t capacity=2048;
+     constexpr size_t capacity=2560;
      auto storage=static_cast<char*>(heap_caps_malloc(capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
      if(storage)report.attach(storage,capacity);
      else Serial.println("[STAT] PSRAM unavailable, periodic reports disabled");
@@ -1326,19 +1357,7 @@ void loop(){
      resumePcm();
    }
  }
- // A successful connection arms recovery for this boot and clears the outage.
- // With the speaker still off after a reboot, auto-reconnect can keep waiting.
- if(usingBluetooth){
-   if(btConnected)btConnectedThisBoot=true;
-   if(recoveryTimer.due(wifiMenu->intentional(),btConnected,btConnectedThisBoot,
-                                      millis(),btDownSince,BT_RECONNECT_TIMEOUT_MS) &&
-            !a2dpPtr->isConnected()){
-     Serial.println("[BT RECOVERY] Disconnected for 60 seconds; rebooting");
-     Serial.flush();
-     ESP.restart();
-     return;
-   }
- }
+ // No Bluetooth startup or Bluetooth outage reboot in this speaker-only build.
  const bool outputReady=usingBluetooth?btConnected:speakerPcm.active();
  // A2DP transport can start with an empty PCM ring. Leave netWanted tied
  // to the connection so HTTP can fill the AAC ring while media starts.
@@ -1353,17 +1372,17 @@ void loop(){
      aacSessionStart=nt.load(std::memory_order_relaxed);
      stationBoundary=false;
      recoveryPrefill=true;
-     Serial.println("[BUFFER] Waiting for 32768 bytes after recovery");
+     Serial.println("[BUFFER] Waiting for next session prefill");
      boundary.store(false,std::memory_order_release);
    }
  }
  // Drain an old session even if it ended before reaching the prefill target.
- if(recoveryPrefill && !boundary.load() && netOnline.load() && netFill()>=RECOVERY_PREFILL){
+ if(recoveryPrefill && !boundary.load() && netOnline.load() && netFill()>=streamTarget.load()){
    recoveryPrefill=false;
-   Serial.printf("[BUFFER] Ready: %u bytes\n",(unsigned)netFill());
+   Serial.printf("[BUFFER] Ready: %u bytes target=%u prefill_ms=%u\n",(unsigned)netFill(),streamTarget.load(),unsigned(millis()-openedAt.load()));
  }
  if(!wifiHold.load() && !parked && stationPcmPaused && outputReady && !boundary.load() && !recoveryPrefill &&
-    netOnline.load() && streamStation.load()==requestedStation.load()){
+    wgCut.load()==wgCutAck.load() && netOnline.load() && streamStation.load()==requestedStation.load()){
    stationPcmPaused=false;
    resumePcm();
  }
@@ -1425,7 +1444,7 @@ void loop(){
      report.printf("[BT STAT] losses=%u max_copy_ms=%u slow_copies=%u\n",(unsigned)btLosses,(unsigned)maxCopyMs,(unsigned)microStalls);
    }
    if(usingBluetooth && (pcm.underruns || pcm.short_writes))uiStableSince=0;
-   report.printf("[PCM] fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",reportFill,(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
+   report.printf("[PCM] underrun_source=A2DP fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",reportFill,(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
    if(!usingBluetooth){
      const auto speaker=speakerPcm.snapshot();
      if(speaker.underruns || speaker.enqueueFailures)uiStableSince=0;
@@ -1438,6 +1457,13 @@ void loop(){
    report.printf("[AAC PERF] calls=%u accepted=%u total_us=%u max_us=%u output_us=%u non_output_us=%u\n",(unsigned)decodeCalls,(unsigned)decodeAccepted,(unsigned)decodeUs,(unsigned)decodeMaxUs,(unsigned)pcmOutputUs,(unsigned)(decodeUs>=pcmOutputUs?decodeUs-pcmOutputUs:0));
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;memoryLine(report,"runtime");
+   const auto wg=wg02::stats();
+   report.printf("[WG] route=%s status=%s handshakes=%u tx=%u rx=%u drops=%u invalid=%u replay=%u stack=%u log_lost=%u\n",
+                 wg.route,wg02::label(wg02::status()),wg.handshakes,wg.tx,wg.rx,wg.drops,
+                 wg.invalid,wg.replayed,wg.stack,wg.logDrops);
+   report.printf("[WG Q] rejected=%u fin=%u policy=%u stale=%u tx_full=%u rx_full=%u input_fail=%u send_fail=%u rx_busy=%u peak_rx_tx=%u/%u pump_gap_ms=%u udp_open_close=%u/%u\n",
+                 wg.rejected,wg.rejectedFin,wg.refused,wg.stale,wg.txFull,wg.rxFull,wg.inputFail,wg.sendFail,
+                 wg.rxBusy,wg.rxPeak,wg.txPeak,wg.pumpGap,wg.opened,wg.closed);
    if(usingBluetooth && playing)logBluetoothStacks(now,mediaNow);
    report.printf("[REPORT] prev=%u span_ms=%u fill=%u/%u fmt_us=%u send_max_us=%u errors=%u\n",
      (unsigned)report.started,(unsigned)report.duration,(unsigned)report.startFill,(unsigned)report.endFill,
