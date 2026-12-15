@@ -7,6 +7,7 @@
 #include "MetadataUdpPacket.h"
 #include "SingaporeMetadata.h"
 #include "AlbumArtwork.h"
+#include "wg/SongHint.h"
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
@@ -694,11 +695,14 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
 #if AWC_UDP_METADATA
 albumArtwork::Client album;
 struct UdpMetadata : wg03::Feed {
+  wg03::SongHint hint;
+  unsigned hintTx=0;
+  static_assert(wg03::SongHint::limit==SingaporeText::fieldLimit,"use exactly the audible fields");
   uint8_t bytes[artworkUdp::packetLimit+1];
   int fd=-1;
   unsigned path=0,port=0,opens=0,closes=0,subscriptions=0;
   unsigned sent=0,received=0,rejected=0,errors=0,minAac=~0u,sendFailures=0;
-  uint32_t nextOpen=0,nextPoll=0,logAt=0;
+  uint32_t nextOpen=0,nextPoll=0,logAt=0,hintLogAt=0;
   bool waiting=false;
 
   void closePeer() {
@@ -711,6 +715,7 @@ struct UdpMetadata : wg03::Feed {
       ::close(fd);fd=-1;++closes;
       waiting=true;nextOpen=millis()+2000; // AWX1 tombstones live for 24 seconds
     }
+    hint.pending=0;
     clear();port=path=sendFailures=0;
   }
 };
@@ -749,7 +754,7 @@ bool updateUdpText(char (&text)[512], const uint8_t* bytes, size_t size) {
 
 // Run on the display worker only. Nothing here waits for a handshake,
 // socket data, or a second offer. No subscription survives a route change.
-void serviceFeed(const NowPlayingRequest& request,const char* name) {
+void serviceFeed(const NowPlayingRequest& request,const char* name,const View& view) {
   if(!udpMetadata || networkSuspended || !request.currentStation()) return;
   auto& udp=*udpMetadata;
   const uint32_t now=millis();
@@ -766,6 +771,13 @@ void serviceFeed(const NowPlayingRequest& request,const char* name) {
       !udp.path?"off":udp.path==1?"LAN":"WG",udp.port,udp.opens,udp.closes,udp.subscriptions,
       udp.sent,udp.received,udp.missed,udp.rejected,udp.errors);
   }
+  if(udp.hint.selected() && uint32_t(now-udp.hintLogAt)>=10000 &&
+     uint32_t(now-udp.logAt)>=500 && Serial.availableForWrite()>=80) {
+    udp.hintLogAt=now;
+    Serial.printf("[SG ART] token=%u fields=%u offer=%u match=%u\n",unsigned(udp.token),udp.hintTx,
+        unsigned(udp.ready && artworkUdp::validId(udp.id)),
+        unsigned(udp.match(view.title,view.artist,true)!=nullptr));
+  }
   if(!path || !*name) return;
   if(udp.fd<0) {
     if(udp.waiting && !due(now,udp.nextOpen)) return;
@@ -777,7 +789,11 @@ void serviceFeed(const NowPlayingRequest& request,const char* name) {
     udp.waiting=false;udp.path=path;++udp.opens;
     udp.nextPoll=now;
   }
-  if(udp.select(request.stationGeneration,request.station,request.artworkEnabled.load(),now)) {
+  const bool artwork=request.artworkEnabled.load();
+  const bool positioned=request.singaporeMetadata && view.positionedText;
+  if(udp.hint.select(artwork && positioned,view.title,view.artist)) udp.clear();
+  if(udp.select(request.stationGeneration,request.station,artwork,now)) {
+    udp.hint.pending=0;
     ++udp.subscriptions;
     udp.nextPoll=now;
   }
@@ -786,11 +802,26 @@ void serviceFeed(const NowPlayingRequest& request,const char* name) {
   if(due(now,udp.nextSend) && canSendUdpMetadata()) {
     const size_t n=udp.subscribe(udp.bytes,name,now);
     if(n && request.currentStation() && udp.path==wg02::metadataPath()) {
-      if(::send(udp.fd,udp.bytes,n,MSG_DONTWAIT)==int(n)) {++udp.sent;udp.sendFailures=0;}
+      if(::send(udp.fd,udp.bytes,n,MSG_DONTWAIT)==int(n)) {
+        ++udp.sent;udp.sendFailures=0;
+        udp.hint.subscribed(now);
+      }
       else {
         ++udp.errors;udp.nextSend=now+2000;
         if(++udp.sendFailures>=3) {udp.closePeer();return;}
       }
+    }
+  }
+  // Never send a hint on a stale route or for a different selected station.
+  // A new AWQ2 lease schedules one repeat pair if the offer hasn't matched.
+  if(udp.hint.pending && udp.art && positioned && request.currentStation() &&
+     request.artworkEnabled.load() && canSendUdpMetadata() &&
+     udp.path==wg02::metadataPath() && wg02::roomForArtwork()) {
+    const size_t n=udp.hint.field(udp.bytes,udp.token,now,
+        udp.match(view.title,view.artist,true)!=nullptr);
+    if(n) {
+      if(::send(udp.fd,udp.bytes,n,MSG_DONTWAIT)==int(n)) ++udp.hintTx;
+      else ++udp.errors;
     }
   }
   for(unsigned i=0;i<3 && request.currentStation();++i) {
@@ -920,11 +951,9 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     redraw = true;
   }
 #if AWC_UDP_METADATA
-  serviceFeed(request,stationName);
   bool metadataChanged = false;
-  if (!request.singaporeMetadata) {
-    metadataChanged = serviceUdpMetadata(*view);
-  } else {
+  bool useUdpText = !request.singaporeMetadata;
+  if (request.singaporeMetadata) {
     SingaporeText text{};
     if (request.singaporeMetadata->snapshot(request.stationGeneration, text)) {
       if (text.legacy) {
@@ -934,7 +963,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
           view->positionedText = false;
           metadataChanged = true;
         }
-        metadataChanged = serviceUdpMetadata(*view) || metadataChanged;
+        useUdpText = true;
       } else {
         view->positionedText = true;
         const bool titleChanged = updateUdpText(view->title,
@@ -946,6 +975,10 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
       }
     }
   }
+  // The .56 PCM clock selected this snapshot. Bind artwork to that song,
+  // never the broadcaster's newest marker or another listener's snapshot.
+  serviceFeed(request,stationName,*view);
+  if(useUdpText) metadataChanged=serviceUdpMetadata(*view) || metadataChanged;
 #endif
   if (!request.current()) return;
 #if AWC_UDP_ARTWORK

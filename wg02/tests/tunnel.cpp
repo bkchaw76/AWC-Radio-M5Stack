@@ -1,5 +1,6 @@
 // Only emulate the lwIP boundary. Run the actual output and link callbacks.
 #include "Protocol.h"
+#include "SongHint.h"
 #include <cassert>
 #include <cstdio>
 #include <atomic>
@@ -72,7 +73,22 @@ int main() {
     assert(Tunnel::output(nullptr,&p,&server)==ERR_OK);
     t.take.store(t.put.load());packet[9]=17;packet[23]=0x98;
     assert(Tunnel::output(nullptr,&p,&server)==ERR_RTE);
-    packet[23]=0x99;packet[19]=9;
+    packet[23]=0x99;
+    uint8_t full[28+121]={};
+    memcpy(full,packet,28);
+    full[3]=sizeof(full);full[25]=sizeof(full)-20;
+    char text[113]={};memset(text,'x',112);
+    wg03::SongHint h;
+    assert(h.select(true,text,text));
+    h.subscribed(0);
+    pbuf hint{sizeof(full),full};
+    for(unsigned i=1;i<=2;++i) {
+        assert(h.field(full+28,55,i*100,false)==121);
+        assert(Tunnel::output(nullptr,&hint,&server)==ERR_OK);
+        t.take.store(t.put.load());
+    }
+    puts("PASS both maximum Singapore fields through the WireGuard output callback");
+    packet[19]=9;
     assert(Tunnel::output(nullptr,&p,&server)==ERR_RTE);
     puts("PASS port and peer restrictions, TCP queue reserve");
     puts("PASS 100 tunnel cycles, rejected lwIP output, bounded TX, retained rekey link, deferred address withdrawal");

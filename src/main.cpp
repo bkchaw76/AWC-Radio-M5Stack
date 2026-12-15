@@ -1197,7 +1197,7 @@ void releaseRadio(bool play){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC WG.03 - WireGuard radio / Internal Speaker");
+ Serial.println("AudioTools AAC WG.03.1 - WireGuard radio / Internal Speaker");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");

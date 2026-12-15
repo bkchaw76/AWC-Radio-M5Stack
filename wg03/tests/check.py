@@ -41,3 +41,11 @@ assert 'album.cancel()' in view and 'AWX1' in view
 assert 'AWC_RADIO_CHUNKS_H' in source("RadioChunks.h")
 assert 'AWC_UDP_ARTWORK=1' in Path('platformio.ini').read_text()
 print('PASS WG.03 private route checks, single socket, PSRAM, playback gates and GUI')
+
+assert view.index('singaporeMetadata->snapshot(') < view.index('serviceFeed(request,stationName,*view)') < view.index('udpMetadata->match(')
+assert 'request.singaporeMetadata && view.positionedText' in view
+assert 'udp.hint.select(artwork && positioned,view.title,view.artist)' in view
+assert 'udp.hint.pending && udp.art && positioned && request.currentStation()' in view
+assert 'udp.path==wg02::metadataPath() && wg02::roomForArtwork()' in view
+assert 'udp.hint.field(udp.bytes,udp.token,now,' in view
+print('PASS playback-selected Singapore hints on existing LAN/WG socket')

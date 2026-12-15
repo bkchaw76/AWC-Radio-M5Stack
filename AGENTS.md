@@ -146,3 +146,22 @@ ICY uses the same audio byte and PCM positions. No TLS or Bluetooth startup.
 The .02 ELF shows View 18456 and framebuffer 153604 bytes. Verify allocation
 timing against device logs before diagnosing the 172092-byte PSRAM step.
 See wg03/README.md for acceptance and limitations. No WG.04 before approval.
+
+## WG.03.1 Singapore artwork
+
+WG.03 rollback tag WG.03 points to 6c2fd82addd386c4aa8a247a9adf4e279f989bc2,
+run 49508234358. Keep its 0x10000 application and NVS intact.
+Compared with .56 the direct public audio path no longer primes the server's
+Singapore proxy snapshot. Direct ICY carried text, while AWQ2 returned
+a station fallback without an ID. A temporary proxy listener produced a
+matching ID on LOVE 972. No ID means no SD lookup or chunk request yet.
+Keep the WG.03 audio reserve gates and public routing unchanged.
+
+Pair this build with server test/wg03-1-singapore-artwork at
+8cdd25dbb368453d551e00155205efa40c23d3d1. Use only the already audible
+Singapore text pair with artwork enabled, never the next ICY marker.
+Use the existing socket and subscription token. Renew on a cue change,
+reject stale IDs and credits, preserve the existing AWM2/AWR1/AWA1 path,
+GTA schedules, logo fallback and SD format. Keep Bluetooth disabled.
+Check LAN and hotspot cache hit/miss, stale packets, pressure and steady
+speaker, heap and tunnel counters on hardware. See wg03/README.md.
