@@ -770,6 +770,7 @@ void sampleDisplayResources(uint32_t now) {
 }
 
 bool canSendUdpMetadata() {
+  if(radioHealth::paging.load())return false;
   // Leave internal heap for the shared Wi-Fi and Bluetooth drivers.
   return heap_caps_get_free_size(internalCaps) >= 2048 &&
          heap_caps_get_largest_free_block(internalCaps) >= 1024;

@@ -22,6 +22,23 @@
 #include "VolumeOverlay.h"
 #include "PeriodicReport.h"
 #include "RadioTelemetry.h"
+#include "PageWindow.h"
+#include <esp_netif.h>
+
+// Count driver-delivered data only. No frame inspection or ownership change.
+namespace radioHealth {
+std::atomic<unsigned> rxBytes{0},pausedBytes{0},pauseMs{0},pageStart{0},pageSession{0},pageRevision{0};
+std::atomic<bool> paging{false},quiet{false};
+void releasePage(){
+  quiet.store(false);
+  paging.store(false);
+}
+}
+extern "C" esp_err_t __real_esp_netif_receive(esp_netif_t*,void*,size_t,void*);
+extern "C" esp_err_t __wrap_esp_netif_receive(esp_netif_t* n,void* b,size_t len,void* token){
+  radioHealth::rxBytes.fetch_add(unsigned(len),std::memory_order_relaxed);
+  return __real_esp_netif_receive(n,b,len,token);
+}
 #include "TouchTrace.h"
 #include "Core2Buttons.h"
 #include "SetupPanel.h"
@@ -886,7 +903,7 @@ struct RadioRxStats {
    while(value>old && !field.compare_exchange_weak(old,value,std::memory_order_relaxed)){}
  }
  static const char* name(unsigned p){
-   static const char* const names[]={"plain","size","data","crlf","trailers","end","bad","full","boundary","off"};
+   static const char* const names[]={"plain","size","data","crlf","trailers","end","bad","full","boundary","off","paging"};
    return p<sizeof(names)/sizeof(names[0])?names[p]:"?";
  }
  void pause(unsigned state){
@@ -1080,6 +1097,26 @@ static void networkTask(void*){
      radioRx.pause(waiting?8:7);
      last=now;deadPending=false;delay(5);continue;
    }
+   // Apply TCP backpressure only to this audio session. Keep the tunnel
+   // pump, TCP stack, Wi-Fi association and ordinary recovery timers live.
+   if(radioHealth::quiet.load()){
+     const unsigned since=radioHealth::pageStart.load();
+     if(!deadPending && radioHealth::pageSession.load()==attempts &&
+        radioHealth::pageRevision.load()==stationRevision.load() &&
+        millis()-since<radioBt::PageWindow::Limit &&
+        radioBt::PageWindow::safe(NET_CAP-free) && WiFi.status()==WL_CONNECTED){
+       const unsigned t=millis();
+       const unsigned baseline=radioHealth::rxBytes.load();
+       delay(5);
+       radioHealth::pausedBytes.fetch_add(radioHealth::rxBytes.load()-baseline);
+       const unsigned held=millis()-t;
+       last+=held;
+       radioHealth::pauseMs.fetch_add(held);
+       radioRx.pause(10);
+       continue;
+     }
+     radioHealth::quiet=false; // once the reserve runs low, stay open
+   }
    const size_t wire=pollRadio(chunk,sizeof(chunk),last,remote);
    const size_t n=directIcy?singaporeMetadata->strip(chunk,wire,h):wire;
    now=millis();
@@ -1240,7 +1277,7 @@ void releaseRadio(bool play){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC WG.04.1 - WireGuard radio / A2DP + Internal Speaker");
+ Serial.println("AudioTools AAC WG.04.2 - WireGuard radio / A2DP + Internal Speaker");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");

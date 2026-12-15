@@ -206,3 +206,16 @@ renewal per prolonged refill episode. See wg041/README.md for rearming,
 task residency sampling, diagnostic limits and physical acceptance.
 Use only the pinned .56 PSRAM-first SDK. Keep tick code IRAM-safe and
 do not put task samples or hook state in PSRAM. One Actions build only.
+
+## WG.04.2 Bluetooth paging experiment
+
+WG.04.1 rollback tag points to 2dd993aa999c1c01e9142f8c99699d71317a9b8f,
+run 49658712962. VAPPEBY and Mi True Wireless Earphones both experienced
+confirmed ACL HCI 4 at 5127–5133 ms. Radio contention remains a hypothesis.
+Keep the 5120 ms controller setting, modem sleep, normal RF policy, pump,
+rekeying, STARTED handoff and WG.04.1 retry limits. Never stop speaker
+playback to meet the soft 160 KiB goal. Pause only eligible HTTP reads
+for the current station and session, with the 24 KiB floor. Release on
+ACL result, cancellation, failure or deadline. Do not count quiet time
+as HTTP idleness. Compare PAGE NET against AP counters before inferring
+airtime. Run all prior checks plus wg042/tests before one Actions build.
