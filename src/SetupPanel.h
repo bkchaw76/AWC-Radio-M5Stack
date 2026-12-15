@@ -190,23 +190,11 @@ class Panel {
     else if (page==Item::Network) network();
     else link();
   }
-  template<class Surface> static void paint(Surface& surface,int left,int top,wg02::Status wgState) {
-    const auto& palette=displayTheme::colors();
-    const bool on=wgState!=wg02::Disabled;
-    surface.fillRect(left,top,144,22,palette.bg);
-    surface.setTextDatum(middle_right);
-    surface.setTextColor(palette.fg,palette.bg);
-    surface.setTextSize(0.83f);
-    surface.drawString(wg02::label(wgState),left+94,top+11,&setupFont(false));
-    surface.setTextSize(1);
-    surface.fillRoundRect(left+100,top,44,22,11,on?0x0000:0x8410);
-    if(on && !palette.bg) surface.drawRoundRect(left+100,top,44,22,11,0xC618);
-    surface.fillCircle(left+(on?133:111),top+11,9,0xFFFF);
-  }
   void menu(Item selected, Item active, bool artwork, const char* error,VolumeOverlay& overlay) {
+    const bool wgEnabled=wg02::enabled();
     const auto wgState=wg02::status();
     if(wg02::saveFailed()) error="Could not save setting";
-    if(inMenu && selected==menuCursor && wgState==lastState && error==lastError) return;
+    if(inMenu && selected==menuCursor && wgEnabled==lastEnabled && wgState==lastState && error==lastError) return;
     refresh.page=Item::Count;
     auto& d=M5.Display;
     if (!inMenu) {
@@ -216,18 +204,31 @@ class Panel {
     }
     for (unsigned i=0;i<unsigned(Item::Count);++i) {
       const auto item=Item(i);
-      static_assert(39+int(Item::WireGuard)*24==wg02::rowY,"touch and drawing must agree");
       const int y=39+int(i)*24;
       if(item==Item::WireGuard) {
-        if(!inMenu) text("WireGuard",16,y);
-        if(!inMenu || wgState!=lastState || (menuCursor==item)!=(selected==item)) {
-          const auto& palette=displayTheme::colors();
+        const auto& palette=displayTheme::colors();
+        if(!inMenu || wgEnabled!=lastEnabled) {
+          if(inMenu) d.fillRect(16,y-10,148,20,palette.bg);
+          text(wg02::settingLabel(wgEnabled),16,y);
+        }
+        if(!inMenu || wgState!=lastState) {
+          // Reuse the status-page canvas. Its top line overlaps the selection edge.
           if(auto* card=overlay.setupRow()) {
-            paint(*card,0,0,wgState);
-            card->pushSprite(158,y-11);
+            card->fillSprite(palette.bg);
+            card->setTextDatum(middle_right);
+            card->setTextSize(1);
+            card->setTextColor(palette.fg,palette.bg);
+            card->drawString(wg02::label(wgState),143,11,&setupFont(false));
+            if(item==selected) card->drawFastHLine(0,0,144,palette.accent);
+            card->pushSprite(164,y-11);
             d.waitDMA();
-          } else paint(d,158,y-11,wgState);
-          if(item==selected) d.drawFastHLine(158,y-11,144,palette.accent); // restore selected edge
+          } else {
+            d.fillRect(164,y-10,144,20,palette.bg);
+            d.setTextDatum(middle_right);
+            d.setTextSize(1);
+            d.setTextColor(palette.fg,palette.bg);
+            d.drawString(wg02::label(wgState),307,y,&setupFont(false));
+          }
         }
       } else if (!inMenu || (item==Item::Artwork && wasArtwork!=artwork)) {
         if (inMenu) d.fillRect(16,y-10,250,20,displayTheme::colors().bg);
@@ -247,6 +248,7 @@ class Panel {
       d.fillRect(8,196,304,20,displayTheme::colors().bg);
       if (error) text(error,12,206);
     }
+    lastEnabled=wgEnabled;
     lastState=wgState;
     lastError=error;
     wasArtwork=artwork;
@@ -255,6 +257,7 @@ class Panel {
     inMenu=true;
   }
  private:
+  bool lastEnabled=false;
   wg02::Status lastState=wg02::Disabled;
   bool wasArtwork=false;
   Item wasActive=Item::Count;

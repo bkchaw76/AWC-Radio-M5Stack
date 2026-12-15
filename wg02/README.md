@@ -5,8 +5,9 @@ Do not erase NVS. The WG.01 USB importer works with WG.01 firmware only.
 WG.02 opens the existing wg01/peer read-only. It tries the radio Wi-Fi profiles first,
 then WG.01 Wi-Fi if Auto Connect permits it and the network isn't already listed.
 
-Hold B for Setup. Tap anywhere on the WireGuard row, or use A/C then B.
-The switch defaults on and is saved separately in wg02/enabled. Disabled blocks
+Hold B for Setup. Use A/C to select WireGuard, then press B to apply.
+WireGuard (on) or WireGuard (off) shows the preference. The right side shows
+the live connection status. The preference defaults on and is saved in wg02/enabled. Disabled blocks
 tunnel use. Disconnected means no authenticated session, including when the route
 is local or public. Connecting covers clock sync, DNS and handshake. Connected
 requires an authenticated handshake. OFF revokes the session without removing
@@ -25,7 +26,8 @@ No A2DP startup, UDP Now Playing, album downloads, remote TLS or server changes.
 ## Hardware test at 115200 baud
 
 1. On a home AP verify LAN, GTA sound and no WireGuard exchange. Change themes,
-   toggle both ends of the row and hold a finger down. Confirm one change.
+   check both labels and the right-aligned status. Tapping the row should do
+   nothing. Each short B press on WireGuard should change the preference once.
 2. On iPhone hotspot with ON, check the profile and IP log, Connecting then
    Connected, GTA audio, [WG] rx/tx and repeated handshakes across 6 minutes.
    Track [PCM], [SPEAKER], [NET], stack, internal heap, largest block and PSRAM.
@@ -40,7 +42,7 @@ No A2DP startup, UDP Now Playing, album downloads, remote TLS or server changes.
    [WG PREP] ms is elapsed time (scheduled delay for backoff-ms). Code is the
    Wi-Fi disconnect reason, socket errno or handshake attempt count where relevant.
    Independent retry timers grow from 2 to 32 seconds. During recovery check
-   that the switch stays on, the status leaves Connected, and playback resumes.
+   that WireGuard stays on, the status leaves Connected, and playback resumes.
    Invalid includes bad authentication and malformed packets. Replay counts
    authenticated duplicates or stale counters. Other drops include queue pressure,
    rejected inner packet routes and failed data sends.

@@ -334,7 +334,13 @@ static void drawFallbackSetup(){
    if(output==active)display.fillCircle(display.width()-43,y,4,displayTheme::colors().accent);
  }
  if(selected==SetupItem::WireGuard)display.drawRoundRect(25,136,display.width()-50,28,5,displayTheme::colors().accent);
- display.drawString(String("WireGuard ")+wg02::label(wg02::status()),display.width()/2,150);
+ display.setTextDatum(middle_left);
+ display.drawString(wg02::settingLabel(wg02::enabled()),31,150);
+ display.setTextDatum(middle_right);
+ display.setTextSize(1);
+ display.drawString(wg02::label(wg02::status()),display.width()-31,150);
+ display.setTextSize(2);
+ display.setTextDatum(middle_center);
 #if AWC_UDP_ARTWORK
  if(selected==SetupItem::Artwork)display.drawRoundRect(25,136,display.width()-50,28,5,displayTheme::colors().accent);
  display.drawString(artworkEnabled.load()?"Album artwork On":"Album artwork Off",display.width()/2,150);
@@ -599,18 +605,6 @@ static void serviceVolume(){
    return;
  }
  if(setupPage.load()){
-   const unsigned contacts=M5.Touch.getCount();
-   const bool rowTap=contacts==1 && wg02::tap(logoWorker && !setupDetails.load(),contacts,
-       M5.Touch.getDetail(0).wasPressed(),M5.Touch.getDetail(0).x,M5.Touch.getDetail(0).y);
-   const bool fallbackTap=!logoWorker && contacts==1 && M5.Touch.getDetail(0).wasPressed() &&
-       M5.Touch.getDetail(0).y>=136 && M5.Touch.getDetail(0).y<164;
-   if(rowTap || fallbackTap || (setupChoice.load()==SetupItem::WireGuard && radioButtons.BtnB.wasClicked())){
-     touchTrace.action("wireguard");
-     wg02::toggle();
-     setupStatus.store(SetupStatus::None);
-     refreshSetup();
-     return;
-   }
    if(radioButtons.BtnA.wasClicked() || radioButtons.BtnC.wasClicked()){
      const bool back=radioButtons.BtnA.wasClicked();
      touchTrace.action(setupDetails.load()?(back?"page-":"page+"):(back?"menu-":"menu+"));
@@ -625,6 +619,13 @@ static void serviceVolume(){
      if(selected==SetupItem::Network && !setupDetails.load()){
        touchTrace.action("wifi");
        wifiMenu->enter();
+       return;
+     }
+     if(selected==SetupItem::WireGuard){
+       touchTrace.action("wireguard");
+       wg02::toggle();
+       setupStatus.store(SetupStatus::None);
+       refreshSetup();
        return;
      }
      if(selected==SetupItem::Theme){

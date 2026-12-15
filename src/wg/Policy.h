@@ -64,9 +64,7 @@ inline const char* direct(const char* name) {
     for(const auto& item:publicStations) if(name && !strcmp(item.name,name)) return item.url;
     return nullptr;
 }
-// Keep the switch outside the capacitive button strip. Fire once on initial touch.
-constexpr int rowY=87;
-inline bool tap(bool menu,unsigned count,bool pressed,int x,int y) {
-    return menu && count==1 && pressed && x>=0 && x<320 && y>=rowY-12 && y<rowY+12;
+inline const char* settingLabel(bool on) {
+    return on ? "WireGuard (on)" : "WireGuard (off)";
 }
 }

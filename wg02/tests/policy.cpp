@@ -34,10 +34,12 @@ int main() {
     using setupUi::Item;
     assert(setupUi::step(Item::Speaker,false,false)==Item::WireGuard);
     assert(setupUi::step(Item::Theme,true,false)==Item::WireGuard);
-    for(int x=0;x<320;++x) for(int y=0;y<280;++y)
-        assert(tap(true,1,true,x,y)==(y>=75 && y<99));
-    assert(!tap(false,1,true,10,87) && !tap(true,2,true,10,87) && !tap(true,1,false,10,87));
+    assert(setupUi::step(Item::WireGuard,true,false)==Item::Speaker);
+    assert(setupUi::step(Item::WireGuard,false,false)==Item::Theme);
+    assert(!setupUi::info(Item::WireGuard));
+    assert(!strcmp(settingLabel(true),"WireGuard (on)"));
+    assert(!strcmp(settingLabel(false),"WireGuard (off)"));
     assert(!strcmp(label(Disabled),"Disabled") && !strcmp(label(Connecting),"Connecting"));
     assert(!strcmp(label(Connected),"Connected") && !strcmp(label(Disconnected),"Disconnected"));
-    puts("PASS WG.02 routing, stale epochs, rekey timing, touch bounds and status");
+    puts("PASS WG.02 routing, stale epochs, rekey timing, Setup navigation, preference and status");
 }

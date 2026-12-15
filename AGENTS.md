@@ -114,5 +114,6 @@ USB script and wg01/peer layout. This branch integrates its pinned protocol core
 on .56 f2909eed8c10b1cf62a3730ff246c5fcd7607ae1, speaker only.
 No Classic BT startup, TLS experiment, UDP metadata, album transfers, default
 tunnel route or changes to server. Keep Wi-Fi modem sleep enabled. Do not log
-credentials. The WireGuard switch stores preference separately from live status.
+credentials. Use A/C to select WireGuard and B to apply. Show the on/off preference
+beside the name and keep the live tunnel status right-aligned.
 See wg02/README.md for hardware acceptance. CI success does not certify streaming.
