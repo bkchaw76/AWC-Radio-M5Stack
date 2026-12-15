@@ -1,0 +1,107 @@
+name: WG.01 Core2 USB and PSRAM proof
+on:
+  push:
+    branches: [test/wireguard-psram]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: smartalock/wireguard-lwip
+          ref: cfba91666590e86bd67842c71cedf9a423be823a
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check protocol sources and prepare 32-bit harness
+        run: |
+          python wg01/prepare.py upstream
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-multilib
+          python -m pip install platformio==6.2.0 cryptography==45.0.7
+      - name: Interoperate with independent ephemeral peer and test profile, route and HTTP
+        working-directory: wg01
+        run: |
+          set -eu
+          mkdir -p /tmp/include/lwip
+          printf '#pragma once\n#include <stdint.h>\ntypedef uint8_t u8_t; typedef uint16_t u16_t; typedef uint32_t ip_addr_t; struct netif; struct udp_pcb;\n' > /tmp/include/lwip/arch.h
+          for f in netif udp ip_addr; do echo '#include "arch.h"' > "/tmp/include/lwip/$f.h"; done
+          flags="-m32 -Os -fno-strict-aliasing -Isrc -Isrc/core -I/tmp/include"
+          gcc $flags -std=gnu11 -c src/core/*.c src/core/crypto/refc/*.c
+          g++ $flags -std=gnu++11 -Wall -Wextra -Werror tests/check.cpp *.o -o /tmp/wg-test
+          timeout 30s python tests/interop.py
+      - name: Install pinned Core2 dependencies only
+        run: |
+          cp partitions_16mb.csv wg01/
+          cd wg01
+          pio pkg install -e wg01
+      - name: Identify SDK recipe
+        id: recipe
+        run: echo "key=esp32-bt-4.4.7-${{ hashFiles('scripts/bt_sdk.py', 'scripts/bt_sdk.sh') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.recipe.outputs.key }}
+          github-token: ${{ github.token }}
+          run-id: '49147115518'
+          path: bt-sdk
+      - name: Verify SDK inputs, configuration, object list and Xtensa relocations
+        env:
+          SDK_HASH: '848a2890c145dc01b200fe951b2f1ba8ace9f7b2a88eddddcdaae8ed74cdebfd'
+          AWC_RUNNER_TYPE: ${{ runner.environment }}
+        run: |
+          (cd bt-sdk && sha256sum -c SHA256SUMS)
+          test "$SDK_HASH" = "$(sha256sum bt-sdk/libbt.a | cut -d' ' -f1)"
+          python scripts/bt_sdk.py install
+      - name: Build isolated WG.01 firmware
+        working-directory: wg01
+        run: pio run -e wg01
+      - name: Validate linked protocol, partitions and package
+        run: |
+          set -euo pipefail
+          build=wg01/.pio/build/wg01
+          packages="$HOME/.platformio/packages"
+          tool="$packages/toolchain-xtensa-esp32/bin/xtensa-esp32-elf"
+          "$tool-nm" "$build/firmware.elf" > /tmp/wg-nm
+          for sym in wireguard_check_replay wireguard_process_handshake_response wireguard_encrypt_packet wireguard_decrypt_packet tcp_bind_netif pbuf_alloced_custom; do
+            grep " $sym$" /tmp/wg-nm
+          done
+          if grep -E ' (esp_bt_controller_init|esp_bluedroid_init|esp_a2d_source_init|i2s_driver_install|AACInitDecoder)$' /tmp/wg-nm; then exit 1; fi
+          "$tool-size" -A "$build/firmware.elf" | grep -E 'iram0|dram0|flash\.'
+          cmp "$packages/framework-arduinoespressif32/tools/sdk/esp32/lib/libbt.a" bt-sdk/libbt.a
+          mkdir -p delivery
+          cp "$build/firmware.bin" wg01/Import-WireGuard.ps1 wg01/README.md delivery/
+          cp wg01/NOTICES.txt delivery/
+          python "$packages/tool-esptoolpy/esptool.py" --chip esp32 image_info delivery/firmware.bin
+          python - <<'PY'
+          import hashlib,struct,pathlib
+          root=pathlib.Path('wg01/.pio/build/wg01')
+          app=(root/'firmware.bin').read_bytes()
+          assert len(app)<=0x3f0000 and app[0]==0xe9
+          assert hashlib.sha256((root/'firmware.elf').read_bytes()).digest()==app[176:208]
+          entries=(root/'partitions.bin').read_bytes()
+          assert struct.unpack_from('<II',entries,4)==(0x9000,0x5000)
+          assert struct.unpack_from('<II',entries,68)==(0x10000,0x3f0000)
+          print('PASS NVS and application layout, ELF identity and flash size',len(app))
+          PY
+          (cd delivery && sha256sum firmware.bin Import-WireGuard.ps1 README.md NOTICES.txt > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Core2-WG.01-USB
+          path: delivery/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Core2-WG.01-symbols
+          path: |
+            wg01/.pio/build/wg01/firmware.elf
+            wg01/.pio/build/wg01/firmware.map
+          if-no-files-found: error

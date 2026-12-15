@@ -1,0 +1,5 @@
+/.pio/
+/src/core/
+/partitions_16mb.csv
+*.conf
+*.key
