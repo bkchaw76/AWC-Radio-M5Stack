@@ -1,5 +1,6 @@
 #pragma once
 #include "SetupModel.h"
+#include "wg/Manager.h"
 #include "DisplayTheme.h"
 #include "NowPlaying.h"
 #include "VolumeOverlay.h"
@@ -189,7 +190,23 @@ class Panel {
     else if (page==Item::Network) network();
     else link();
   }
-  void menu(Item selected, Item active, bool artwork, const char* error) {
+  template<class Surface> static void paint(Surface& surface,int left,int top,wg02::Status wgState) {
+    const auto& palette=displayTheme::colors();
+    const bool on=wgState!=wg02::Disabled;
+    surface.fillRect(left,top,144,22,palette.bg);
+    surface.setTextDatum(middle_right);
+    surface.setTextColor(palette.fg,palette.bg);
+    surface.setTextSize(0.83f);
+    surface.drawString(wg02::label(wgState),left+94,top+11,&setupFont(false));
+    surface.setTextSize(1);
+    surface.fillRoundRect(left+100,top,44,22,11,on?0x0000:0x8410);
+    if(on && !palette.bg) surface.drawRoundRect(left+100,top,44,22,11,0xC618);
+    surface.fillCircle(left+(on?133:111),top+11,9,0xFFFF);
+  }
+  void menu(Item selected, Item active, bool artwork, const char* error,VolumeOverlay& overlay) {
+    const auto wgState=wg02::status();
+    if(wg02::saveFailed()) error="Could not save setting";
+    if(inMenu && selected==menuCursor && wgState==lastState && error==lastError) return;
     refresh.page=Item::Count;
     auto& d=M5.Display;
     if (!inMenu) {
@@ -199,10 +216,22 @@ class Panel {
     }
     for (unsigned i=0;i<unsigned(Item::Count);++i) {
       const auto item=Item(i);
+      static_assert(39+int(Item::WireGuard)*24==wg02::rowY,"touch and drawing must agree");
       const int y=39+int(i)*24;
-      if (!inMenu || (item==Item::Artwork && wasArtwork!=artwork)) {
+      if(item==Item::WireGuard) {
+        if(!inMenu) text("WireGuard",16,y);
+        if(!inMenu || wgState!=lastState || (menuCursor==item)!=(selected==item)) {
+          const auto& palette=displayTheme::colors();
+          if(auto* card=overlay.setupRow()) {
+            paint(*card,0,0,wgState);
+            card->pushSprite(158,y-11);
+            d.waitDMA();
+          } else paint(d,158,y-11,wgState);
+          if(item==selected) d.drawFastHLine(158,y-11,144,palette.accent); // restore selected edge
+        }
+      } else if (!inMenu || (item==Item::Artwork && wasArtwork!=artwork)) {
         if (inMenu) d.fillRect(16,y-10,250,20,displayTheme::colors().bg);
-        const char* label = item==Item::Theme?displayTheme::label():item==Item::Bluetooth?"Bluetooth":item==Item::Speaker?
+        const char* label = item==Item::Theme?displayTheme::label():item==Item::Bluetooth?"Bluetooth (off)":item==Item::Speaker?
           "Internal Speaker":item==Item::Artwork?(artwork?"Album artwork On":"Album artwork Off"):item==Item::Network?"Wi-Fi":title(item);
         text(label,16,y);
         if (info(item)) text(">",285,y);
@@ -211,13 +240,14 @@ class Panel {
         if (item==selected || item==menuCursor)
           d.drawRoundRect(7,y-11,306,23,5,item==selected?displayTheme::colors().accent:displayTheme::colors().bg);
       }
-      if (!info(item) && (!inMenu || active!=wasActive))
+      if (item!=Item::WireGuard && !info(item) && (!inMenu || active!=wasActive))
         d.fillCircle(290,y,4,item==active?displayTheme::colors().accent:displayTheme::colors().bg);
     }
     if (!inMenu || error!=lastError) {
       d.fillRect(8,196,304,20,displayTheme::colors().bg);
       if (error) text(error,12,206);
     }
+    lastState=wgState;
     lastError=error;
     wasArtwork=artwork;
     wasActive=active;
@@ -225,6 +255,7 @@ class Panel {
     inMenu=true;
   }
  private:
+  wg02::Status lastState=wg02::Disabled;
   bool wasArtwork=false;
   Item wasActive=Item::Count;
   const char* lastError=nullptr;

@@ -105,3 +105,14 @@ The exact 03.1.29 ELF (SHA-256 `5e0c03b76d5673776b59f753ce58c0c47d1fa506a8100c6b
 - Treat inaccessible profile namespaces and uncertain generation reads as storage failures. Test interrupted deletion, durable writes followed by readback failure, cleanup retry, and the final private touch release.
 - The awc-wifi namespace holds two versioned blobs. Never log credentials, key positions or private touch samples. Do not upload NVS or device dumps. The existing partition configuration does not guarantee encrypted credential storage. Legacy awc-radio keys stay available to .54 unless explicitly forgotten. Forgetting is logical removal, not physical flash sanitization.
 - Test offline cold boot, empty/full/failed NVS, legacy migration, power cycling and interrupted writes. Exercise wrong passwords and restore, open and secured APs, same-name networks of different security, profile disable, fallback, forget active and server unavailable. Cancel during scan, association, DHCP and restore. Run 30 scans with A2DP connected and 20 AP changes. Check transient and settled internal heap, largest block, PSRAM, task margins, callback losses, no progressive leaks, no stale sessions, no reboots. Verify both themes and no password diagnostics. Repeat SG and GTA, artwork, cache, Bluetooth, speaker and output switching with 60 minutes per output. Separate intentional pauses from normal playback.
+
+
+## WG.02 isolation
+Hardware-verified WG.01 tag 3600668cbcd53d989a622fcc00c7614e4ed77e15
+passed repeated connectivity and power-cycle tests. Preserve the WG.01 binary,
+USB script and wg01/peer layout. This branch integrates its pinned protocol core
+on .56 f2909eed8c10b1cf62a3730ff246c5fcd7607ae1, speaker only.
+No Classic BT startup, TLS experiment, UDP metadata, album transfers, default
+tunnel route or changes to server. Keep Wi-Fi modem sleep enabled. Do not log
+credentials. The WireGuard switch stores preference separately from live status.
+See wg02/README.md for hardware acceptance. CI success does not certify streaming.

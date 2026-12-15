@@ -998,7 +998,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     }
 #endif
   }
-#if !AWC_UDP_METADATA
+#if !AWC_UDP_METADATA && !defined(AWC_WG02)
   if (!request.current() || strncmp(streamUrl, serverPrefix, sizeof(serverPrefix) - 1) ||
       streamUrl[sizeof(serverPrefix) - 1] != '/') return;
   if (due(millis(), view->nextPoll)) {

@@ -47,6 +47,13 @@ def patch_radio_http(http_dir, source):
     p.write_text(s)
     p = http_dir / "URLStream.h"
     s = p.read_text()
+    s = replace_once(s, '    while (request.reply().isRedirectStatus()) {',
+                     '''    unsigned awcRedirects = 0;
+    while (request.reply().isRedirectStatus()) {
+      if (++awcRedirects > 3) return -1;''')
+    s = replace_once(s, '        url.setUrl(redirect_url);',
+                     '''        if (strncmp(redirect_url, "http://", 7)) return -1;
+        url.setUrl(redirect_url);''')
     # begin() normally polls for first data before returning. Let the radio
     # task own the first header too, including when a boundary holds reads.
     old = "if (content_length >= 0 && wait_for_data) {"

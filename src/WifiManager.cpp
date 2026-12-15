@@ -1,4 +1,7 @@
 #include "WifiManager.h"
+#ifdef AWC_WG02
+#include "wg/Catalogue.h"
+#endif
 
 #ifndef AWC_WIFI_TEST
 // Pinned WiFiGeneric.cpp queue entry point. The IDF event loop forwards
@@ -153,8 +156,32 @@ void Manager::request(Action next) {
   since=millis();
   if(!automatic || visible()) view(Page::Busy,initialized()?"Pausing playback":"Preparing Wi-Fi");
 }
+#ifdef AWC_WG02
+// Use WG.01's Wi-Fi only as a final transient candidate. Never copy the
+// VPN keys or overwrite a radio profile, including a manually disabled one.
+bool Manager::tryProofWifi(bool start) {
+  if(!store.current.automatic || (start && (tried&(1u<<slots)))) return false;
+  Profile p{};
+  if(!wg02::fallback(p.ssid,p.key)) return false;
+  for(auto& row:store.current.list)
+    if(!strcmp(row.ssid,p.ssid)) {wipe(&p,sizeof(p));return false;}
+  if(start) {
+    p.security=p.key[0]?Security::Personal:Security::Open;
+    tried|=1u<<slots;
+    slot=-1;action=Action::Auto;candidate=p;
+    disconnect();
+  }
+  wipe(&p,sizeof(p));
+  return true;
+}
+#endif
 void Manager::recover() {
-  if(!idle() || visible() || !initialized() || suspended || retryLater || store.current.next(0)<0 ||
+  if(!idle() || visible() || !initialized() || suspended || retryLater ||
+#ifdef AWC_WG02
+     (store.current.next(0)<0 && !tryProofWifi(false)) ||
+#else
+     store.current.next(0)<0 ||
+#endif
      millis()-lastAuto<10000 || hasIP()) return;
   request(Action::Auto);
   resume=hadPlayback; // preserve demand across link loss, including the cooldown
@@ -164,6 +191,9 @@ void Manager::startAuto() {
   lastAuto=millis();
   const int index=store.current.next(tried);
   if(index<0) {
+#ifdef AWC_WG02
+    if(tryProofWifi(true)) return;
+#endif
     phase=Phase::Idle;
     automatic=false;
     home();
@@ -177,6 +207,9 @@ void Manager::connectSlot(int index,Action next) {
   disconnect();
 }
 void Manager::disconnect() {
+#ifdef AWC_WG02
+  wg02::releaseRoute();
+#endif
   cancel=false;
   phase=Phase::Disconnect;
   since=millis();
@@ -190,6 +223,9 @@ void Manager::disconnect() {
 }
 
 void Manager::afterDrain() {
+#ifdef AWC_WG02
+  wg02::releaseRoute();
+#endif
   if(scanner.lease.blocked()) {
     scanner.retry(millis());
     phase=Phase::Cleanup;
@@ -237,6 +273,9 @@ void Manager::failed(const char* why) {
   if(action==Action::Auto && !cancel) {
     int index=store.current.next(tried);
     if(index>=0) {connectSlot(index,Action::Auto);return;}
+#ifdef AWC_WG02
+    if(tryProofWifi(true)) return;
+#endif
   }
   wifi_config_t blank{};
   esp_wifi_set_config(WIFI_IF_STA,&blank);
@@ -278,8 +317,47 @@ void Manager::complete(bool reachable) {
     // before allocating any audio resources.
     probe.end();
     if(doc.overflowed()) {localFailure=true;server=false;}
+#ifdef AWC_WG02
+    if(server && boot) {
+      void *scratch=external(2*sizeof(wg02::Names));
+      if(scratch) {
+        auto* names=new(scratch) wg02::Names{};
+        auto* old=new(static_cast<uint8_t*>(scratch)+sizeof(wg02::Names)) wg02::Names{};
+        names->remember(doc.as<JsonArray>(),*old);
+        heap_caps_free(scratch);
+      }
+    }
+#endif
     if(server && boot) localFailure=!bootRadio(radio,doc.as<JsonArray>());
   } else probe.end();
+#ifdef AWC_WG02
+  if(!server) wg02::releaseRoute();
+  // Manager needs a usable UI even when VPN is disabled away from home.
+  // A local list permits public radio. Remote connects still fail closed.
+  if(!server && online && !cancel && !localFailure) {
+    wg02::useTunnel();
+    if(boot) {
+      CatalogueAllocator memory;
+      JsonDocument doc(&memory);
+      auto* storage=external(sizeof(wg02::Names));
+      if(storage) {
+        auto* names=new(storage) wg02::Names{};
+        auto rows=doc.to<JsonArray>();
+        names->restore(rows);
+        localFailure=doc.overflowed() || !bootRadio(radio,rows);
+        heap_caps_free(storage);
+      } else localFailure=true;
+    }
+    if(!localFailure) {
+      Serial.println("[WG] home catalogue unavailable - using local list");
+      if(!boot) {releaseRadio(resume);hadPlayback=resume;}
+      suspended=manual=resume=automatic=false;
+      failure=nullptr;
+      view(Page::Closed);
+      return;
+    }
+  }
+#endif
   if(localFailure) {
     server=false;
     cancel=automatic=false;
@@ -389,7 +467,7 @@ void Manager::tick(bool wasPlaying) {
       if(attempt.accept(ip,verified,ip==ipEvent.load() && ip==association.load())) {
         online=true;
         WiFi.setSleep(true);
-        if(action!=Action::Restore) storageOK=store.save(slot,candidate);
+        if(action!=Action::Restore && slot>=0) storageOK=store.save(slot,candidate);
         current=candidate;
         wipe(&candidate,sizeof(candidate));
         checkServer();

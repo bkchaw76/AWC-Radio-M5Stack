@@ -70,6 +70,9 @@ class Manager {
   void complete(bool reachable);
   void home();
   void startAuto();
+#ifdef AWC_WG02
+  bool tryProofWifi(bool start);
+#endif
   void back();
 };
 }
