@@ -14,11 +14,18 @@ inline bool home(const uint8_t *ip) {
     return ip[0]==192 && ip[1]==168 && ip[2]==8 && ip[3] && ip[3]!=255;
 }
 inline bool inner(const uint8_t *data, size_t n, const uint8_t *local, bool inbound) {
-    if(n<20 || n>mtu || data[0]!=0x45 || data[9]!=6 || (data[6]&0x3f) || data[7]) return false;
+    if(n<20 || n>mtu || data[0]!=0x45 || (data[6]&0x3f) || data[7]) return false;
     size_t len=(data[2]<<8)|data[3];
-    // Only unfragmented IPv4 TCP on the home split route. TCP PCB checks ports.
-    return len>=40 && len<=n && n-len<16 && home(data+(inbound?12:16)) &&
-        memcmp(data+(inbound?16:12),local,4)==0;
+    const auto* server=data+(inbound?12:16);
+    if(len<28 || len>n || n-len>=16 || !home(server) ||
+       memcmp(data+(inbound?16:12),local,4)) return false;
+    if(data[9]==6) return len>=40; // unchanged TCP path
+    // Only the existing metadata service can use inner UDP. Check the
+    // authenticated inner lengths, direction, service address and port.
+    if(data[9]!=17 || server[3]!=8 || unsigned((data[24]<<8)|data[25])!=len-20) return false;
+    const unsigned off=inbound?20:22;
+    return ((data[off]<<8)|data[off+1])==8089 &&
+           (inbound?(len>=44 && len<=28+1059):(len>=36 && len<=28+135));
 }
 
 struct Protocol {

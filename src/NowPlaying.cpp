@@ -692,25 +692,47 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
 }
 
 #if AWC_UDP_METADATA
-struct UdpMetadata {
-  uint8_t bytes[metadataUdp::packetLimit + 1];
-  int fd = -1;
-  unsigned stationGeneration = 0;
-  unsigned station = 0;
-  uint32_t token = 0;
-  uint32_t sequence = 0;
-  uint32_t nextSend = 0;
-  uint32_t lastReceived = 0;
-  uint32_t lastLog = 0;
-  unsigned sent = 0, received = 0, missed = 0, rejected = 0, socketErrors = 0, heapDeferred = 0;
-  bool active = false;
-  bool hasSequence = false;
+albumArtwork::Client album;
+struct UdpMetadata : wg03::Feed {
+  uint8_t bytes[artworkUdp::packetLimit+1];
+  int fd=-1;
+  unsigned path=0,port=0,opens=0,closes=0,subscriptions=0;
+  unsigned sent=0,received=0,rejected=0,errors=0,minAac=~0u,sendFailures=0;
+  uint32_t nextOpen=0,nextPoll=0,logAt=0;
+  bool waiting=false;
+
+  void closePeer() {
+    if(fd>=0) {
+      if(active && path==wg02::metadataPath()) {
+        memcpy(bytes,"AWX1",4);
+        metadataUdp::write32(bytes+4,token);
+        ::send(fd,bytes,8,MSG_DONTWAIT);
+      }
+      ::close(fd);fd=-1;++closes;
+      waiting=true;nextOpen=millis()+2000; // AWX1 tombstones live for 24 seconds
+    }
+    clear();port=path=sendFailures=0;
+  }
 };
 
-// Created in setup before A2DP and then owned exclusively by the display task.
-UdpMetadata* udpMetadata = nullptr;
-View* networkView = nullptr;
-bool networkSuspended = false;
+UdpMetadata* udpMetadata=nullptr;
+bool networkSuspended=false;
+static unsigned viewBytes=0,frameBytes=0;
+static DisplayResources sampled{};
+static std::atomic_flag sampling=ATOMIC_FLAG_INIT;
+static uint32_t sampledAt=0;
+void sampleDisplayResources(uint32_t now) {
+  if(now-sampledAt<1000 || !udpMetadata) return;
+  sampledAt=now;
+  const unsigned count=1u+unsigned(viewBytes!=0)+unsigned(frameBytes!=0)+album.allocations_;
+  const DisplayResources next{unsigned(sizeof(UdpMetadata)),viewBytes,frameBytes,album.bytes(),
+    album.cacheBytes(),count,album.releases_,album.failures_,album.deferrals_,udpMetadata->minAac,
+    unsigned(uxTaskGetStackHighWaterMark(nullptr))};
+  if(!sampling.test_and_set(std::memory_order_acquire)) {
+    sampled=next;
+    sampling.clear(std::memory_order_release);
+  }
+}
 
 bool canSendUdpMetadata() {
   // Leave internal heap for the shared Wi-Fi and Bluetooth drivers.
@@ -725,78 +747,81 @@ bool updateUdpText(char (&text)[512], const uint8_t* bytes, size_t size) {
   return true;
 }
 
-bool serviceUdpMetadata(View& view, const NowPlayingRequest& request, const char* stationName) {
-  if (!udpMetadata || udpMetadata->fd<0 || networkSuspended || !request.currentStation()) return false;
-  auto& udp = *udpMetadata;
-  const uint32_t now = millis();
-  if (!udp.active || udp.stationGeneration != request.stationGeneration || udp.station != request.station ||
-      (udp.hasSequence && now - udp.lastReceived >= 12000)) {
-    ++udp.token;
-    udp.stationGeneration = request.stationGeneration;
-    udp.station = request.station;
-    udp.active = true;
-    udp.hasSequence = false;
-    udp.nextSend = now;
+// Run on the display worker only. Nothing here waits for a handshake,
+// socket data, or a second offer. No subscription survives a route change.
+void serviceFeed(const NowPlayingRequest& request,const char* name) {
+  if(!udpMetadata || networkSuspended || !request.currentStation()) return;
+  auto& udp=*udpMetadata;
+  const uint32_t now=millis();
+  sampleDisplayResources(now);
+  const unsigned path=wg02::metadataPath();
+  if(udp.path!=path && udp.fd>=0) udp.closePeer();
+  if(album.transferring()) {
+    const auto fill=request.playbackGate(request.station,false).compressed;
+    if(fill<udp.minAac) udp.minAac=fill;
   }
-
-  if (due(now, udp.nextSend)) {
-    const size_t length = strlen(stationName);
-    if (!length || length > 127) return false;
-    if (canSendUdpMetadata()) {
-      memcpy(udp.bytes, "AWQ1", 4);
-      metadataUdp::write32(udp.bytes + 4, udp.token);
-      memcpy(udp.bytes + 8, stationName, length);
-      const int count = ::send(udp.fd, udp.bytes, 8 + length, MSG_DONTWAIT);
-      if (count == int(8 + length)) ++udp.sent;
-      else ++udp.socketErrors;
-      udp.nextSend = now + (udp.hasSequence ? 10000 : 2000);
-    } else {
-      ++udp.heapDeferred;
-      udp.nextSend = now + 1000;
+  if(uint32_t(now-udp.logAt)>=10000 && Serial.availableForWrite()>=100) {
+    udp.logAt=now;
+    Serial.printf("[NOW UDP] route=%s port=%u fd=%u/%u sub=%u tx=%u rx=%u gap=%u bad=%u err=%u\n",
+      !udp.path?"off":udp.path==1?"LAN":"WG",udp.port,udp.opens,udp.closes,udp.subscriptions,
+      udp.sent,udp.received,udp.missed,udp.rejected,udp.errors);
+  }
+  if(!path || !*name) return;
+  if(udp.fd<0) {
+    if(udp.waiting && !due(now,udp.nextOpen)) return;
+    udp.waiting=true;udp.nextOpen=now+2500;
+    if(heap_caps_get_free_size(internalCaps)<10240 ||
+       heap_caps_get_largest_free_block(internalCaps)<4096) return;
+    udp.fd=wg02::openMetadata(path,udp.port);
+    if(udp.fd<0) {++udp.errors;return;}
+    udp.waiting=false;udp.path=path;++udp.opens;
+    udp.nextPoll=now;
+  }
+  if(udp.select(request.stationGeneration,request.station,request.artworkEnabled.load(),now)) {
+    ++udp.subscriptions;
+    udp.nextPoll=now;
+  }
+  if(!due(now,udp.nextPoll)) return;
+  udp.nextPoll=now+40;
+  if(due(now,udp.nextSend) && canSendUdpMetadata()) {
+    const size_t n=udp.subscribe(udp.bytes,name,now);
+    if(n && request.currentStation() && udp.path==wg02::metadataPath()) {
+      if(::send(udp.fd,udp.bytes,n,MSG_DONTWAIT)==int(n)) {++udp.sent;udp.sendFailures=0;}
+      else {
+        ++udp.errors;udp.nextSend=now+2000;
+        if(++udp.sendFailures>=3) {udp.closePeer();return;}
+      }
     }
   }
-
-  bool redraw = false;
-  for (unsigned i = 0; i < 3 && request.currentStation(); ++i) {
-    const int count = ::recv(udp.fd, udp.bytes, sizeof(udp.bytes), MSG_DONTWAIT);
-    if (count < 0) {
-      if (errno != EAGAIN && errno != EWOULDBLOCK) ++udp.socketErrors;
+  for(unsigned i=0;i<3 && request.currentStation();++i) {
+    const int n=::recv(udp.fd,udp.bytes,sizeof(udp.bytes),MSG_DONTWAIT);
+    if(n<0) {
+      if(errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) {
+        ++udp.errors;udp.closePeer();udp.waiting=true;udp.nextOpen=now+2500;
+      }
       break;
     }
-    metadataUdp::Packet packet{};
-    if (!metadataUdp::decode(udp.bytes, size_t(count), packet) || packet.token != udp.token ||
-        (udp.hasSequence && !metadataUdp::newer(packet.sequence, udp.sequence))) {
-      ++udp.rejected;
-      continue;
-    }
-    if (udp.hasSequence) udp.missed += packet.sequence - udp.sequence - 1;
-    else udp.nextSend = now + 10000;
-    udp.hasSequence = true;
-    udp.sequence = packet.sequence;
-    udp.lastReceived = now;
-    ++udp.received;
-    const bool titleChanged = updateUdpText(view.title, packet.title, packet.titleSize);
-    const bool artistChanged = updateUdpText(view.artist, packet.artist, packet.artistSize);
-    redraw = redraw || !view.hasMetadata || titleChanged || artistChanged;
-    view.hasMetadata = true;
+    if(udp.path!=wg02::metadataPath()) {udp.closePeer();break;}
+    if(n>=4 && !memcmp(udp.bytes,"AWA1",4)) {
+      if(udp.ready && udp.art) album.chunk(udp.bytes,size_t(n),udp.token,now);
+    } else if(udp.accept(udp.bytes,size_t(n),now)) ++udp.received;
+    else ++udp.rejected;
   }
-  if (now - udp.lastLog >= 10000) {
-    Serial.printf("[NOW UDP] station=%u tx=%u rx=%u gaps=%u rejected=%u socket_errors=%u heap_deferred=%u "
-                  "subscribed=%d internal=%u largest=%u min=%u psram=%u\n",
-                  request.station + 1, udp.sent, udp.received, udp.missed, udp.rejected,
-                  udp.socketErrors, udp.heapDeferred, udp.hasSequence, unsigned(heap_caps_get_free_size(internalCaps)),
-                  unsigned(heap_caps_get_largest_free_block(internalCaps)),
-                  unsigned(heap_caps_get_minimum_free_size(internalCaps)),
-                  unsigned(heap_caps_get_free_size(psramCaps)));
-    udp.lastLog = now;
-  }
-  return redraw;
+}
+
+bool serviceUdpMetadata(View& view) {
+  const auto* u=udpMetadata;
+  const bool valid=u && u->ready && u->path==wg02::metadataPath();
+  const char* title=valid?u->title:"";
+  const char* artist=valid?u->artist:"";
+  const bool t=updateUdpText(view.title,reinterpret_cast<const uint8_t*>(title),strlen(title));
+  const bool a=updateUdpText(view.artist,reinterpret_cast<const uint8_t*>(artist),strlen(artist));
+  view.hasMetadata=valid;
+  return t || a;
 }
 #endif
 
 #if AWC_UDP_ARTWORK
-albumArtwork::Client album;
-
 struct SpectrumDuringArtwork {
   View& view;
   const NowPlayingRequest& request;
@@ -815,52 +840,36 @@ int16_t readSample(const uint8_t* data) {
 
 const lgfx::IFont& setupFont(bool heading) { return metadataFont(heading); }
 
+DisplayResources displayResources() {
+  static DisplayResources last{};
+#if AWC_UDP_METADATA
+  if(!sampling.test_and_set(std::memory_order_acquire)) {
+    last=sampled;
+    sampling.clear(std::memory_order_release);
+  }
+#endif
+  return last;
+}
+
 // Display task only. No UI traffic may outlive its Wi-Fi session.
 void suspendNowPlayingNetwork() {
 #if AWC_UDP_METADATA
   networkSuspended=true;
-#if AWC_UDP_ARTWORK
-  if(networkView) album.hide(true,networkView->stationGeneration,networkView->title,networkView->artist);
-#endif
-  if(udpMetadata) {
-    if(udpMetadata->fd>=0) ::close(udpMetadata->fd);
-    udpMetadata->fd=-1;
-    udpMetadata->active=udpMetadata->hasSequence=false;
-  }
+  if(udpMetadata) udpMetadata->closePeer();
+  album.cancel();
 #endif
 }
 
 void prepareNowPlayingMetadata() {
 #if AWC_UDP_METADATA
   networkSuspended=false;
-  if(udpMetadata && udpMetadata->fd>=0) return;
-  const size_t before = heap_caps_get_free_size(internalCaps);
-  if (before < 5632 || heap_caps_get_largest_free_block(internalCaps) < 2048) {
-    Serial.println("[NOW UDP] boot socket skipped: low internal heap");
-    return;
+  if(!udpMetadata) {
+    void* storage=heap_caps_malloc(sizeof(UdpMetadata),psramCaps);
+    if(storage) {
+      udpMetadata=new(storage) UdpMetadata;
+      udpMetadata->token=esp_random();
+    } else Serial.println("[NOW UDP] PSRAM unavailable");
   }
-  void* storage = udpMetadata ? static_cast<void*>(udpMetadata) : heap_caps_malloc(sizeof(UdpMetadata), psramCaps);
-  if (!storage) {
-    Serial.println("[NOW UDP] PSRAM allocation failed");
-    return;
-  }
-  auto* udp = udpMetadata ? udpMetadata : new (storage) UdpMetadata;
-  udp->fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  const sockaddr_in peer = metadataServer(8089);
-  if (udp->fd < 0 || ::fcntl(udp->fd, F_SETFL, O_NONBLOCK) != 0 ||
-      ::connect(udp->fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0) {
-    const int error = errno;
-    if (udp->fd >= 0) ::close(udp->fd);
-    udp->fd=-1;
-    if(!udpMetadata) {udp->~UdpMetadata();free(storage);}
-    Serial.printf("[NOW UDP] boot socket failed errno=%d\n", error);
-    return;
-  }
-  udp->token = esp_random();
-  udpMetadata = udp;
-  Serial.printf("[NOW UDP] boot socket ready internal_before=%u internal_after=%u min=%u\n",
-                unsigned(before), unsigned(heap_caps_get_free_size(internalCaps)),
-                unsigned(heap_caps_get_minimum_free_size(internalCaps)));
 #endif
 }
 
@@ -894,7 +903,7 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   }();
   if (!view || !request.currentStation()) return;
 #if AWC_UDP_METADATA
-  networkView=view;
+  viewBytes=sizeof(View);
 #endif
   spectrumInput.store(&view->capture, std::memory_order_release);
   if (view->station != request.station || view->stationGeneration != request.stationGeneration) {
@@ -911,9 +920,10 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     redraw = true;
   }
 #if AWC_UDP_METADATA
+  serviceFeed(request,stationName);
   bool metadataChanged = false;
   if (!request.singaporeMetadata) {
-    metadataChanged = serviceUdpMetadata(*view, request, stationName);
+    metadataChanged = serviceUdpMetadata(*view);
   } else {
     SingaporeText text{};
     if (request.singaporeMetadata->snapshot(request.stationGeneration, text)) {
@@ -924,9 +934,8 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
           view->positionedText = false;
           metadataChanged = true;
         }
-        metadataChanged = serviceUdpMetadata(*view, request, stationName) || metadataChanged;
+        metadataChanged = serviceUdpMetadata(*view) || metadataChanged;
       } else {
-        if (!view->positionedText && udpMetadata) udpMetadata->active = false;
         view->positionedText = true;
         const bool titleChanged = updateUdpText(view->title,
             reinterpret_cast<const uint8_t*>(text.title), strlen(text.title));
@@ -939,10 +948,14 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   }
 #endif
   if (!request.current()) return;
+#if AWC_UDP_ARTWORK
+  const uint8_t* selectedId=udpMetadata && udpMetadata->path==wg02::metadataPath() ?
+      udpMetadata->match(view->title,view->artist,view->positionedText):nullptr;
+#endif
   if (!visible) {
     view->visible = false;
 #if AWC_UDP_ARTWORK
-    album.hide(request.artworkEnabled.load(), request.stationGeneration, view->title, view->artist);
+    album.hide(request.artworkEnabled.load(), request.stationGeneration, view->title, view->artist,selectedId);
 #endif
 #if AWC_UDP_METADATA
     reportSingaporeCues(*view, request);
@@ -950,6 +963,9 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
     return;
   }
   if (!allocateSprite(view->frame, screenWidth, screenHeight)) return;
+#if AWC_UDP_METADATA
+  frameBytes=screenWidth*screenHeight*2+4;
+#endif
   if (!view->visible || redraw) {
     const uint32_t now = millis();
     // Draw cached levels while the first PCM frame for this page is collected.
@@ -969,13 +985,11 @@ void serviceNowPlaying(const NowPlayingRequest& request, const char* streamUrl,
   M5Canvas* albumImage = nullptr;
 #if AWC_UDP_ARTWORK
   SpectrumDuringArtwork spectrum{*view, request};
-  const albumArtwork::Job artworkJob{request, redraw ? nullptr : artworkSpectrum, &spectrum};
-  const bool artworkChanged =
-#if AWC_UDP_METADATA
-      !networkSuspended &&
-#endif
-      album.update(artworkJob, stationName, view->title, view->artist,
-                                            view->positionedText);
+  const albumArtwork::Job artworkJob{request, redraw ? nullptr : artworkSpectrum, &spectrum,
+      selectedId,udpMetadata?udpMetadata->fd:-1,udpMetadata?udpMetadata->token:0u,
+      udpMetadata?udpMetadata->path:0u};
+  const bool artworkChanged = !networkSuspended &&
+      album.update(artworkJob,stationName,view->title,view->artist);
   albumImage = album.image();
   if (!redraw && artworkChanged && request.current()) {
     const uint32_t regionStart = micros();

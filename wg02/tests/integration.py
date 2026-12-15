@@ -11,7 +11,7 @@ assert 'p.putUChar("audioOutput"' not in app and 'savedOutput=PlaybackOutput::Sp
 assert 'NET_CAP=262144;' in app and 'RECOVERY_PREFILL=32768;' in app
 assert 'speakerConfig.task_pinned_core=1;' in app
 assert 'uint8_t chunk[384]' in app and 'url.setPowerSave(true)' in app
-assert 'AWC_UDP_METADATA=0' in cfg and 'AWC_UDP_ARTWORK=0' in cfg
+assert 'AWC_UDP_METADATA=1' in cfg and 'AWC_UDP_ARTWORK=1' in cfg
 assert 'netif_set_default' not in pump and 'SO_BINDTODEVICE' in pump
 assert 'wg02::direct(stationNames[currentStation])' in app
 assert 'viaTunnel=!internet && !wg02::isLan()' in app

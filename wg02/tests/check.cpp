@@ -1,5 +1,6 @@
 #include "Profile.h"
 #include "Reply.h"
+#include "../../src/UdpArtwork.h"
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -84,6 +85,20 @@ int main() {
     assert(inner(packet,48,cfg.local,true));
     packet[14]=30;assert(!inner(packet,48,cfg.local,true));
     packet[14]=8;packet[6]=32;assert(!inner(packet,48,cfg.local,true));
+    artworkUdp::Assembly image{};
+    uint8_t artId[16];memset(artId,'A',sizeof(artId));image.begin(artId);
+    for(unsigned i=0;i<2;++i) {
+        uint32_t n;in(&n,4);assert(n<=maxPacket && n>=overhead+28);
+        in(wire,n);
+        assert(proto.open(plain,wire,n) && inner(plain,n-overhead,cfg.local,true));
+        const unsigned len=(plain[2]<<8)|plain[3];
+        assert(image.accept(plain+28,len-28,99,100));
+        plain[21]^=1;assert(!inner(plain,n-overhead,cfg.local,true));plain[21]^=1;
+        plain[15]^=1;assert(!inner(plain,n-overhead,cfg.local,true));plain[15]^=1;
+        plain[25]^=1;assert(!inner(plain,n-overhead,cfg.local,true));
+        assert(!proto.open(plain,wire,n,&replay) && replay);
+    }
+    assert(image.verified());
     Reply reply{};
     std::string ok="HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n[{}]";
     for(unsigned char c:ok) assert(reply.feed(&c,1));

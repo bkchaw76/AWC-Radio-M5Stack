@@ -56,7 +56,8 @@ class SingaporeMetadata {
 
   // Network task. The next HTTP session begins publishing only after the
   // decoder acknowledges the existing compressed ring boundary.
-  void open(uint32_t interval, uint32_t http = 0) {
+  void open(uint32_t interval, uint32_t http = 0, bool nativeIcy = false) {
+    native_ = nativeIcy;
     noteDiscarded(unsigned(deferred_) + unsigned(markerLeft_ != 0));
     diagHttp_.store(http, std::memory_order_relaxed);
     diagReceivedEmpty_.store(4, std::memory_order_relaxed);
@@ -79,7 +80,7 @@ class SingaporeMetadata {
         in += take;
         out += take;
       } else if (!markerLeft_) {
-        markerLeft_ = size_ = data[in++];
+        markerLeft_ = size_ = size_t(data[in++]) * (native_ ? 16u : 1u);
         if (!markerLeft_) {
           audioLeft_ = interval_;
           diagNoChange_.fetch_add(1, std::memory_order_relaxed);
@@ -202,18 +203,45 @@ class SingaporeMetadata {
     if (count) diagDiscarded_.fetch_add(count, std::memory_order_relaxed);
   }
 
+  static void copyField(char* out,const char* from,const char* end) {
+    while (from<end && (*from==' ' || *from=='\t')) ++from;
+    while (end>from && (end[-1]==' ' || end[-1]=='\t')) --end;
+    size_t n=size_t(end-from);
+    if(n>SingaporeText::fieldLimit) {
+      n=SingaporeText::fieldLimit;
+      while(n && (uint8_t(from[n])&0xc0)==0x80) --n;
+    }
+    memcpy(out,from,n);
+    out[n]=0;
+  }
+
   void marker(uint32_t position) {
     diagReceived_.fetch_add(1, std::memory_order_relaxed);
-    if (size_ < 2 || marker_[0] > SingaporeText::fieldLimit ||
-        marker_[1] > SingaporeText::fieldLimit ||
-        unsigned(marker_[0]) + marker_[1] + 2 != size_) {
-      diagReceivedEmpty_.store(4, std::memory_order_relaxed);
-      diagInvalid_.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
     SingaporeText text{};
-    memcpy(text.title, marker_ + 2, marker_[0]);
-    memcpy(text.artist, marker_ + 2 + marker_[0], marker_[1]);
+    if(native_) {
+      marker_[size_]=0;
+      const char* value=strstr(reinterpret_cast<const char*>(marker_),"StreamTitle='");
+      if(!value) {diagNoChange_.fetch_add(1,std::memory_order_relaxed);return;}
+      value+=13;
+      const char* end=strstr(value,"';");
+      if(!end) {diagInvalid_.fetch_add(1,std::memory_order_relaxed);return;}
+      const char* split=strstr(value," - ");
+      if(split && split<end && end-split>=3) {
+        copyField(text.artist,value,split);
+        copyField(text.title,split+3,end);
+      }
+      // Empty/non-song titles clear both fields at the corresponding AAC byte.
+    } else {
+      if (size_ < 2 || marker_[0] > SingaporeText::fieldLimit ||
+          marker_[1] > SingaporeText::fieldLimit ||
+          unsigned(marker_[0]) + marker_[1] + 2 != size_) {
+        diagReceivedEmpty_.store(4, std::memory_order_relaxed);
+        diagInvalid_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      memcpy(text.title, marker_ + 2, marker_[0]);
+      memcpy(text.artist, marker_ + 2 + marker_[0], marker_[1]);
+    }
     diagReceivedEmpty_.store(emptyMask(text), std::memory_order_relaxed);
     if (!strcmp(text.title, previous_.title) && !strcmp(text.artist, previous_.artist)) {
       diagDuplicate_.fetch_add(1, std::memory_order_relaxed);
@@ -242,7 +270,9 @@ class SingaporeMetadata {
   std::atomic<uint32_t> write_{0}, read_{0};
   uint32_t interval_ = 0, audioLeft_ = 0;
   size_t markerLeft_ = 0, size_ = 0;
-  uint8_t marker_[255];
+  // The native ICY size byte counts 16-byte units. Object lives in PSRAM.
+  uint8_t marker_[255 * 16 + 1];
+  bool native_ = false;
   bool deferred_ = false;
   SingaporeText previous_;
 

@@ -77,6 +77,18 @@ for with_psk in (True, False):
     for hello,key,counter,word in ((msg,rx,1,b"prior"),(msg2,rx2,0,b"fresh")):
         seq=struct.pack("<Q",counter)
         process.stdin.write(struct.pack("<I",4)+hello[4:8]+seq+Cipher(key).encrypt(bytes(4)+seq,word+bytes(11),b""))
+    # Deliver a two-credit album over both key generations after rekey.
+    import zlib
+    image=b'\xff\xd8'+bytes(1024)+b'\xff\xd9'
+    for i,(hello,key,counter) in enumerate(((msg,rx,2),(msg2,rx2,1))):
+        part=image[1024*i:1024*(i+1)]
+        packet=struct.pack("!4sI16sIHIB",b"AWA1",99,b"A"*16,100,len(image),zlib.crc32(image),i)+part
+        header=struct.pack("!BBHHHBBH4s4sHHHH",0x45,0,len(packet)+28,0,0,64,17,0,
+            bytes([192,168,8,8]),bytes([10,44,0,2]),8089,52001,len(packet)+8,0)
+        wire=header+packet
+        seq=struct.pack("<Q",counter)
+        outer=struct.pack("<I",4)+hello[4:8]+seq+Cipher(key).encrypt(bytes(4)+seq,wire+bytes(-len(wire)%16),b"")
+        process.stdin.write(struct.pack("<I",len(outer))+outer)
     process.stdin.close()
     assert process.wait(timeout=10)==0
-    print("PASS profile, CRC, independent handshake and data, tamper/replay, route, HTTP. PSK =",with_psk)
+    print("PASS UDP artwork across rekey, profile, CRC, independent handshake and data, tamper/replay, route, HTTP. PSK =",with_psk)

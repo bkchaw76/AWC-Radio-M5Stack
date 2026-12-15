@@ -10,6 +10,9 @@ unsigned connectedGeneration();
 bool streamCurrent(unsigned id);
 bool verifyRemote(int s,unsigned id);
 int dialRemote(int socketFd,unsigned id);
+unsigned metadataPath(); // zero unavailable, one LAN, otherwise authenticated epoch
+int openMetadata(unsigned path,unsigned& port);
+bool roomForArtwork();
 void network();
 void useTunnel();
 bool selectStream(bool internet);
@@ -21,7 +24,7 @@ bool saveFailed();
 Status status();
 struct Stats {
     unsigned tx,rx,drops,stack,handshakes,invalid,replayed,logDrops;
-    unsigned rejected,rejectedFin,stale,txFull,rxFull,inputFail,sendFail,refused,rxBusy,rxPeak,txPeak,pumpGap,opened,closed;
+    unsigned rejected,rejectedFin,stale,txFull,rxFull,inputFail,sendFail,refused,rxBusy,rxPeak,txPeak,pumpGap,opened,closed,udpPressure;
     const char* route;
 };
 Stats stats();

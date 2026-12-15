@@ -4,6 +4,8 @@
 
 #if AWC_UDP_ARTWORK
 #include "NowPlaying.h"
+#include "wg/Manager.h"
+#include "wg/Feed.h"
 #include "ArtworkBudget.h"
 #include "ArtworkSelection.h"
 #ifndef AWC_UDP_ARTWORK_SD_CACHE
@@ -34,8 +36,12 @@ struct Job {
   const NowPlayingRequest& request;
   void (*spectrum)(void*);
   void* data;
+  const uint8_t* id;
+  int fd;
+  uint32_t token;
+  unsigned path;
 
-  bool current() const { return request.current() && request.artworkEnabled.load(); }
+  bool current() const { return request.current() && request.artworkEnabled.load() && fd>=0 && path && path==wg02::metadataPath(); }
 
   bool safe(bool opening = false) const {
     return current() && !request.playbackGate(request.station, opening).reason &&
@@ -52,9 +58,9 @@ class Client {
 
   // Hidden pages still receive playback-selected text. Revalidate even on
   // subsequent hidden ticks, including a transition through an empty cue.
-  void hide(bool enabled, unsigned generation, const char* title, const char* artist) {
+  void hide(bool enabled, unsigned generation, const char* title, const char* artist,const uint8_t* id) {
     if (!work_) return;
-    if (!enabled || !work_->matches(generation, title, artist)) {
+    if (!enabled || !id || memcmp(work_->image.id,id,artworkUdp::idSize) || !work_->matches(generation, title, artist)) {
       cancel(!enabled);
       return;
     }
@@ -78,30 +84,31 @@ class Client {
       finish(s);
       if (s.decoded) trace("[ART RESTORE] invalidated gen=%u\n", s.generation);
       s.forget(s.image);
-      s.cacheMiss = s.resumeSave = false;
+      s.resumeSave = false;
     }
     if (release || sockets_.stopped) {
       s.~Work();
       heap_caps_free(work_);
+      ++releases_;
       work_ = nullptr;
     }
     return shown;
   }
 
   bool update(const Job& job, const char* station, const char* title,
-              const char* artist, bool positioned) {
+              const char* artist) {
     if (!job.request.current()) return false;
-    if (!job.request.artworkEnabled.load() || !*title || !*artist || !*station || strlen(station) > 127)
+    if (!job.request.artworkEnabled.load() || !job.id || !*title || !*artist || !*station || strlen(station) > 127)
       return cancel(!job.request.artworkEnabled.load());
     if (!configured_) {
       configured_ = true;
-      trace("[ART CFG] sd_cache=%u critical_heap=%u socket_limit=%u\n",
-            unsigned(AWC_UDP_ARTWORK_SD_CACHE), criticalHeap, socketLimit);
+      trace("[ART CFG] sd_cache=%u critical_heap=%u shared_socket=%u\n",
+            unsigned(AWC_UDP_ARTWORK_SD_CACHE), criticalHeap, 1u);
     }
     if (sockets_.stopped) {
       if (noticePending_) safetyNotice();
       // Keep the displayed image only for the original audible selection.
-      if (work_ && !work_->matches(job.request.stationGeneration, title, artist))
+      if (work_ && (!work_->matches(job.request.stationGeneration, title, artist) || memcmp(work_->image.id,job.id,artworkUdp::idSize)))
         return cancel(true);
       if (work_ && work_->hidden && work_->valid(work_->image)) {
         work_->hidden = false;
@@ -134,23 +141,29 @@ class Client {
     auto& s = *work_;
     bool changed = false;
     const uint32_t now = millis();
-    if (!s.matches(job.request.stationGeneration, title, artist)) {
-      changed = cancel();
-      sockets_.selectSong(job.request.stationGeneration, title, artist);
-      s.active = true;
-      s.generation = job.request.stationGeneration;
-      strlcpy(s.title, title, sizeof(s.title));
-      strlcpy(s.artist, artist, sizeof(s.artist));
-      s.stage = Stage::AwaitOffer;
-      s.deadline = now + 60000;
-      s.nextDisk = s.nextPoll = now;
-      s.maxWriteUs = s.maxServiceUs = s.writes = 0;
-      s.pendingDone = s.committed = false;
-      s.saved = s.readUs = s.writeUs = s.deferred = 0;
-      s.low = heap_caps_get_minimum_free_size(internalCaps);
-      if (critical(s.low)) return changed;
+    if (!s.matches(job.request.stationGeneration,title,artist) ||
+        memcmp(s.image.id,job.id,artworkUdp::idSize)) {
+      changed=cancel();
+      s.active=true;
+      s.generation=job.request.stationGeneration;
+      strlcpy(s.title,title,sizeof(s.title));
+      strlcpy(s.artist,artist,sizeof(s.artist));
+      s.acceptId(s.image,job.id);
+      s.token=job.token;
+      s.deadline=now+60000;
+      s.nextDisk=s.nextPoll=now;
+      s.maxWriteUs=s.maxServiceUs=s.writes=0;
+      s.pendingDone=s.committed=false;
+      s.saved=s.readUs=s.writeUs=s.deferred=0;
+      s.low=heap_caps_get_minimum_free_size(internalCaps);
+      if(critical(s.low)) return changed;
       s.budget.reset();
-      decodeUs_ = 0;
+      decodeUs_=0;
+#if AWC_UDP_ARTWORK_SD_CACHE
+      s.stage=Stage::Lookup;
+#else
+      download(s);
+#endif
     } else if (s.hidden || (s.decoded && !s.valid(s.image))) {
       const auto route = s.resume(s.image, AWC_UDP_ARTWORK_SD_CACHE);
       if (route == ArtworkSelection::Restore::Canvas) {
@@ -171,7 +184,7 @@ class Client {
       s.deadline = now + 60000;
       s.nextDisk = s.nextPoll = now;
       s.budget.reset();
-      s.cacheMiss = s.resumeSave = false;
+      s.resumeSave = false;
       if (route == ArtworkSelection::Restore::Jpeg) {
         s.stage = Stage::Decode;
         trace("[ART RESTORE] source=jpeg gen=%u\n", s.generation);
@@ -183,7 +196,7 @@ class Client {
         trace("[ART RESTORE] lookup=sd gen=%u\n", s.generation);
 #endif
       } else {
-        s.stage = Stage::AwaitOffer;
+        download(s);
       }
       return true;
     }
@@ -199,82 +212,46 @@ class Client {
       }
       return changed;
     }
-    if (due(now, s.deadline)) {
-      finish(s);
-      s.pendingDone = true;
-      report(now, "expired");
-      return changed;
-    }
-
-    const bool network = s.stage == Stage::AwaitOffer || s.stage == Stage::Download;
-    // No heap walk, RSSI ioctl or recv while waiting for the next operation.
-    if (!due(now, network ? s.nextPoll : s.nextDisk)) return changed;
-    const uint32_t started = micros();
-    if (network) s.nextPoll = now + (s.fd < 0 ? 200 : 80);
-    else s.nextDisk = now + 100;
-
-    const unsigned low = heap_caps_get_minimum_free_size(internalCaps);
-    if (critical(low)) return changed;
-    const bool dipped = low < s.low;
-    s.low = low;
-    if (dipped || !job.safe(s.decoded)) {
-      if (s.decoded) ++s.deferred;
+    const bool network = s.stage == Stage::Download;
+    if (!due(now,network?s.nextPoll:s.nextDisk)) return changed;
+    const uint32_t started=micros();
+    if(network) s.nextPoll=now+100;
+    else s.nextDisk=now+100;
+    const unsigned low=heap_caps_get_minimum_free_size(internalCaps);
+    if(critical(low)) return changed;
+    const bool dipped=low<s.low;
+    s.low=low;
+    if(dipped || !job.safe(s.decoded)) {
+      ++s.deferred;++deferrals_;
       s.budget.reset();
-      if (s.fd >= 0) {
-        trace("[ART MEM] pressure reason=%s min=%u attempt=%u\n",
-              dipped ? "new-low" : "playback-or-heap", low, sockets_.opens);
-        finish(s);
-        s.stage = Stage::AwaitOffer;
-      }
-      s.nextDisk = s.nextPoll = now + 500;
-      report(now, "paused");
+      s.nextDisk=s.nextPoll=now+500;
+      s.deadline=now+(s.decoded?120000u:60000u);
+      report(now,"paused");
       return changed;
     }
-
-    if (network) {
-      if (s.fd < 0) {
-        if (sockets_.opens >= socketLimit) {
-          trace("[ART SAFE] socket limit=%u reached for selection\n", socketLimit);
-          finish(s);
-          s.pendingDone = true;
-          return changed;
-        }
-        if (cooling_ && uint32_t(now - closedAt_) < 2500) return changed;
-        cooling_ = false;
-        const unsigned heap = heap_caps_get_free_size(internalCaps);
-        const unsigned largest = heap_caps_get_largest_free_block(internalCaps);
-        if (!s.budget.ready(now, heap, largest, low) || !job.safe(true)) {
-          report(now, "socket-wait");
-          return changed;
-        }
+    if(due(now,s.deadline)) {
+      ++failures_;
+      finish(s);
+      s.pendingDone=true;
+      report(now,"expired");
+      return changed;
+    }
+    if(network) {
+      if(s.token!=job.token) {s.token=job.token;download(s);}
+      const auto gate=job.request.playbackGate(job.request.station,true);
+      if(gate.reason || !wg03::canRequest(gate.compressed,gate.pcm,
+          job.path!=1 && !job.request.singaporeMetadata,wg02::roomForArtwork())) {
+        ++deferrals_;
         s.budget.reset();
-        // Count socket(), fcntl() and connect() failures as attempts too.
-        if (critical(heap_caps_get_minimum_free_size(internalCaps)) || !sockets_.take())
-          return changed;
-        const bool opened = openSocket(s);
-        const unsigned after = heap_caps_get_free_size(internalCaps);
-        const unsigned afterMin = heap_caps_get_minimum_free_size(internalCaps);
-        if (critical(afterMin)) return changed;
-        trace("[ART MEM] open attempt=%u t=%u heap=%u->%u min=%u->%u largest=%u ok=%u\n",
-              sockets_.opens, now, heap, after, low, afterMin, unsigned(heap_caps_get_largest_free_block(internalCaps)), unsigned(opened));
-        if (!opened || afterMin < low || after < 8192 || !job.safe()) {
-          closeSocket(s);
-          s.nextPoll = now + 1000;
-          return changed;
-        }
-        s.token = ++token_;
-        s.nonce = esp_random();
-        s.attempts = 0;
-        s.nextSubscribe = s.nextCredit = now;
-        s.subscribed = true;
+        s.deadline=now+60000;
+        s.nextPoll=now+300;
+        return changed;
       }
-      if (due(now, s.nextSubscribe)) subscribe(s, station, now);
-      receive(s, positioned, now);
-      if (critical(heap_caps_get_minimum_free_size(internalCaps))) return changed;
+      if(!s.budget.ready(now,heap_caps_get_free_size(internalCaps),
+                         heap_caps_get_largest_free_block(internalCaps),low)) return changed;
     }
 
     switch (s.stage) {
-      case Stage::AwaitOffer:
       case Stage::Done:
         break;
 #if AWC_UDP_ARTWORK_SD_CACHE
@@ -284,7 +261,7 @@ class Client {
         break;
 #endif
       case Stage::Download:
-        if (s.offered && due(now, s.nextCredit) && job.safe()) requestChunk(s, now);
+        if (due(now,s.nextCredit) && job.safe()) requestChunk(s,job,now);
         break;
       case Stage::Decode:
         // Let lwIP reclaim buffers before entering the JPEG decoder.
@@ -309,7 +286,7 @@ class Client {
   }
 
  private:
-  enum class Stage { AwaitOffer, Download, Decode,
+  enum class Stage { Download, Decode,
 #if AWC_UDP_ARTWORK_SD_CACHE
     Lookup, Read, Save,
 #endif
@@ -320,23 +297,20 @@ class Client {
     alignas(4) uint16_t pixels[side * side + 2];
     alignas(4) uint8_t jpegPool[3900];
     lgfx::bgr888_t tile[16 * 16];
-    uint8_t packet[artworkUdp::packetLimit + 1];
 #if AWC_UDP_ARTWORK_SD_CACHE
     ArtworkCache cache;
 #endif
     unsigned readUs = 0, writeUs = 0, deferred = 0;
-    int fd = -1;
-    uint32_t token = 0, nonce = 0, sequence = 0;
-    uint32_t nextSubscribe = 0, nextCredit = 0, nextDisk = 0, nextPoll = 0, deadline = 0;
+    uint32_t token = 0, nonce = 0;
+    uint32_t nextCredit = 0, nextDisk = 0, nextPoll = 0, deadline = 0;
     unsigned attempts = 0;
     Budget budget;
     unsigned low = 0, maxWriteUs = 0, maxServiceUs = 0, writes = 0;
     bool committed = false, pendingDone = false;
     size_t saved = 0;
     Stage stage = Stage::Done;
-    bool cacheMiss = false, resumeSave = false;
-    bool hasSequence = false, offered = false;
-    bool fromCache = false, subscribed = false;
+    bool resumeSave = false;
+    bool fromCache = false;
   };
 
   struct Decoder {
@@ -368,140 +342,51 @@ class Client {
 
   bool allocate() {
     void* memory = heap_caps_malloc(sizeof(Work), psramCaps);
-    if (!memory) return false;
+    if (!memory) {++failures_;return false;}
+    ++allocations_;
     work_ = new (memory) Work;
     work_->canvas.setColorDepth(16);
     work_->canvas.setBuffer(work_->pixels, side, side, 16);
-    if (!token_) token_ = esp_random();
     return true;
-  }
-
-  bool openSocket(Work& s) {
-    sockaddr_in peer{};
-    peer.sin_family = AF_INET;
-    peer.sin_port = htons(8089);
-    peer.sin_addr.s_addr = htonl(0xc0a80808u);
-    s.fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s.fd < 0 || ::fcntl(s.fd, F_SETFL, O_NONBLOCK) != 0 ||
-        ::connect(s.fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0) {
-      closeSocket(s);
-      return false;
-    }
-    return true;
-  }
-
-  static void unsubscribe(Work& s) {
-    if (s.fd >= 0 && s.subscribed && heap_caps_get_free_size(internalCaps) >= 8192) {
-      uint8_t packet[8] = {'A', 'W', 'X', '1'};
-      artworkUdp::write32(packet + 4, s.token);
-      ::send(s.fd, packet, sizeof(packet), MSG_DONTWAIT);
-    }
-    s.hasSequence = s.offered = s.subscribed = false;
-  }
-
-  void closeSocket(Work& s) {
-    unsubscribe(s);
-    if (s.fd < 0) return;
-    const unsigned before = heap_caps_get_free_size(internalCaps);
-    ::close(s.fd);
-    s.fd = -1;
-    // AWX1 tombstones live for 24 s. Bound fresh peer creation across
-    // retries, rapid page changes and disabling/re-enabling artwork.
-    closedAt_ = millis();
-    cooling_ = true;
-    trace("[ART MEM] close t=%u heap=%u->%u min=%u rx=%u\n", closedAt_, before,
-          unsigned(heap_caps_get_free_size(internalCaps)),
-          unsigned(heap_caps_get_minimum_free_size(internalCaps)), received_);
   }
 
   void finish(Work& s) {
-    closeSocket(s);
 #if AWC_UDP_ARTWORK_SD_CACHE
     s.cache.cancel();
 #endif
-    s.stage = Stage::Done;
+    s.stage=Stage::Done;
   }
 
-  static void subscribe(Work& s, const char* station, uint32_t now) {
-    uint8_t packet[135] = {'A', 'W', 'Q', '2'};
-    artworkUdp::write32(packet + 4, s.token);
-    const size_t length = strlen(station);
-    memcpy(packet + 8, station, length);
-    ::send(s.fd, packet, length + 8, MSG_DONTWAIT);
-    s.nextSubscribe = now + (s.hasSequence ? 10000 : 2000);
+ public:
+  // Called by the display owner's bounded receive loop. No separate lease,
+  // extra image assembly or socket. A revoked credit cannot cross songs.
+  void chunk(const uint8_t* data,size_t length,uint32_t token,uint32_t now) {
+    if(!work_ || work_->stage!=Stage::Download || !work_->attempts || work_->token!=token) return;
+    auto& s=*work_;
+    if(!s.image.accept(data,length,token,s.nonce)) {++rejected_;return;}
+    ++received_;
+    s.attempts=0;
+    s.nextCredit=now+350;
+    if(!s.image.complete()) return;
+    if(!s.image.verified()) {++rejected_;++failures_;finish(s);return;}
+    s.fromCache=false;
+    s.stage=Stage::Decode;
+    s.nextDisk=now;
   }
-
-  void receive(Work& s, bool positioned, uint32_t now) {
-    for (unsigned i = 0; i < 2; ++i) {
-      const int length = ::recv(s.fd, s.packet, sizeof(s.packet), MSG_DONTWAIT);
-      if (length <= 0) return;
-      artworkUdp::Offer offer{};
-      if (artworkUdp::decodeOffer(s.packet, size_t(length), s.token, offer)) {
-        if (s.hasSequence && !artworkUdp::newer(offer.sequence, s.sequence)) continue;
-        s.sequence = offer.sequence;
-        s.hasSequence = true;
-        const bool sameSong =
-            artworkUdp::sameText(offer.title, offer.titleSize, s.title, positioned) &&
-            artworkUdp::sameText(offer.artist, offer.artistSize, s.artist, positioned);
-        const bool matches = sameSong && artworkUdp::validId(offer.id);
-        if (sameSong && !matches) {
-          // A withdrawn ID cannot be resurrected by a later page return.
-          s.acceptId(s.image, offer.id);
-          s.cacheMiss = false;
-        }
-        s.offered = matches && !memcmp(s.image.id, offer.id, artworkUdp::idSize);
-        if (s.stage == Stage::Download && !s.offered) {
-          ++cancellations_;
-          s.stage = Stage::AwaitOffer;
-        }
-        if (s.stage == Stage::AwaitOffer && matches) {
-          const bool tried = s.cacheMiss && s.offered;
-          s.cacheMiss = false;
-          s.acceptId(s.image, offer.id);
-          s.offered = true;
-          s.nonce = esp_random();
-          s.attempts = 0;
-          s.nextCredit = s.nextDisk = now;
+  bool transferring() const {return work_ && work_->stage==Stage::Download;}
+  unsigned bytes() const {return work_?sizeof(Work):0;}
+  unsigned cacheBytes() const {
 #if AWC_UDP_ARTWORK_SD_CACHE
-          if (tried) {
-            download(s);
-            return;
-          }
-          s.stage = Stage::Lookup;
-          s.readUs = 0;
-          return;
+    return work_?sizeof(ArtworkCache):0;
 #else
-          (void)tried;
-          download(s);
+    return 0;
 #endif
-        }
-      } else if (s.stage == Stage::Download && s.offered && s.attempts && length >= 4 && !memcmp(s.packet, "AWA1", 4)) {
-        if (!s.image.accept(s.packet, size_t(length), s.token, s.nonce)) {
-          ++rejected_;
-          continue;
-        }
-        ++received_;
-        s.attempts = 0;
-        s.nextCredit = now + 300;
-        if (s.image.complete()) {
-          if (s.image.verified()) {
-            closeSocket(s);
-            s.fromCache = false;
-            s.stage = Stage::Decode;
-            s.nextDisk = now;
-          } else {
-            ++rejected_;
-            finish(s);
-            return;
-          }
-        }
-        if (!s.subscribed) return;
-      }
-    }
   }
-
-  void requestChunk(Work& s, uint32_t now) {
-    if (s.attempts >= 4) {
+  unsigned allocations_=0,releases_=0,failures_=0,deferrals_=0;
+ private:
+  void requestChunk(Work& s,const Job& job,uint32_t now) {
+    if(s.attempts>=4) {
+      ++failures_;
       finish(s);
       return;
     }
@@ -510,15 +395,20 @@ class Client {
     memcpy(packet + 8, s.image.id, artworkUdp::idSize);
     artworkUdp::write32(packet + 24, s.nonce);
     packet[28] = uint8_t(s.image.next());
-    ::send(s.fd, packet, sizeof(packet), MSG_DONTWAIT);
-    if (s.attempts++) ++retries_;
-    s.nextCredit = now + 1100;
+    if(!job.current()) return;
+    if(::send(job.fd,packet,sizeof(packet),MSG_DONTWAIT)!=int(sizeof(packet))) ++failures_;
+    if(s.attempts++) ++retries_;
+    s.nextCredit=now+1100;
   }
 
   static void download(Work& s) {
-    s.image.size = s.image.received = 0;
-    s.image.expectedCrc = s.image.crc = 0;
-    s.stage = Stage::Download;
+    s.image.size=s.image.received=0;
+    s.image.expectedCrc=s.image.crc=0;
+    s.nonce=esp_random();
+    s.attempts=0;
+    s.nextCredit=millis();
+    s.stage=Stage::Download;
+    s.budget.reset();
   }
 
 #if AWC_UDP_ARTWORK_SD_CACHE
@@ -538,19 +428,8 @@ class Client {
     trace("[ART SD] hit=%u read_us=%u heap=%u min=%u\n", unsigned(hit), s.readUs,
           unsigned(heap_caps_get_free_size(internalCaps)),
           unsigned(heap_caps_get_minimum_free_size(internalCaps)));
-    if (!hit) {
-      download(s);
-      if (s.fd < 0) {
-        // A retained-ID miss needs a fresh matching offer before any credit.
-        s.cacheMiss = true;
-        s.stage = Stage::AwaitOffer;
-        s.nextPoll = millis();
-      }
-      return;
-    }
-    if (s.fd < 0) trace("[ART RESTORE] source=sd gen=%u\n", s.generation);
-    s.fromCache = true;
-    closeSocket(s);
+    if(!hit) {download(s);return;}
+    s.fromCache=true;
     s.stage = Stage::Decode;
   }
 #endif
@@ -611,7 +490,7 @@ class Client {
       return false;
     }
     if (!ok || !job.current()) {
-      ++rejected_;
+      ++rejected_;++failures_;
       finish(s);
       return false;
     }
@@ -683,13 +562,13 @@ class Client {
     }
   }
 
-  uint32_t closedAt_ = 0, checkedAt_ = 0;
-  bool cooling_ = false, checked_ = false;
+  uint32_t checkedAt_ = 0;
+  bool checked_ = false;
   SocketBudget sockets_;
   bool configured_ = false, noticePending_ = false;
   Work* work_ = nullptr;
   unsigned received_ = 0, retries_ = 0, cancellations_ = 0, rejected_ = 0, cacheHits_ = 0;
-  uint32_t decodeUs_ = 0, lastLog_ = 0, token_ = 0;
+  uint32_t decodeUs_ = 0, lastLog_ = 0;
 };
 }  // namespace albumArtwork
 #endif

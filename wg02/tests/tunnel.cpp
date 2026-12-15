@@ -61,5 +61,19 @@ int main() {
         t.bindings=1;t.active=0;t.serviceLink();assert(t.bound==id);
         t.bindings=0;t.serviceLink();assert(!t.bound && !t.iface.link && !t.pending);
     }
+    // Only server-bound UDP gets in. Saturated UDP cannot take TCP's queue.
+    t.active=101;t.serviceLink();
+    packet[9]=17;packet[22]=0x1f;packet[23]=0x99;
+    packet[24]=0;packet[25]=20;
+    assert(Tunnel::output(nullptr,&p,&server)==ERR_OK);
+    assert(Tunnel::output(nullptr,&p,&server)==ERR_OK);
+    assert(Tunnel::output(nullptr,&p,&server)==ERR_MEM && t.udpPressure==1);
+    packet[9]=6;
+    assert(Tunnel::output(nullptr,&p,&server)==ERR_OK);
+    t.take.store(t.put.load());packet[9]=17;packet[23]=0x98;
+    assert(Tunnel::output(nullptr,&p,&server)==ERR_RTE);
+    packet[23]=0x99;packet[19]=9;
+    assert(Tunnel::output(nullptr,&p,&server)==ERR_RTE);
+    puts("PASS port and peer restrictions, TCP queue reserve");
     puts("PASS 100 tunnel cycles, rejected lwIP output, bounded TX, retained rekey link, deferred address withdrawal");
 }

@@ -13,6 +13,10 @@
 class SingaporeMetadata;
 class StationLogo;
 
+struct DisplayResources {
+  unsigned feed,view,frame,art,cache,allocations,releases,failed,deferred,minAac,stack;
+};
+DisplayResources displayResources();
 void prepareNowPlayingMetadata();
 void suspendNowPlayingNetwork();
 // Display-task only. Share the existing Inter indexes and Unicode fallback.

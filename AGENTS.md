@@ -133,3 +133,16 @@ socket addresses. Retire the /32 on tcpip_thread. The old output callback
 counted revoked TCP requests as drops. Confirm the actual mix using the FIN
 subset and observe RX lifetime, queue pressure, HTTP termination reason and
 free heap across cycles. Never mark physical acceptance from CI.
+
+## WG.03 metadata and artwork experiment
+
+WG.02 rollback tag efc0b92bd1b083247acf02f461e559fce547727d, Actions run
+49495772018. Keep WG.01, .56 and the separate TLS branch intact. The prior
+UDP isolation applies to WG.02. WG.03 permits only the home UDP 8089 service
+alongside WG.02 TCP. Keep public audio direct even when private data needs
+WireGuard. One connected socket owns the subscription and paced credits.
+Retain the .56 cache format, pressure gates, station identity and UI. Native
+ICY uses the same audio byte and PCM positions. No TLS or Bluetooth startup.
+The .02 ELF shows View 18456 and framebuffer 153604 bytes. Verify allocation
+timing against device logs before diagnosing the 172092-byte PSRAM step.
+See wg03/README.md for acceptance and limitations. No WG.04 before approval.

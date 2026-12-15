@@ -93,14 +93,16 @@ static void invalidate() {
     state.store(Disconnected);
 }
 static void choose(Route next) {
-    if(route.exchange(next)!=next) invalidate();
+    const Route previous=route.exchange(next);
+    if(previous!=next && !(needsTunnel(previous,homeLan.load()) && needsTunnel(next,homeLan.load())))
+        invalidate();
 }
 bool enabled() {return preferred.load()!=0;}
 bool saveFailed() {return savedError.load()!=0;}
 bool isLan() {return homeLan.load()!=0;}
 bool canTry() {return workerStarted && session && profile && enabled();}
 static bool live(unsigned id) {
-    return liveEpoch(id,epoch.load(),route.load(),enabled());
+    return liveEpoch(id,epoch.load(),needsTunnel(route.load(),isLan())?Remote:Idle,enabled());
 }
 bool streamCurrent(unsigned id) {
     return live(id) && currentLink(tunnel.active.load(),tunnel.bound.load(),id);
@@ -112,7 +114,7 @@ unsigned connectedGeneration() {
 Status status() {
     if(!enabled()) return Disabled;
     if(associating.load() && canTry()) return Connecting; // includes the DHCP wait
-    if(route.load()!=Remote || !canTry() || WiFi.status()!=WL_CONNECTED) return Disconnected;
+    if(!needsTunnel(route.load(),isLan()) || !canTry() || WiFi.status()!=WL_CONNECTED) return Disconnected;
     return connectedGeneration()?Connected:state.load();
 }
 Stats stats() {
@@ -121,7 +123,7 @@ Stats stats() {
         tunnel.invalid.load(),tunnel.replayed.load(),missedLogs.load(),
         tunnel.rejected.load(),tunnel.rejectedFin.load(),tunnel.stale.load(),tunnel.txFull.load(),tunnel.rxFull.load(),
         tunnel.inputFail.load(),tunnel.sendFail.load(),tunnel.refused.load(),tunnel.rxBusy.load(),
-        tunnel.rxPeak.exchange(0),tunnel.txPeak.exchange(0),pumpGap.exchange(0),socketOpens.load(),socketCloses.load(),
+        tunnel.rxPeak.exchange(0),tunnel.txPeak.exchange(0),pumpGap.exchange(0),socketOpens.load(),socketCloses.load(),tunnel.udpPressure.load(),
         r==Public?"WiFi-public":r==Lan?"LAN":r==Remote?(enabled()?"WG":"blocked"):"idle"};
 }
 static bool persist(bool on) {
@@ -431,6 +433,49 @@ int dialRemote(int socketFd,unsigned id) {
     dst.sin_port=htons(8088);
     return bindHome(socketFd,reinterpret_cast<const sockaddr*>(&dst),sizeof(dst),id);
 }
+unsigned metadataPath() {
+    const Route r=route.load();
+    if(isLan() && (r==Lan || r==Public)) return 1;
+    const unsigned id=connectedGeneration();
+    return id>1?id:0;
+}
+bool roomForArtwork() {
+    return isLan() || (tunnel.rxBusy.load()<6 && tunnel.put.load()==tunnel.take.load());
+}
+// Display task owns the only metadata socket. A connected UDP PCB also
+// filters replies by source. Verify the actual tuple before any subscription.
+int openMetadata(unsigned path,unsigned& port) {
+    if(!path || metadataPath()!=path) return -1;
+    sockaddr_in dst{},src{},peer{};
+    dst.sin_family=AF_INET;
+    dst.sin_port=htons(8089);
+    dst.sin_addr.s_addr=htonl(0xc0a80808u);
+    const int s=::socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
+    if(s<0) return -1;
+    const auto failed=[s](){::close(s);return -1;};
+    if(::fcntl(s,F_SETFL,O_NONBLOCK)) return failed();
+    const auto* addr=reinterpret_cast<const sockaddr*>(&dst);
+    uint32_t expected=0;
+    if(path==1) {
+        expected=uint32_t(WiFi.localIP());
+        if(!homeCandidate(ntohl(expected))) return failed();
+        src.sin_family=AF_INET;
+        src.sin_addr.s_addr=expected;
+        if(lwip_bind(s,reinterpret_cast<const sockaddr*>(&src),sizeof(src)) ||
+           __real_lwip_connect(s,addr,sizeof(dst))) return failed();
+    } else {
+        if(bindHome(s,addr,sizeof(dst),path)) return failed();
+        memcpy(&expected,cfg->local,4);
+    }
+    socklen_t len=sizeof(peer);
+    if(::getpeername(s,reinterpret_cast<sockaddr*>(&peer),&len) ||
+       peer.sin_addr.s_addr!=dst.sin_addr.s_addr || peer.sin_port!=dst.sin_port) return failed();
+    len=sizeof(src);
+    if(::getsockname(s,reinterpret_cast<sockaddr*>(&src),&len) ||
+       !src.sin_port || src.sin_addr.s_addr!=expected || path!=metadataPath()) return failed();
+    port=ntohs(src.sin_port);
+    return s;
+}
 } // wg02
 
 // Catalogue and logos use the same binding. Public HTTP redirects keep the
@@ -441,6 +486,7 @@ extern "C" int __wrap_lwip_connect(int s,const sockaddr* addr,socklen_t n) {
         const auto* dst=reinterpret_cast<const sockaddr_in*>(addr);
         const unsigned port=ntohs(dst->sin_port);
         const uint32_t ip=ntohl(dst->sin_addr.s_addr);
+        if(ip==0xc0a80808u && port==8089) {errno=EACCES;return -1;} // only openMetadata
         if(radio(ip,port) && route.load()!=Lan) return bindHome(s,addr,n,connectedGeneration());
         if(route.load()==Public && port==80 && !publicAddress(ip)) {errno=EACCES;return -1;}
     }

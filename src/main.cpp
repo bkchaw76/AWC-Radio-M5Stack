@@ -352,16 +352,16 @@ static void drawFallbackSetup(){
  display.setTextSize(2);
  display.setTextDatum(middle_center);
 #if AWC_UDP_ARTWORK
- if(selected==SetupItem::Artwork)display.drawRoundRect(25,136,display.width()-50,28,5,displayTheme::colors().accent);
- display.drawString(artworkEnabled.load()?"Album artwork On":"Album artwork Off",display.width()/2,150);
+ if(selected==SetupItem::Artwork)display.drawRoundRect(25,163,display.width()-50,22,5,displayTheme::colors().accent);
+ display.drawString(artworkEnabled.load()?"Album artwork On":"Album artwork Off",display.width()/2,174);
 #endif
- if(selected==SetupItem::Theme)display.drawRoundRect(25,166,display.width()-50,28,5,displayTheme::colors().accent);
- display.drawString(displayTheme::label(),display.width()/2,180);
- constexpr int statusY=201;
+ if(selected==SetupItem::Theme)display.drawRoundRect(25,186,display.width()-50,22,5,displayTheme::colors().accent);
+ display.drawString(displayTheme::label(),display.width()/2,197);
+ constexpr int statusY=213;
  display.setTextSize(1);
  if(status==SetupStatus::StartFailed)display.drawString("Could not start requested output",display.width()/2,statusY);
  if(status==SetupStatus::SaveFailed)display.drawString("Could not save setting",display.width()/2,statusY);
- display.drawString("A/C Select   B Apply   Hold B Back",display.width()/2,212);
+ display.drawString("A/C Select   B Apply   Hold B Back",display.width()/2,230);
 }
 static void refreshSetup(){
  ++displayRevision;
@@ -917,6 +917,7 @@ static void networkTask(void*){
  // One exclusive PSRAM scratch area for HTTP, leaving stack for DNS and redirects.
  auto& chunk=*reinterpret_cast<uint8_t (*)[1024]>(netData+NET_CAP);
  bool opened=false,deadPending=false,remote=false,opening=false;
+ bool directIcy=false,legacy=false;
  uint32_t last=0,deadSince=0,started=0,attempts=0,stackAt=0;
  unsigned pausedAt=0,currentStation=requestedStation.load(),preparedStation=MAX_STATIONS;
  wg02::HttpRetry retry;
@@ -1001,8 +1002,19 @@ static void networkTask(void*){
      radioChunks.reset(false);
      radioRx.pause(9);
      opening=true;remote=viaTunnel;
+     directIcy=internet && singaporeMetadata;
      if(remote)vpn.begin(stream,wg02::connectedGeneration(),started);
-     else opened=stream && urlPtr->begin(stream,"*/*");
+     else {
+       urlPtr->httpRequest().addRequestHeader("Icy-MetaData",directIcy?"1":"0");
+       opened=stream && urlPtr->begin(stream,"*/*");
+       if(opened && directIcy){
+         const char* intervalHeader=urlPtr->httpRequest().getReplyHeader("icy-metaint");
+         uint32_t interval=0;
+         if(intervalHeader && !SingaporeMetadata::parseInterval(intervalHeader,interval))opened=false;
+         legacy=!interval;
+         singaporeMetadata->open(interval,attempts,true);
+       }
+     }
    }
    if(opening){
      if(stale()){finish();continue;}
@@ -1041,7 +1053,7 @@ static void networkTask(void*){
      last=now;deadPending=false;delay(5);continue;
    }
    const size_t wire=pollRadio(chunk,sizeof(chunk),last,remote);
-   const size_t n=wire;
+   const size_t n=directIcy?singaporeMetadata->strip(chunk,wire,h):wire;
    now=millis();
    if(wire){last=now;deadPending=false;}
    if(stale())continue;
@@ -1050,6 +1062,7 @@ static void networkTask(void*){
      uint32_t pos=h&(NET_CAP-1),first=min((uint32_t)n,NET_CAP-pos);
      memcpy(netData+pos,chunk,first);memcpy(netData,chunk+first,n-first);
 
+     if(directIcy)singaporeLegacy.store(legacy,std::memory_order_relaxed);
      nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);
    }
    // A valid final chunk or broken framing ends this response even on a
@@ -1184,7 +1197,7 @@ void releaseRadio(bool play){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC WG.02 - WireGuard radio / Internal Speaker");
+ Serial.println("AudioTools AAC WG.03 - WireGuard radio / Internal Speaker");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1269,6 +1282,14 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      return true;
    }
    if(stage==Bootstrap::Buffers){
+     if(!singaporeMetadata){
+       for(unsigned i=0;i<stationCount;++i)if(singaporeStation[i]){
+         void* memory=radioWifi::external(sizeof(SingaporeMetadata));
+         if(memory)singaporeMetadata=new(memory) SingaporeMetadata;
+         Serial.printf("[ICY] psram=%u\n",singaporeMetadata?unsigned(sizeof(SingaporeMetadata)):0u);
+         break;
+       }
+     }
      if(!wgStream){
        void* storage=radioWifi::external(sizeof(wg02::RadioSocket));
        if(!storage){Serial.println("[WG HTTP] PSRAM allocation failed");return false;}
@@ -1458,12 +1479,18 @@ void loop(){
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;memoryLine(report,"runtime");
    const auto wg=wg02::stats();
+   const auto usage=displayResources();
+   constexpr unsigned psCaps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
+   report.printf("[UI MEM] udp=%u view=%u frame=%u art=%u cache_in_art=%u alloc_free=%u/%u peak_ps=%u stack=%u fail=%u defer=%u art_aac_min=%d\n",
+     usage.feed,usage.view,usage.frame,usage.art,usage.cache,usage.allocations,usage.releases,
+     unsigned(heap_caps_get_total_size(psCaps)-heap_caps_get_minimum_free_size(psCaps)),usage.stack,
+     usage.failed,usage.deferred,usage.minAac==~0u?-1:int(usage.minAac));
    report.printf("[WG] route=%s status=%s handshakes=%u tx=%u rx=%u drops=%u invalid=%u replay=%u stack=%u log_lost=%u\n",
                  wg.route,wg02::label(wg02::status()),wg.handshakes,wg.tx,wg.rx,wg.drops,
                  wg.invalid,wg.replayed,wg.stack,wg.logDrops);
-   report.printf("[WG Q] rejected=%u fin=%u policy=%u stale=%u tx_full=%u rx_full=%u input_fail=%u send_fail=%u rx_busy=%u peak_rx_tx=%u/%u pump_gap_ms=%u udp_open_close=%u/%u\n",
+   report.printf("[WG Q] rejected=%u fin=%u policy=%u stale=%u tx_full=%u rx_full=%u input_fail=%u send_fail=%u rx_busy=%u peak_rx_tx=%u/%u pump_gap_ms=%u udp_open_close=%u/%u udp_throttle=%u\n",
                  wg.rejected,wg.rejectedFin,wg.refused,wg.stale,wg.txFull,wg.rxFull,wg.inputFail,wg.sendFail,
-                 wg.rxBusy,wg.rxPeak,wg.txPeak,wg.pumpGap,wg.opened,wg.closed);
+                 wg.rxBusy,wg.rxPeak,wg.txPeak,wg.pumpGap,wg.opened,wg.closed,wg.udpPressure);
    if(usingBluetooth && playing)logBluetoothStacks(now,mediaNow);
    report.printf("[REPORT] prev=%u span_ms=%u fill=%u/%u fmt_us=%u send_max_us=%u errors=%u\n",
      (unsigned)report.started,(unsigned)report.duration,(unsigned)report.startFill,(unsigned)report.endFill,

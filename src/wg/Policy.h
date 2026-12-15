@@ -27,6 +27,8 @@ inline bool radio(uint32_t ip,unsigned port) {
 inline bool ready(Route r,bool enabled,bool linked) {
     return r==Public || r==Lan || (r==Remote && enabled && linked);
 }
+// Public audio stays on Wi-Fi. Its private side channel can need the VPN.
+inline bool needsTunnel(Route r,bool lan) {return r==Remote || (r==Public && !lan);}
 inline bool liveEpoch(unsigned expected,unsigned current,Route r,bool on) {
     return expected && current==expected && r==Remote && on;
 }

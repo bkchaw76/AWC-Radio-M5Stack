@@ -194,7 +194,7 @@ class Panel {
     const bool wgEnabled=wg02::enabled();
     const auto wgState=wg02::status();
     if(wg02::saveFailed()) error="Could not save setting";
-    if(inMenu && selected==menuCursor && wgEnabled==lastEnabled && wgState==lastState && error==lastError) return;
+    if(inMenu && selected==menuCursor && wgEnabled==lastEnabled && wgState==lastState && error==lastError && artwork==wasArtwork) return;
     refresh.page=Item::Count;
     auto& d=M5.Display;
     if (!inMenu) {
@@ -204,7 +204,7 @@ class Panel {
     }
     for (unsigned i=0;i<unsigned(Item::Count);++i) {
       const auto item=Item(i);
-      const int y=39+int(i)*24;
+      const int y=36+int(i)*24;
       if(item==Item::WireGuard) {
         const auto& palette=displayTheme::colors();
         if(!inMenu || wgEnabled!=lastEnabled) {
@@ -245,8 +245,8 @@ class Panel {
         d.fillCircle(290,y,4,item==active?displayTheme::colors().accent:displayTheme::colors().bg);
     }
     if (!inMenu || error!=lastError) {
-      d.fillRect(8,196,304,20,displayTheme::colors().bg);
-      if (error) text(error,12,206);
+      d.fillRect(96,3,216,21,displayTheme::colors().bg);
+      if (error) text(error,97,14);
     }
     lastEnabled=wgEnabled;
     lastState=wgState;

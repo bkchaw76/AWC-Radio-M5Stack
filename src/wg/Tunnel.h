@@ -15,11 +15,12 @@ struct Tx {
 struct Rx {
     pbuf_custom buf;
     alignas(4) uint8_t bytes[mtu];
+    bool datagram;
 };
 struct Buffers {
     // A 6-entry socket mailbox, 4 queued out-of-order pbufs and room
     // for a retransmission and an in-flight TCP/IP callback. All in PSRAM.
-    static constexpr unsigned txSlots=8,rxSlots=12;
+    static constexpr unsigned txSlots=8,rxSlots=14;
     Tx tx[txSlots];
     Rx rx[rxSlots];
     uint8_t local[4],prefix;
@@ -35,6 +36,8 @@ struct Tunnel {
     std::atomic<unsigned> busy[Buffers::rxSlots]{};
     std::atomic<unsigned> bound{0}, pending{0}, bindings{0};
     std::atomic<unsigned> rejected{0},rejectedFin{0},stale{0},txFull{0},rxFull{0},inputFail{0},sendFail{0},refused{0};
+    // Up to two outstanding datagrams leave all twelve original slots for TCP.
+    std::atomic<unsigned> udpBusy{0},udpPressure{0};
     std::atomic<unsigned> rxBusy{0},rxPeak{0},txPeak{0};
     static void peak(std::atomic<unsigned>& field,unsigned value) {
         unsigned old=field.load();
@@ -66,6 +69,7 @@ struct Tunnel {
         if(slot.length!=p->tot_len || !inner(slot.bytes+16,slot.length,t.ram->local,false)) {
             ++t.refused;return ERR_RTE;
         }
+        if(slot.bytes[16+9]==17 && queued>=2) {++t.udpPressure;return ERR_MEM;}
         peak(t.txPeak,queued+1);
         t.put.store(w+1);
         return ERR_OK;
@@ -119,6 +123,7 @@ struct Tunnel {
     static void release(pbuf *p) {
         auto *r=reinterpret_cast<Rx*>(p);
         auto &t=*self;
+        if(r->datagram) --t.udpBusy;
         --t.rxBusy;
         t.busy[r-t.ram->rx].store(0);
     }
@@ -138,10 +143,14 @@ struct Tunnel {
             ++drops;
             return false;
         }
+        const bool udp=r.bytes[9]==17;
+        if(udp && udpBusy.load()>=2) {++udpPressure;return false;}
         const unsigned len=(r.bytes[2]<<8)|r.bytes[3];
         r.buf.custom_free_function=release;
         auto *p=pbuf_alloced_custom(PBUF_RAW,len,PBUF_REF,&r.buf,r.bytes,mtu);
         if(!p) {++inputFail;++drops;return false;}
+        r.datagram=udp;
+        if(udp) ++udpBusy;
         peak(rxPeak,++rxBusy);
         busy[i].store(1);
         if(tcpip_input(p,&iface)!=ERR_OK) {pbuf_free(p);++inputFail;++drops;return false;}
