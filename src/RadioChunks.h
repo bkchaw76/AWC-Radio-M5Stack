@@ -1,4 +1,5 @@
-#pragma once
+#ifndef AWC_RADIO_CHUNKS_H_INCLUDED
+#define AWC_RADIO_CHUNKS_H_INCLUDED
 #include <stdint.h>
 #include <stddef.h>
 
@@ -193,3 +194,5 @@ class RadioChunks {
     state = State::Bad;
   }
 };
+
+#endif  // AWC_RADIO_CHUNKS_H_INCLUDED
