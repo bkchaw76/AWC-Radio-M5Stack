@@ -35,6 +35,15 @@ No A2DP startup, UDP Now Playing, album downloads, remote TLS or server changes.
    automatic recovery. Power cycle with OFF away from home, check Setup is
    accessible, re-enable and confirm the saved profile still works.
 5. Interrupt Wi-Fi, return to LAN, and inspect recovery and stack margins.
+   Turn the hotspot off for a minute and back on. Check association vs DHCP
+   results, valid-clock-skip or NTP, endpoint DNS, UDP, and handshake timings.
+   [WG PREP] ms is elapsed time (scheduled delay for backoff-ms). Code is the
+   Wi-Fi disconnect reason, socket errno or handshake attempt count where relevant.
+   Independent retry timers grow from 2 to 32 seconds. During recovery check
+   that the switch stays on, the status leaves Connected, and playback resumes.
+   Invalid includes bad authentication and malformed packets. Replay counts
+   authenticated duplicates or stale counters. Other drops include queue pressure,
+   rejected inner packet routes and failed data sends.
    Test the hotspot away from any overlapping home subnet. The LAN probe is a
    reachability check, not server authentication. Protect serial logs (SSID/IP).
 6. Roll back by flashing the tagged WG.01 firmware.bin at 0x10000 without erasing.

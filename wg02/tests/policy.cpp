@@ -19,6 +19,12 @@ int main() {
         assert(!liveEpoch(1,2,Remote,on) && !liveEpoch(1,1,Public,on));
         assert(liveEpoch(1,1,Remote,on)==on);
     }
+    Backoff wifi,tunnel;
+    for(unsigned expected:{2000u,4000u,8000u,16000u,32000u,32000u}) assert(tunnel.take()==expected);
+    assert(wifi.take()==2000 && tunnel.take()==32000);
+    tunnel.reset();
+    assert(tunnel.take()==2000 && wifi.take()==4000);
+    assert(!clockReady(0) && !clockReady(1704067199) && clockReady(1704067200));
     assert(!refresh(119999,0,119000) && refresh(120000,0,119000));
     assert(refresh(15100,100,100) && due(1,UINT32_MAX) && !due(UINT32_MAX,1));
     assert(publicHost("28323.live.streamtheworld.com",80));

@@ -38,6 +38,16 @@ inline bool publicHost(const char* host,unsigned port) {
         (n>=sizeof(suffix) && !strcasecmp(host+n-(sizeof(suffix)-1),suffix));
 }
 inline bool due(uint32_t now,uint32_t deadline) {return int32_t(now-deadline)>=0;}
+struct Backoff {
+    uint32_t wait=2000;
+    uint32_t take() {
+        const uint32_t current=wait;
+        if(wait<32000) wait*=2;
+        return current;
+    }
+    void reset() {wait=2000;}
+};
+inline bool clockReady(int64_t seconds) {return seconds>=1704067200;}
 inline bool refresh(uint32_t now,uint32_t created,uint32_t rx) {
     return now-created>=120000 || now-rx>=15000;
 }

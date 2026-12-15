@@ -20,6 +20,13 @@ assert '44,22,11' in ui and 'on?133:111' in ui and 'wgState!=lastState' in ui
 assert 'p.getBool("enabled",true)' in pump and 'p.putBool("enabled",on)' in pump
 toggle = pump.split('void toggle() {')[1].split('void releaseRoute')[0]
 assert 'invalidate();' in toggle and 'close(' not in toggle and 'stop(' not in toggle
+assert "ESP.restart(" not in app
+for step in ("ntp","endpoint-dns","udp","handshake"):
+    assert 'stage("'+step+'"' in pump
+wifi = (src/'WifiManager.cpp').read_text()
+assert 'stage("association","ok"' in wifi and 'stage("dhcp","ok"' in wifi
+assert 'wifiBackoff.take()' in wifi and 'recovery.take()' in pump
+assert 'clockReady(time(nullptr))' in pump and 'valid-clock-skip' in pump
 assert 'NVS_READONLY' in (src/'wg/Settings.h').read_text()
 assert 'NVS_READWRITE' not in (src/'wg/Settings.h').read_text()
 print("PASS speaker-only, split socket binding, switch persistence, read-only WG.01 profile and public continuity guards")

@@ -1282,19 +1282,7 @@ void loop(){
      resumePcm();
    }
  }
- // A successful connection arms recovery for this boot and clears the outage.
- // With the speaker still off after a reboot, auto-reconnect can keep waiting.
- if(usingBluetooth){
-   if(btConnected)btConnectedThisBoot=true;
-   if(recoveryTimer.due(wifiMenu->intentional(),btConnected,btConnectedThisBoot,
-                                      millis(),btDownSince,BT_RECONNECT_TIMEOUT_MS) &&
-            !a2dpPtr->isConnected()){
-     Serial.println("[BT RECOVERY] Disconnected for 60 seconds; rebooting");
-     Serial.flush();
-     ESP.restart();
-     return;
-   }
- }
+ // No Bluetooth startup or Bluetooth outage reboot in this speaker-only build.
  const bool outputReady=usingBluetooth?btConnected:speakerPcm.active();
  // A2DP transport can start with an empty PCM ring. Leave netWanted tied
  // to the connection so HTTP can fill the AAC ring while media starts.
@@ -1395,8 +1383,9 @@ void loop(){
    decodeCalls=decodeAccepted=decodeUs=decodeMaxUs=pcmOutputUs=0;
    maxCopyMs=0;lastLogMs=now;bytesCopied=0;memoryLine(report,"runtime");
    const auto wg=wg02::stats();
-   report.printf("[WG] route=%s status=%s handshakes=%u tx=%u rx=%u drops=%u stack=%u\n",
-                 wg.route,wg02::label(wg02::status()),wg.handshakes,wg.tx,wg.rx,wg.drops,wg.stack);
+   report.printf("[WG] route=%s status=%s handshakes=%u tx=%u rx=%u drops=%u invalid=%u replay=%u stack=%u log_lost=%u\n",
+                 wg.route,wg02::label(wg02::status()),wg.handshakes,wg.tx,wg.rx,wg.drops,
+                 wg.invalid,wg.replayed,wg.stack,wg.logDrops);
    if(usingBluetooth && playing)logBluetoothStacks(now,mediaNow);
    report.printf("[REPORT] prev=%u span_ms=%u fill=%u/%u fmt_us=%u send_max_us=%u errors=%u\n",
      (unsigned)report.started,(unsigned)report.duration,(unsigned)report.startFill,(unsigned)report.endFill,

@@ -62,9 +62,10 @@ int main() {
     assert(proto.seal(wire,5)==48);
     out(wire,48);
     in(wire,48);
-    wire[47]^=1;assert(!proto.open(plain,wire,48));wire[47]^=1;
+    bool replay=false;
+    wire[47]^=1;assert(!proto.open(plain,wire,48,&replay) && !replay);wire[47]^=1;
     assert(proto.open(plain,wire,48) && !memcmp(plain,"reply",5));
-    assert(!proto.open(plain,wire,48));
+    assert(!proto.open(plain,wire,48,&replay) && replay);
     // Rotate the key and accept one in-flight packet from the previous epoch.
     assert(proto.begin(hello));
     out(&hello,sizeof(hello));
@@ -74,7 +75,7 @@ int main() {
     out(wire,32);
     in(wire,48);
     assert(proto.open(plain,wire,48) && !memcmp(plain,"prior",5));
-    assert(!proto.open(plain,wire,48));
+    assert(!proto.open(plain,wire,48,&replay) && replay);
     in(wire,48);
     assert(proto.open(plain,wire,48) && !memcmp(plain,"fresh",5));
     assert(!proto.open(plain,wire,48));

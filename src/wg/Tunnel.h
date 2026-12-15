@@ -29,20 +29,24 @@ struct Tunnel {
     netif iface;
     Buffers *ram;
     char name[NETIF_NAMESIZE]{};
-    std::atomic<unsigned> added{0}, active{0}, put{0}, take{0}, drops{0};
+    std::atomic<unsigned> added{0}, active{0}, put{0}, take{0}, drops{0}, invalid{0}, replayed{0};
     std::atomic<unsigned> busy[5]{};
     static Tunnel *self;
 
     static err_t output(netif*,pbuf *p,const ip4_addr_t *dst) {
         Tunnel &t=*self;
         const unsigned generation=t.active.load();
-        if(!generation || !t.ram->allowed(reinterpret_cast<const uint8_t*>(&dst->addr)) || p->tot_len>mtu) return ERR_RTE;
+        if(!generation || !t.ram->allowed(reinterpret_cast<const uint8_t*>(&dst->addr)) || p->tot_len>mtu) {
+            ++t.drops;return ERR_RTE;
+        }
         const unsigned w=t.put.load();
         if(w-t.take.load()>=3) {++t.drops; return ERR_MEM;}
         Tx &slot=t.ram->tx[w%3];
         slot.generation=generation;
         slot.length=pbuf_copy_partial(p,slot.bytes+16,p->tot_len,0);
-        if(slot.length!=p->tot_len || !inner(slot.bytes+16,slot.length,t.ram->local,false)) return ERR_RTE;
+        if(slot.length!=p->tot_len || !inner(slot.bytes+16,slot.length,t.ram->local,false)) {
+            ++t.drops;return ERR_RTE;
+        }
         t.put.store(w+1);
         return ERR_OK;
     }
@@ -75,9 +79,16 @@ struct Tunnel {
         while(i<5 && busy[i].load()) ++i;
         if(i==5) {++drops;return false;}
         Rx &r=ram->rx[i];
-        if(!proto.open(r.bytes,data,n)) return false;
+        bool replay=false;
+        if(!proto.open(r.bytes,data,n,&replay)) {
+            if(replay) ++replayed; else ++invalid;
+            return false;
+        }
         if(n==overhead) return true;
-        if(!inner(r.bytes,n-overhead,ram->local,true) || !ram->allowed(r.bytes+12)) return false;
+        if(!inner(r.bytes,n-overhead,ram->local,true) || !ram->allowed(r.bytes+12)) {
+            ++drops;
+            return false;
+        }
         const unsigned len=(r.bytes[2]<<8)|r.bytes[3];
         r.buf.custom_free_function=release;
         auto *p=pbuf_alloced_custom(PBUF_RAW,len,PBUF_REF,&r.buf,r.bytes,mtu);

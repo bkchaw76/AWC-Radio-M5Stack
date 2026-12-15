@@ -24,6 +24,9 @@ namespace radioWifi {
 std::atomic_flag Panel::lock=ATOMIC_FLAG_INIT;
 std::atomic<bool> Panel::visible{false};
 namespace {
+#ifdef AWC_WG02
+std::atomic<unsigned> linkReason{0}, linkTime{0}, ipTime{0}, lostAt{0};
+#endif
 std::atomic<uint32_t> scanEvent{0},ipEvent{0},downEvent{0};
 std::atomic<uint32_t> association{0},passed{0},downAssociation{0};
 void forwardFence(void*,esp_event_base_t,int32_t,void* data) {
@@ -55,10 +58,22 @@ void event(arduino_event_t* e) {
       scanEvent.store(((scanEvent.load()+2u)&~1u) | unsigned(e->event_info.wifi_scan_done.status!=0));
       break;
     case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+#ifdef AWC_WG02
+      linkTime.store(millis());
+#endif
       if(!++association) ++association;
       break;
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP: ipEvent.store(association.load());break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+#ifdef AWC_WG02
+      ipTime.store(millis());
+#endif
+      ipEvent.store(association.load());break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+#ifdef AWC_WG02
+      linkReason.store(e->event_info.wifi_sta_disconnected.reason);
+      lostAt.store(millis());
+      if(ipEvent.load()) wg02::stage("wifi","disconnected",lostAt.load()-ipTime.load(),linkReason.load());
+#endif
       ipEvent.store(0);
       downAssociation.store(association.load());
       ++downEvent;
@@ -157,6 +172,13 @@ void Manager::request(Action next) {
   if(!automatic || visible()) view(Page::Busy,initialized()?"Pausing playback":"Preparing Wi-Fi");
 }
 #ifdef AWC_WG02
+void Manager::scheduleRetry() {
+  wg02::joining(false);
+  retryWait=wifiBackoff.take();
+  lastAuto=millis();
+  retryLater=true;
+  wg02::stage("wifi","backoff-ms",retryWait);
+}
 // Use WG.01's Wi-Fi only as a final transient candidate. Never copy the
 // VPN keys or overwrite a radio profile, including a manually disabled one.
 bool Manager::tryProofWifi(bool start) {
@@ -179,14 +201,26 @@ void Manager::recover() {
   if(!idle() || visible() || !initialized() || suspended || retryLater ||
 #ifdef AWC_WG02
      (store.current.next(0)<0 && !tryProofWifi(false)) ||
+     millis()-lostAt.load()<2000 || hasIP()) return;
 #else
-     store.current.next(0)<0 ||
+     store.current.next(0)<0 || millis()-lastAuto<10000 || hasIP()) return;
 #endif
-     millis()-lastAuto<10000 || hasIP()) return;
   request(Action::Auto);
-  resume=hadPlayback; // preserve demand across link loss, including the cooldown
+#ifdef AWC_WG02
+  resume=true; // recover() is requested only by the active HTTP worker
+#else
+  resume=hadPlayback;
+#endif
+  // preserve demand across link loss, including the cooldown
 }
 void Manager::startAuto() {
+#ifdef AWC_WG02
+  if(current.ssid[0] && authenticated(current)) {
+    wg02::stage("wifi","reuse-ip",0);
+    checkServer();
+    return;
+  }
+#endif
   tried=0;
   lastAuto=millis();
   const int index=store.current.next(tried);
@@ -262,6 +296,14 @@ void Manager::afterDrain() {
 }
 
 void Manager::failed(const char* why) {
+#ifdef AWC_WG02
+  wg02::joining(false);
+  if(phase==Phase::Join) {
+    const unsigned code=downSerial!=downEvent.load()?linkReason.load():0;
+    wg02::stage(awaitingDhcp?"dhcp":"association",why,
+                millis()-(awaitingDhcp?linkAt:attempt.start),code);
+  } else wg02::stage("wifi-drain",why,millis()-since);
+#endif
   WiFi.disconnect(false,false);
   wipe(&candidate,sizeof(candidate));
   online=server=false;
@@ -280,11 +322,19 @@ void Manager::failed(const char* why) {
   wifi_config_t blank{};
   esp_wifi_set_config(WIFI_IF_STA,&blank);
   phase=Phase::Idle;
+#ifdef AWC_WG02
+  if(!cancel && action==Action::Auto && (background || !initialized())) {
+    scheduleRetry();
+    if(!initialized()) view(Page::Message,"Wi-Fi retry pending");
+    return;
+  }
+#else
   if(background && !cancel) {
     lastAuto=millis();
     retryLater=true;
     return;
   }
+#endif
   cancel=automatic=false;
   view(Page::Message,action==Action::Restore?"Restore failed. Choose network":why);
 }
@@ -372,6 +422,12 @@ void Manager::complete(bool reachable) {
     if(boot && !storageOK) view(Page::Message,"Connected. Save failed");
     else if(boot || (automatic && !visible())) view(Page::Closed);
     else view(Page::Message,failure?failure:storageOK?"Connected":"Connected. Save failed");
+#ifdef AWC_WG02
+  } else if(!cancel && !online && (background || (action==Action::Auto && !initialized()))) {
+    scheduleRetry();
+    if(!initialized()) view(Page::Message,"Wi-Fi retry pending");
+    return;
+#endif
   } else if(background && !cancel) {
     // A returning AP may precede the radio server. Retry the server alone
     // while associated, without disconnecting again or resuming old audio.
@@ -395,7 +451,11 @@ void Manager::tick(bool wasPlaying) {
   }
   switch(phase) {
     case Phase::Idle:
+#ifdef AWC_WG02
+      if(retryLater && now-lastAuto>=retryWait) {
+#else
       if(retryLater && now-lastAuto>=(online?3000u:10000u)) {
+#endif
         retryLater=false;
         if(!suspended) request(hasIP()?Action::Retry:Action::Auto);
         else if(hasIP()) checkServer();
@@ -443,6 +503,11 @@ void Manager::tick(bool wasPlaying) {
         barrier=0;
         break;
       }
+#ifdef AWC_WG02
+      wg02::joining(true);
+      wg02::stage("association","start",0);
+      awaitingDhcp=false;
+#endif
       attempt.begin(now,association.load());
       downSerial=downEvent.load();
       phase=Phase::Join;
@@ -455,7 +520,20 @@ void Manager::tick(bool wasPlaying) {
     }
     case Phase::Join: {
       const uint32_t ip=ipEvent.load();
+#ifdef AWC_WG02
+      if(!awaitingDhcp && association.load()!=attempt.baseline) {
+        linkAt=linkTime.load();
+        awaitingDhcp=true;
+        wg02::stage("association","ok",linkAt-attempt.start);
+        wg02::stage("dhcp","start",0);
+      }
+      if(cancel || attempt.expired(now)) {
+        failed(cancel?"Cancelled":awaitingDhcp?"DHCP timeout":"Association timeout");
+        break;
+      }
+#else
       if(cancel || attempt.expired(now)) {failed(cancel?"Cancelled":"Connection timed out");break;}
+#endif
       if(visible() && !ip && WiFi.status()==WL_IDLE_STATUS && notice &&
          strcmp(notice,"Waiting for IP")) {
         notice="Waiting for IP";dirty=true;
@@ -465,6 +543,11 @@ void Manager::tick(bool wasPlaying) {
       if(downSerial!=downEvent.load()) attempt.baseline=downAssociation.load();
       const bool verified=ip && ip!=attempt.baseline && authenticated(candidate);
       if(attempt.accept(ip,verified,ip==ipEvent.load() && ip==association.load())) {
+#ifdef AWC_WG02
+        wg02::joining(false);
+        wg02::stage("dhcp","ok",ipTime.load()-linkAt);
+        wifiBackoff.reset();
+#endif
         online=true;
         WiFi.setSleep(true);
         if(action!=Action::Restore && slot>=0) storageOK=store.save(slot,candidate);
@@ -473,6 +556,9 @@ void Manager::tick(bool wasPlaying) {
         checkServer();
       } else if(downSerial!=downEvent.load() && now-attempt.start>=1000 &&
                 (WiFi.status()==WL_NO_SSID_AVAIL || WiFi.status()==WL_CONNECT_FAILED)) {
+#ifdef AWC_WG02
+        if(awaitingDhcp) {failed("Link lost during DHCP");break;}
+#endif
         failed(WiFi.status()==WL_NO_SSID_AVAIL?"Network unavailable":"Authentication failed");
       }
       break;
@@ -638,6 +724,9 @@ void Manager::back() {
 }
 void Manager::input(bool left,bool right,bool select,bool hold) {
   if(!visible()) return;
+#ifdef AWC_WG02
+  if(retryLater && (left || right || select || hold)) retryLater=false;
+#endif
   if(hold) {back();return;}
   if(editing()) {
     const int key=keyboard.sample(M5.Touch);

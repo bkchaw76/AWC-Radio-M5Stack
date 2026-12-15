@@ -72,16 +72,19 @@ struct Protocol {
         wireguard_encrypt_packet(packet+16,packet+16,padded,&k);
         return padded+overhead;
     }
-    bool open(uint8_t *out,const uint8_t *packet,unsigned n) {
+    bool open(uint8_t *out,const uint8_t *packet,unsigned n,bool* replay=nullptr) {
+        if(replay) *replay=false;
         if(n<overhead || n>maxPacket || wireguard_get_message_type(packet,n)!=MESSAGE_TRANSPORT_DATA) return false;
         auto& k=memcmp(packet+4,&peer().curr_keypair.local_index,4)
             ? peer().prev_keypair : peer().curr_keypair;
         if(!k.valid || !k.receiving_valid || memcmp(packet+4,&k.local_index,4) ||
            wireguard_expired(k.keypair_millis,REJECT_AFTER_TIME)) return false;
         uint64_t seq=U8TO64_LITTLE(packet+8);
-        return seq<REJECT_AFTER_MESSAGES &&
-               wireguard_decrypt_packet(out,packet+16,n-16,seq,&k) &&
-               wireguard_check_replay(&k,seq);
+        if(seq>=REJECT_AFTER_MESSAGES || !wireguard_decrypt_packet(out,packet+16,n-16,seq,&k))
+            return false;
+        if(wireguard_check_replay(&k,seq)) return true;
+        if(replay) *replay=true;
+        return false;
     }
 };
 }

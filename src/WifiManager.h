@@ -72,6 +72,10 @@ class Manager {
   void startAuto();
 #ifdef AWC_WG02
   bool tryProofWifi(bool start);
+  wg02::Backoff wifiBackoff;
+  uint32_t retryWait=2000, linkAt=0;
+  bool awaitingDhcp=false;
+  void scheduleRetry();
 #endif
   void back();
 };
