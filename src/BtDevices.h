@@ -128,6 +128,24 @@ struct List {
 
 enum class Phase : uint8_t { Idle, Searching, Cancelling, Dialing, Linked, Closing, Removing };
 enum class Op : uint8_t { None, Scan, Cancel, Connect, Disconnect, Remove };
+// IDF 4.4.7 btc_dm_acl_link_stat ORs the controller code with 0x100.
+// Keep missing events distinct from success. Never infer status from duration.
+inline int hci(unsigned status) {
+  return (status & ~255u)==0x100u ? int(status&255u) : -1;
+}
+struct LinkEvidence {
+  int acl=-1,reason=-1,auth=-1,disc=-1;
+  uint32_t aclAt=0;
+  const char* outcome(bool closing,bool timedOut,bool linked) const {
+    if(closing)return timedOut?"app-timeout":"cancel";
+    if(auth>0)return "auth-failed";
+    if(linked)return reason==0x13?"remote-close":"link-loss";
+    if(acl==4)return "page-timeout";
+    if(acl>=0x0d && acl<=0x0f)return "remote-reject";
+    if(acl>0)return "controller";
+    return acl==0?"profile-failed":"no-acl-status";
+  }
+};
 struct Policy {
   Store saved;
   List list;
@@ -137,7 +155,7 @@ struct Policy {
   bool pendingScan=false,dirty=false,manual=false,resumeAfterBrowse=false;
   unsigned attempts=0,losses=0,connections=0,retries=0,stopRetries=0;
   uint32_t since=0,retryAt=0;
-  bool waiting=false,removingOther=false;
+  bool waiting=false,removingOther=false,timedOut=false;
   uint32_t removalStarted=0;
   const char* notice="";
   bool scanning() const {return phase==Phase::Searching || phase==Phase::Cancelling;}
@@ -145,6 +163,7 @@ struct Policy {
     return saved.enabled && !pendingScan && target.id.valid() && target.id==current.id && erase!=current.id;
   }
   bool active() const {return phase==Phase::Linked && desired();}
+  bool handoff(bool connectedNow,bool started) const {return active() && connectedNow && started;}
   void restore() {
     list.reset(saved);
     const int i=saved.find(saved.last);
@@ -152,7 +171,7 @@ struct Policy {
   }
   void power(bool on) {
     if(on!=bool(saved.enabled))dirty=true;
-    saved.enabled=on;
+    saved.enabled=on;retries=0;
     pendingScan=waiting=manual=resumeAfterBrowse=false;
     target={};notice="";
     const int i=saved.find(saved.last);
@@ -174,7 +193,7 @@ struct Policy {
   void choose(Device dev) {
     if(!saved.enabled || erase.valid())return;
     if(saved.find(dev.id)<0 && saved.count>=maxSaved){notice="Saved list full";return;}
-    target=dev;manual=true;pendingScan=waiting=resumeAfterBrowse=false;notice="";
+    target=dev;manual=true;retries=0;pendingScan=waiting=resumeAfterBrowse=false;notice="";
   }
   void disconnect() {
     target={};manual=waiting=pendingScan=resumeAfterBrowse=false;notice="";
@@ -212,10 +231,19 @@ struct Policy {
       waiting=true;
     }
   }
-  void gone(uint32_t now) {
+  void gone(uint32_t now,int acl=-1,unsigned spread=0) {
     if(phase==Phase::Linked && desired()){
       ++losses;failure(now,"Link lost");
-    }else if(phase==Phase::Dialing && desired())failure(now,"Connection failed");
+    }else if(phase==Phase::Dialing && desired()){
+      // Only retry a manual request on a confirmed controller page timeout.
+      // Keep automatic reconnect's capped backoff. Vary the retry phase.
+      if(manual && acl==4 && retries<2){
+        retryAt=now+(3000u<<retries);
+        ++retries;
+        waiting=true;notice="Retrying";
+      }else failure(now,"Connection failed");
+      if(waiting && acl==4)retryAt+=spread%1000;
+    }
     current={};phase=Phase::Idle;
   }
   void linked(uint32_t now) {
@@ -249,7 +277,8 @@ struct Policy {
         removingOther=true;removalStarted=now;return Op::Remove;
       }
       if(desired() && now-since<22000)return Op::None;
-      if(desired())failure(now,phase==Phase::Linked?"Media timeout":"Connect timeout");
+      timedOut=desired();
+      if(timedOut)failure(now,phase==Phase::Linked?"Media timeout":"Connect timeout");
       phase=Phase::Closing;since=now;stopRetries=0;return Op::Disconnect;
     }
     if(phase!=Phase::Idle || !ready)return Op::None;
@@ -258,7 +287,7 @@ struct Policy {
     if(!allow || !saved.enabled)return Op::None;
     if(pendingScan){phase=Phase::Searching;since=now;list.reset(saved);return Op::Scan;}
     if(!target.id.valid() || (waiting && int32_t(now-retryAt)<0))return Op::None;
-    current=target;phase=Phase::Dialing;since=now;waiting=false;++attempts;notice="";
+    current=target;timedOut=false;phase=Phase::Dialing;since=now;waiting=false;++attempts;notice="";
     return Op::Connect;
   }
 };

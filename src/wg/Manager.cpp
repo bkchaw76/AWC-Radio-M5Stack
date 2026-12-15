@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <new>
 #include "Settings.h"
+#include "../RadioActivity.h"
 #include "Tunnel.h"
 #include "Manager.h"
 #include <lwip/dns.h>
@@ -76,6 +77,7 @@ static StaticQueue_t events;
 static uint8_t storage[16*sizeof(Event)];
 static QueueHandle_t messages;
 void stage(const char* name,const char* result,uint32_t milliseconds,unsigned code) {
+    if(!strcmp(name,"handshake"))radioHealth::mark(radioHealth::Handshake);
     Event e{name,result,milliseconds,code};
     if(!messages || xQueueSend(messages,&e,0)!=pdTRUE) ++missedLogs;
 }

@@ -188,3 +188,21 @@ Check memory, timing, both routes and devices per wg04/README.md.
 WG.03.1 device reference was 145–150 KB free internal, largest block 110580,
 HTTP/WG/UI margins 1272/4496/1384 bytes. These are not WG.04 results.
 Hardware stability requires physical validation. No WG.05 or server changes.
+
+## WG.04.1 reliability experiment
+
+Rollback tag WG.04 at e1e9616cb86e646427293b648e234b8e319b06f3,
+Actions 49567713136. Preserve WG.03.1 and the companion server.
+The IDF page timer is 5120 ms. Only classify a page timeout on GAP HCI 4.
+Do not infer it from elapsed time, alter coexistence or extend the 22 s timer.
+Keep a single owner, speaker until STARTED, no retries before disconnect,
+and no repeated controller startup. Delay optional artwork during negotiation.
+Retain all audio, RSSI, historical heap, credit and tunnel pressure gates.
+Only a due credit needs an idle tunnel. Queue pressure alone does not erase
+the independent four-sample memory history.
+A Bluetooth refill never flushes PCM or bypasses a session boundary.
+Keep ordinary 500 ms dead and 5 s idle handling. Allow one owner-checked
+renewal per prolonged refill episode. See wg041/README.md for rearming,
+task residency sampling, diagnostic limits and physical acceptance.
+Use only the pinned .56 PSRAM-first SDK. Keep tick code IRAM-safe and
+do not put task samples or hook state in PSRAM. One Actions build only.

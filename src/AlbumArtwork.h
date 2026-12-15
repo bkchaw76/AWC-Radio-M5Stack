@@ -7,6 +7,7 @@
 #include "wg/Manager.h"
 #include "wg/Feed.h"
 #include "ArtworkBudget.h"
+#include "RadioActivity.h"
 #include "ArtworkSelection.h"
 #ifndef AWC_UDP_ARTWORK_SD_CACHE
 #define AWC_UDP_ARTWORK_SD_CACHE 1
@@ -43,15 +44,24 @@ struct Job {
 
   bool current() const { return request.current() && request.artworkEnabled.load() && fd>=0 && path && path==wg02::metadataPath(); }
 
-  bool safe(bool opening = false) const {
-    return current() && !request.playbackGate(request.station, opening).reason &&
-           heap_caps_get_free_size(internalCaps) >= (opening ? 10240 : 8192) &&
-           heap_caps_get_largest_free_block(internalCaps) >= (opening ? 4096 : 3072);
+  const char* blocked(bool opening=false) const {
+    if(!current())return "session";
+    if(radioHealth::negotiating.load())return "negotiating";
+    const auto gate=request.playbackGate(request.station,opening);
+    if(gate.reason)return gate.reason;
+    if(heap_caps_get_free_size(internalCaps)<(opening?10240:8192) ||
+       heap_caps_get_largest_free_block(internalCaps)<(opening?4096:3072))return "heap";
+    return nullptr;
   }
+  bool safe(bool opening=false) const {return !blocked(opening);}
 };
 
 class Client {
  public:
+  // Stable storage in UdpMetadata, installed before the display task starts.
+  Progress* flow=nullptr;
+  uint32_t selectedAt=0,offeredAt=0;
+  bool trackingOffer=false;
   M5Canvas* image() {
     return work_ && !work_->hidden && work_->valid(work_->image) ? &work_->canvas : nullptr;
   }
@@ -76,6 +86,7 @@ class Client {
   }
 
   bool cancel(bool release = false) {
+    trackingOffer=false;
     if (!work_) return false;
     auto& s = *work_;
     const bool shown = image() != nullptr;
@@ -117,14 +128,22 @@ class Client {
       }
       return false;
     }
+    if(!flow)return false;
+    if(!trackingOffer){
+      offeredAt=millis();trackingOffer=true;
+      *flow=Progress{};flow->since=offeredAt;flow->offered=offeredAt-selectedAt;
+    }
     if (!work_) {
       const uint32_t tick = millis();
       if (checked_ && uint32_t(tick - checkedAt_) < 250) return false;
       checked_ = true;
       checkedAt_ = tick;
       if (critical(heap_caps_get_minimum_free_size(internalCaps))) return false;
-      if (!job.safe() || heap_caps_get_free_size(internalCaps) < 10240 ||
+      const char* why=job.blocked();
+      if (why || heap_caps_get_free_size(internalCaps) < 10240 ||
           heap_caps_get_largest_free_block(internalCaps) < 4096) {
+        flow->defer(why);
+        ++deferrals_;
         report(millis(), "open-paused");
         return false;
       }
@@ -143,7 +162,13 @@ class Client {
     const uint32_t now = millis();
     if (!s.matches(job.request.stationGeneration,title,artist) ||
         memcmp(s.image.id,job.id,artworkUdp::idSize)) {
+      const bool initial=!s.active;
+      if(!initial)offeredAt=now;
       changed=cancel();
+      trackingOffer=true;
+      if(!initial)*flow=Progress{};
+      flow->since=offeredAt;
+      flow->offered=offeredAt-selectedAt;
       s.active=true;
       s.generation=job.request.stationGeneration;
       strlcpy(s.title,title,sizeof(s.title));
@@ -201,6 +226,7 @@ class Client {
       return true;
     }
 
+    flow->stage=unsigned(s.stage);
     if (s.stage == Stage::Done) {
       if (uint32_t(now - checkedAt_) >= 1000) {
         checkedAt_ = now;
@@ -214,6 +240,7 @@ class Client {
     }
     const bool network = s.stage == Stage::Download;
     if (!due(now,network?s.nextPoll:s.nextDisk)) return changed;
+    flow->age=now-flow->since;
     const uint32_t started=micros();
     if(network) s.nextPoll=now+100;
     else s.nextDisk=now+100;
@@ -221,7 +248,9 @@ class Client {
     if(critical(low)) return changed;
     const bool dipped=low<s.low;
     s.low=low;
-    if(dipped || !job.safe(s.decoded)) {
+    const char* why=dipped?"heap":job.blocked(s.decoded);
+    if(why) {
+      flow->defer(why);
       ++s.deferred;++deferrals_;
       s.budget.reset();
       s.nextDisk=s.nextPoll=now+500;
@@ -239,16 +268,25 @@ class Client {
     if(network) {
       if(s.token!=job.token) {s.token=job.token;download(s);}
       const auto gate=job.request.playbackGate(job.request.station,true);
-      if(gate.reason || !wg03::canRequest(gate.compressed,gate.pcm,
-          job.path!=1 && !job.request.singaporeMetadata,wg02::roomForArtwork())) {
+      // Check current audio and link limits even during credit spacing.
+      // A true audio or memory dip invalidates the qualification window.
+      const bool remoteGta=job.path!=1 && !job.request.singaporeMetadata;
+      if(gate.reason || !wg03::canRequest(gate.compressed,gate.pcm,remoteGta,true)){
+        flow->defer(gate.reason?gate.reason:"compressed-buffer");
         ++deferrals_;
         s.budget.reset();
         s.deadline=now+60000;
         s.nextPoll=now+300;
         return changed;
       }
-      if(!s.budget.ready(now,heap_caps_get_free_size(internalCaps),
-                         heap_caps_get_largest_free_block(internalCaps),low)) return changed;
+      const unsigned heap=heap_caps_get_free_size(internalCaps);
+      const unsigned largest=heap_caps_get_largest_free_block(internalCaps);
+      const bool ready=s.budget.ready(now,heap,largest,low);
+      if(heap<10240 || largest<4096){++flow->memory;return changed;}
+      if(!flow->grant(due(now,s.nextCredit),ready,wg02::roomForArtwork())){
+        if(ready && due(now,s.nextCredit)){++deferrals_;s.deadline=now+60000;}
+        return changed;
+      }
     }
 
     switch (s.stage) {
@@ -261,7 +299,7 @@ class Client {
         break;
 #endif
       case Stage::Download:
-        if (due(now,s.nextCredit) && job.safe()) requestChunk(s,job,now);
+        if (job.safe()) requestChunk(s,job,now);
         break;
       case Stage::Decode:
         // Let lwIP reclaim buffers before entering the JPEG decoder.
@@ -282,6 +320,8 @@ class Client {
   }
 
   void displayed(uint32_t elapsed) {
+    radioHealth::mark(radioHealth::Lcd);
+    if(flow){flow->lcd=elapsed;flow->age=millis()-flow->since;}
     trace("[ART LCD] region_us=%u t=%u\n", elapsed, unsigned(millis()));
   }
 
@@ -365,6 +405,8 @@ class Client {
     auto& s=*work_;
     if(!s.image.accept(data,length,token,s.nonce)) {++rejected_;return;}
     ++received_;
+    ++flow->received;
+    if(now-flow->last>flow->maxReply)flow->maxReply=now-flow->last;
     s.attempts=0;
     s.nextCredit=now+350;
     if(!s.image.complete()) return;
@@ -396,6 +438,9 @@ class Client {
     artworkUdp::write32(packet + 24, s.nonce);
     packet[28] = uint8_t(s.image.next());
     if(!job.current()) return;
+    radioHealth::mark(radioHealth::Download);
+    if(!flow->sent)flow->first=now-flow->since;
+    ++flow->sent;flow->last=now;
     if(::send(job.fd,packet,sizeof(packet),MSG_DONTWAIT)!=int(sizeof(packet))) ++failures_;
     if(s.attempts++) ++retries_;
     s.nextCredit=now+1100;
@@ -415,6 +460,7 @@ class Client {
   void readCache(Work& s) {
     using Result = ArtworkCache::Result;
     const uint32_t start = micros();
+    radioHealth::mark(radioHealth::SD);
     const Result result = s.stage == Stage::Read ? s.cache.readBlock(s.image) :
         (displayCacheReady() ? s.cache.lookup(s.image) : Result::Miss);
     s.readUs += micros() - start;
@@ -425,6 +471,7 @@ class Client {
       return;
     }
     const bool hit = result == Result::Hit;
+    flow->read=s.readUs;flow->hit=hit;
     trace("[ART SD] hit=%u read_us=%u heap=%u min=%u\n", unsigned(hit), s.readUs,
           unsigned(heap_caps_get_free_size(internalCaps)),
           unsigned(heap_caps_get_minimum_free_size(internalCaps)));
@@ -475,12 +522,14 @@ class Client {
 
   bool decode(Work& s, const Job& job, uint32_t now) {
     const uint32_t started = micros();
+    radioHealth::mark(radioHealth::Jpeg);
     Decoder io{s, job, 0, now, false};
     lgfxJdec dec{};
     const bool ok = lgfx_jd_prepare(&dec, readJpeg, s.jpegPool, sizeof(s.jpegPool), &io) == JDR_OK &&
                     dec.width == sourceSide && dec.height == sourceSide &&
                     lgfx_jd_decomp(&dec, drawJpeg, 0) == JDR_OK;
     decodeUs_ = micros() - started;
+    flow->jpeg=decodeUs_;
     trace("[ART JPEG] t=%u elapsed_us=%u bytes=%u cache=%u ok=%u paused=%u\n",
           unsigned(millis()), decodeUs_, unsigned(s.image.size), unsigned(s.fromCache),
           unsigned(ok), unsigned(io.interrupted));
@@ -512,10 +561,18 @@ class Client {
 #if AWC_UDP_ARTWORK_SD_CACHE
   void saveCache(Work& s) {
     using Result = ArtworkCache::Result;
+    radioHealth::mark(radioHealth::SD);
+    if(!s.writes)flow->sdStart=millis();
+    const bool writing=s.cache.writingData();
+    const uint32_t cpu=radioHealth::displayTicks();
     const uint32_t start = micros();
     const Result result = s.cache.save(s.image, s.saved);
     const uint32_t elapsed = micros() - start;
     s.writeUs += elapsed;
+    flow->sdCpu+=radioHealth::displayTicks()-cpu;
+    flow->sdSpan=millis()-flow->sdStart;
+    flow->sdUs=s.writeUs;
+    if(writing)flow->dataUs+=elapsed;
     if (elapsed > s.maxWriteUs) s.maxWriteUs = elapsed;
     ++s.writes;
     vTaskDelay(1);

@@ -7,6 +7,7 @@
 #include "MetadataUdpPacket.h"
 #include "SingaporeMetadata.h"
 #include "AlbumArtwork.h"
+#include "PeriodicReport.h"
 #include "wg/SongHint.h"
 #include "BtMenu.h"
 
@@ -718,6 +719,8 @@ void pollMetadata(View& view, const NowPlayingRequest& request, const char* stre
 albumArtwork::Client album;
 struct UdpMetadata : wg03::Feed {
   wg03::SongHint hint;
+  albumArtwork::Progress flow,published;
+  bool updated=false;
   unsigned hintTx=0;
   static_assert(wg03::SongHint::limit==SingaporeText::fieldLimit,"use exactly the audible fields");
   uint8_t bytes[artworkUdp::packetLimit+1];
@@ -757,6 +760,11 @@ void sampleDisplayResources(uint32_t now) {
     unsigned(uxTaskGetStackHighWaterMark(nullptr))};
   if(!sampling.test_and_set(std::memory_order_acquire)) {
     sampled=next;
+    auto& u=*udpMetadata;
+    if(memcmp(&u.published,&u.flow,sizeof(u.flow))){
+      u.published=u.flow;
+      u.updated=true;
+    }
     sampling.clear(std::memory_order_release);
   }
 }
@@ -816,6 +824,8 @@ void serviceFeed(const NowPlayingRequest& request,const char* name,const View& v
   if(udp.hint.select(artwork && positioned,view.title,view.artist)) udp.clear();
   if(udp.select(request.stationGeneration,request.station,artwork,now)) {
     udp.hint.pending=0;
+    album.selectedAt=now;
+    album.trackingOffer=false;
     ++udp.subscriptions;
     udp.nextPoll=now;
   }
@@ -904,6 +914,26 @@ DisplayResources displayResources() {
   return last;
 }
 
+// Copy a small snapshot under the display statistics guard. Never wait
+// for the display task or hold the guard during formatting.
+void reportArtworkProgress(PeriodicReport& out){
+#if AWC_UDP_METADATA && AWC_UDP_ARTWORK
+  if(!udpMetadata || sampling.test_and_set(std::memory_order_acquire))return;
+  const bool changed=udpMetadata->updated;
+  const auto p=udpMetadata->published;
+  udpMetadata->updated=false;
+  sampling.clear(std::memory_order_release);
+  if(!changed)return;
+  out.printf("[ART FLOW] stage=%u lease_ms=%u age_ms=%u first_ms=%u req=%u rx=%u reply_max_ms=%u hit=%u\n",
+    p.stage,p.offered,p.age,p.first,p.sent,p.received,p.maxReply,p.hit);
+  out.printf("[ART HOLD] aac=%u pcm=%u rssi=%u queue=%u heap=%u bt=%u other=%u warm=%u\n",
+    p.audio,p.pcm,p.signal,p.queue,p.memory,p.bt,p.other,p.warm);
+  if(p.jpeg || p.sdUs || p.read)
+    out.printf("[ART COST] read_us=%u jpeg_us=%u lcd_us=%u sd_ms=%u calls_us=%u data_us=%u ui_ticks=%u\n",
+      p.read,p.jpeg,p.lcd,p.sdSpan,p.sdUs,p.dataUs,p.sdCpu);
+#endif
+}
+
 // Display task only. No UI traffic may outlive its Wi-Fi session.
 void suspendNowPlayingNetwork() {
 #if AWC_UDP_METADATA
@@ -921,6 +951,7 @@ void prepareNowPlayingMetadata() {
     if(storage) {
       udpMetadata=new(storage) UdpMetadata;
       udpMetadata->token=esp_random();
+      album.flow=&udpMetadata->flow;
     } else Serial.println("[NOW UDP] PSRAM unavailable");
   }
 #endif

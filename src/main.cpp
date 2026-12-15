@@ -21,6 +21,7 @@
 #include "SingaporeMetadata.h"
 #include "VolumeOverlay.h"
 #include "PeriodicReport.h"
+#include "RadioTelemetry.h"
 #include "TouchTrace.h"
 #include "Core2Buttons.h"
 #include "SetupPanel.h"
@@ -867,12 +868,16 @@ static void sampleDisplayAudio(bool playing, uint32_t now){
 // Only awc-http touches the client and parser. Sample small counters from
 // loopTask, keeping printf and its stack use off the HTTP receive path.
 static RadioChunks radioChunks;
+static radioHealth::Refill refill;
+static radioHealth::Renewal renewal;
 static wg02::RadioSocket* wgStream=nullptr;
 static_assert(wg02::remoteTarget<=NET_CAP,"remote prefill must fit");
 static std::atomic<unsigned> streamTarget{RECOVERY_PREFILL},openedAt{0};
 struct RadioRxStats {
  std::atomic<unsigned> gap{0}, poll{0}, readUs{0}, ring{0}, fence{0};
  std::atomic<unsigned> phase{0}, idle{0}, left{0}, raw{0}, cause{0};
+ std::atomic<unsigned> refresh{0};
+ std::atomic<unsigned> polls{0},empty{0},peakOffer{0},maxIdle{0},late{0},session{0};
  bool offered=false;
  uint32_t previous=0; // time after the previous receive call, HTTP task only
 
@@ -895,9 +900,12 @@ struct RadioRxStats {
    report.printf("[HTTP RX] state=%s idle_ms=%u raw=%u left=%u gap_ms=%u poll_us=%u read_us=%u full=%u boundary=%u\n",
      name(phase.load()),idle.load(),raw.load(),left.load(),gap.exchange(0),
      poll.exchange(0),readUs.exchange(0),ring.exchange(0),fence.exchange(0));
+   report.printf("[FLOW] session=%u polls=%u empty=%u offer_max=%u idle_max_ms=%u late_ms=%u holds=%u holding=%u pause_ms=%u\n",
+     session.load(),polls.exchange(0),empty.exchange(0),peakOffer.exchange(0),maxIdle.exchange(0),late.exchange(0),
+     refill.entries,unsigned(refill.holding),refill.holding?unsigned(millis()-refill.began):refill.lastPause);
    unsigned c=cause.exchange(0);
-   if(c)report.printf("[HTTP CAUSE] state=%s raw=%u tcp=%u wifi=%u\n",
-     name(c&15u),(c>>8)&65535u,(c>>4)&1u,(c>>5)&1u);
+   if(c)report.printf("[HTTP CAUSE] state=%s raw=%u tcp=%u wifi=%u refill_timeout=%u\n",
+     name(c&15u),(c>>8)&65535u,(c>>4)&1u,(c>>5)&1u,(c>>6)&1u);
  }
 };
 static RadioRxStats radioRx;
@@ -912,6 +920,9 @@ static __attribute__((noinline)) size_t pollRadio(uint8_t* buf,size_t capacity,u
  if(remote)wgStream->advance(now,radioChunks);
  const int avail=remote?wgStream->offered(radioChunks):urlPtr->available();
  radioRx.offered=avail>0;
+ ++radioRx.polls;
+ if(avail>0)RadioRxStats::peak(radioRx.peakOffer,unsigned(avail));
+ else ++radioRx.empty;
  const uint32_t polled=micros();
  const size_t count=avail>0?min((size_t)avail,capacity):0;
  const size_t wire=count?(remote?size_t(wgStream->payload(radioChunks,buf,count)):urlPtr->readBytes(buf,count)):0;
@@ -925,6 +936,7 @@ static __attribute__((noinline)) size_t pollRadio(uint8_t* buf,size_t capacity,u
  radioRx.raw.store(radioChunks.phase()==RadioChunks::Phase::Plain?
    (avail>int(wire)?unsigned(avail)-unsigned(wire):0u):radioChunks.pending());
  radioRx.idle.store(radioRx.previous-last);
+ RadioRxStats::peak(radioRx.maxIdle,radioRx.previous-last);
  return wire;
 }
 
@@ -1053,6 +1065,7 @@ static void networkTask(void*){
      }
      opening=false;
      streamTarget.store(wg02::prefill(remote,RECOVERY_PREFILL));
+     radioRx.session=attempts;
      openedAt.store(millis());
      streamStation.store(currentStation);
      netOnline=true;last=millis();deadPending=false;
@@ -1086,25 +1099,34 @@ static void networkTask(void*){
                 (!wire && !httpClientPtr->connected() && !radioRx.offered));
    if(dead){if(!deadPending){deadPending=true;deadSince=now;}}
    else deadPending=false;
-   if((deadPending && now-deadSince>=500)||now-last>=5000||WiFi.status()!=WL_CONNECTED){
+   // One stale-session-proof request, consumed by the sole socket owner.
+   const unsigned requested=radioRx.refresh.load();
+   const bool exhausted=requested && radioRx.refresh.exchange(0)==attempts &&
+       !boundary.load() && !deadPending && now-last<5000 && netFill()<streamTarget.load();
+   if((deadPending && now-deadSince>=500)||now-last>=5000||WiFi.status()!=WL_CONNECTED||exhausted){
      const int pending=remote?vpn.available():httpClientPtr->available();
      const bool connected=remote?vpn.step==wg02::Stream::Audio:httpClientPtr->connected();
+     radioHealth::mark(radioHealth::Recover);
      radioRx.cause.store(0x80000000u | unsigned(radioChunks.phase()) |
-       (connected?16u:0u) | (WiFi.status()==WL_CONNECTED?32u:0u) |
+       (connected?16u:0u) | (WiFi.status()==WL_CONNECTED?32u:0u) | (exhausted?64u:0u) |
        ((pending>0?unsigned(pending):0u)&65535u)<<8);
      radioRx.pause(9);
      Serial.printf("[NET RECOVERY] dead=%d idle=%u fill=%u\n",dead,(unsigned)(now-last),(unsigned)netFill());
      if(remote){
        Serial.printf("[WG HTTP] end=%s errno=%d phase=%u remaining=%u gen=%u\n",
          radioChunks.terminal()?(radioChunks.phase()==RadioChunks::Phase::Done?"final-chunk":"bad-chunk"):
-         connected?"idle-or-wifi":vpn.reason,vpn.error,unsigned(radioChunks.phase()),radioChunks.remaining(),vpn.generation);
+         exhausted?"refill-timeout":connected?"idle-or-wifi":vpn.reason,vpn.error,unsigned(radioChunks.phase()),radioChunks.remaining(),vpn.generation);
        retry.failed(now);
      }
      finish();netRecoveries.fetch_add(1);
      boundaryAt=nh.load();boundary=true;
    }
    if(now-stackAt>=2000){stackAt=now;stackFree=uxTaskGetStackHighWaterMark(nullptr);}
-   delay(wire?1:5);
+   const uint32_t wait=wire?1:5;
+   const uint32_t sleepAt=millis();
+   delay(wait);
+   const uint32_t slept=millis()-sleepAt;
+   if(slept>wait)RadioRxStats::peak(radioRx.late,slept-wait);
  }
 }
 static bool resetCodec(){
@@ -1182,6 +1204,7 @@ void wakeDisplay(){
  else if(ready && setupPage.load())drawFallbackSetup();
 }
 void suspendRadio(){
+ radioHealth::mark(radioHealth::Wifi);
  static unsigned next=0;
  if(!++next) ++next;
  stationPcmPaused=true;
@@ -1199,6 +1222,7 @@ bool released(){
  return workersReady(wifiHold,httpAck,displayAck,boundary);
 }
 void releaseRadio(bool play){
+ radioHealth::mark(radioHealth::Wifi);
  // stationPcmPaused stays true until normal .54 prefill and output readiness.
  ++stationRevision;
  ++displayRevision;
@@ -1216,7 +1240,7 @@ void releaseRadio(bool play){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC WG.04 - WireGuard radio / A2DP + Internal Speaker");
+ Serial.println("AudioTools AAC WG.04.1 - WireGuard radio / A2DP + Internal Speaker");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1282,7 +1306,11 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      static BoundedWiFiClient httpClient;
      httpClientPtr=&httpClient;
      httpClient.setTimeout(3);
-     static URLStream url(httpClient);
+     // Task-only HTTP object. Wi-Fi driver, Client and DMA storage stay put.
+     if(!radioHealth::ensureStream(urlPtr,httpClient,radioWifi::external)){
+       Serial.println("[HTTP] URLStream PSRAM unavailable");return false;
+     }
+     auto& url=*urlPtr;
      url.setTimeout(3000);
      url.httpRequest().awcReader=&radioChunks;
      mem("after URLStream constructor");
@@ -1295,7 +1323,6 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      url.setPowerSave(true);
      url.setConnectionClose(true);
      Serial.printf("WiFi IP=%s RSSI=%d\n",WiFi.localIP().toString().c_str(),WiFi.RSSI());
-     urlPtr=&url;
      aacPtr=&aac;
      decoderPtr=&decoder;
      a2dpPtr=&a2dp;
@@ -1358,7 +1385,8 @@ bool radioWifi::bootRadio(Bootstrap& boot,JsonArray stations){
      Serial.println("[LOGO] task unavailable; displaying station names");
    }
    if(logoWorker){
-     constexpr size_t capacity=2560;
+     if(radioBt::rt)radioBt::rt->telemetry.begin(logoWorker);
+     constexpr size_t capacity=3584;
      auto storage=static_cast<char*>(heap_caps_malloc(capacity,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
      if(storage)report.attach(storage,capacity);
      else Serial.println("[STAT] PSRAM unavailable, periodic reports disabled");
@@ -1431,7 +1459,27 @@ void loop(){
  }
  auto& pacing=audio_tools::awc_pacing;
  bool timedBt=false;
- if(!stationPcmPaused && decodeReady && codecStarted && (!recoveryPrefill || boundary.load())){
+ // Only a sustained, measured empty Bluetooth stream can enter a hold.
+ // Preserve Helix, cursor and HTTP ownership. The normal no-reader path
+ // supplies silence. Never discard buffered PCM or hold a session fence.
+ const unsigned session=radioRx.session.load();
+ const bool wasHolding=refill.holding;
+ const bool eligible=usingBluetooth && decodeReady && codecStarted && !stationPcmPaused &&
+     !wifiHold.load() && !parked && netOnline.load() && !boundary.load() && !recoveryPrefill &&
+     requestedStation.load()==streamStation.load() && netWanted.load();
+ const unsigned reserve=netFill();
+ const bool holding=refill.step(millis(),eligible,reserve,
+     eligible && reserve<4096?a2dpPtr->buffer().available():0,streamTarget.load());
+ if(renewal.step(millis(),eligible,refill,reserve))radioRx.refresh.store(session);
+ if(holding && !wasHolding){
+   audio_tools::awc_pcm_pause();
+   uiStableSince=0;
+   radioHealth::mark(radioHealth::Recover);
+ }else if(wasHolding && !holding){
+   radioRx.refresh.store(0);
+   if(usingBluetooth)resumePcm();
+ }
+ if(!holding && !stationPcmPaused && decodeReady && codecStarted && (!recoveryPrefill || boundary.load())){
    uint32_t t=nt.load(std::memory_order_relaxed);
    uint32_t available=nh.load(std::memory_order_acquire)-t;
    if(available && (!usingBluetooth || mediaStarted(readMedia(),link.connectionGeneration))){
@@ -1456,7 +1504,7 @@ void loop(){
      if(elapsed>=200 && usingBluetooth && mediaStarted(readMedia(),link.connectionGeneration))++microStalls;
    }
  }
- if(usingBluetooth && (!timedBt || !netFill() || boundary.load()))pacing.interrupt();
+ if(usingBluetooth && (holding || !timedBt || !netFill() || boundary.load()))pacing.interrupt();
  streamActive=netOnline.load();recoveries=netRecoveries.load();
  const auto mediaNow=sampleMedia();
  const bool playing=outputReady && (!usingBluetooth || mediaStarted(mediaNow,link.connectionGeneration))
@@ -1465,7 +1513,14 @@ void loop(){
    singaporeMetadata->advance(audio_tools::awc_pcm_played.load(std::memory_order_acquire));
  saveLastStation(playing);
  uint32_t now=millis();
- sampleDisplayAudio(playing,now);
+ sampleDisplayAudio(playing && !holding,now);
+ if(radioBt::rt){
+   auto& meter=radioBt::rt->telemetry;
+   meter.tasks(bluetoothStarted,!usingBluetooth);
+   meter.watch(now,((wifiHold.load() || wifiLost.load())?unsigned(radioHealth::Wifi):0u) |
+     ((boundary.load() || holding || recoveryPrefill)?unsigned(radioHealth::Recover):0u) |
+     (radioHealth::negotiating.load()?unsigned(radioHealth::Bluetooth):0u));
+ }
  wifiMenu->tick(playing);
  report.collect();
  if(now-lastLogMs>=5000 && report.idle()){
@@ -1514,7 +1569,9 @@ void loop(){
                  wg.rejected,wg.rejectedFin,wg.refused,wg.stale,wg.txFull,wg.rxFull,wg.inputFail,wg.sendFail,
                  wg.rxBusy,wg.rxPeak,wg.txPeak,wg.pumpGap,wg.opened,wg.closed,wg.udpPressure);
    if(usingBluetooth && playing)logBluetoothStacks(now,mediaNow);
+   reportArtworkProgress(report);
    radioBt::diagnostics(report);
+   if(radioBt::rt)radioBt::rt->telemetry.log(report);
    report.printf("[REPORT] prev=%u span_ms=%u fill=%u/%u fmt_us=%u send_max_us=%u errors=%u\n",
      (unsigned)report.started,(unsigned)report.duration,(unsigned)report.startFill,(unsigned)report.endFill,
      (unsigned)report.formatUs,(unsigned)report.maxSendUs,(unsigned)report.errors);

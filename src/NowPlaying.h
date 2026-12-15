@@ -17,6 +17,8 @@ struct DisplayResources {
   unsigned feed,view,frame,art,cache,allocations,releases,failed,deferred,minAac,stack;
 };
 DisplayResources displayResources();
+class PeriodicReport;
+void reportArtworkProgress(PeriodicReport& out);
 void prepareNowPlayingMetadata();
 void suspendNowPlayingNetwork();
 // Display-task only. Share the existing Inter indexes and Unicode fallback.

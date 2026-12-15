@@ -25,7 +25,8 @@ assert bt.count('esp_bt_gap_start_discovery(')==1 and bt.count('esp_a2d_source_c
 assert 'cfg.delay_ms=0;' in bt and 'cfg.tx_write_timeout_ms=1000;' in bt
 assert 'cfg.wait_for_connection=false' in bt and 'cfg.auto_reconnect=false' in bt
 assert 'if(!r.startup && (p.saved.enabled || p.erase.valid())' in bt
-assert 'p.active() && connectedNow && started' in bt
+assert 'p.handoff(connectedNow,started)' in bt
+assert 'return active() && connectedNow && started;' in read("src/BtDevices.h")
 assert 'cfg.mode != TX_MODE && !a2dp_buffer.resize' in patch
 assert 'a2dp_buffer{0' in patch and 'A2DP_BUFFER_SIZE * A2DP_BUFFER_COUNT == 15360' in patch
 assert 'speakerPcm.end();' in main and 'captureNowPlayingPcm(data, consumed' in main

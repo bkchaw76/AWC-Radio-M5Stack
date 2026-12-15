@@ -63,6 +63,7 @@ class ArtworkCache {
   bool canSave() const { return writable; }
   unsigned evicted = 0;
 
+  bool writingData() const {return step==Step::Data;}
   void start() { step = Step::Prepare; }
 
   Result save(const artworkUdp::Assembly& image, size_t& saved) {

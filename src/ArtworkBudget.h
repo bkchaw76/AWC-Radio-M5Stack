@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <string.h>
 
 namespace albumArtwork {
 constexpr unsigned criticalHeap = 1024;
@@ -37,7 +38,7 @@ struct SocketBudget {
 
 // Four consecutive healthy samples over >=600 ms. A stale observation
 // never counts as continuous headroom, including across display stalls.
-struct Budget {
+struct Budget { // Samples qualify memory only. Transfer gates are separate.
   uint32_t sampled = 0, priorMin = 0;
   unsigned good = 0;
   bool seen = false;
@@ -52,13 +53,36 @@ struct Budget {
     const uint32_t gap = now - sampled;
     if (!seen || gap > 500 || low < priorMin || heap < 10240 || largest < 4096)
       good = 0;
-    if (seen && gap < 200) return false;
+    // A credit can fall between samples. Never advance the count early.
+    if (seen && gap < 200) return good == 4;
     const bool dipped = seen && low < priorMin;
     sampled = now;
     priorMin = low;
     seen = true;
     if (!dipped && heap >= 10240 && largest >= 4096 && good < 4) ++good;
     return good == 4;
+  }
+};
+// A busy tunnel is an instantaneous veto, never a heap observation.
+// Do not reset warm memory history or spend a credit while waiting.
+struct Progress {
+  unsigned since=0,age=0,offered=0,first=0,sent=0,received=0,maxReply=0,last=0;
+  unsigned audio=0,pcm=0,signal=0,queue=0,memory=0,bt=0,other=0,warm=0;
+  unsigned sdStart=0,sdSpan=0,sdUs=0,sdCpu=0,dataUs=0,stage=0;
+  unsigned jpeg=0,lcd=0,read=0,hit=0;
+  void defer(const char* why){
+    if(!why || !strcmp(why,"heap"))++memory;
+    else if(!strcmp(why,"wifi-signal"))++signal;
+    else if(!strcmp(why,"pcm-buffer") || !strcmp(why,"pcm-sample-stale"))++pcm;
+    else if(!strcmp(why,"compressed-buffer") || !strcmp(why,"playback-warmup"))++audio;
+    else if(!strcmp(why,"negotiating"))++bt;
+    else ++other;
+  }
+  bool grant(bool due,bool healthy,bool room){
+    if(!due)return false;
+    if(!healthy){++warm;return false;}
+    if(!room){++queue;return false;}
+    return true;
   }
 };
 }  // namespace albumArtwork
