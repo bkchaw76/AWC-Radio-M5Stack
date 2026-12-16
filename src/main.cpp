@@ -1190,9 +1190,16 @@ static void logBluetoothStacks(uint32_t now,const MediaSnapshot& link){
 
 #include "BtManager.h"
 
-static void pausePcm(){
+static void resetReaderClock(){
  audio_tools::awc_pacing.interrupt();
+ // Lease has drained. Keep interval totals but break the callback gap chain.
+ portENTER_CRITICAL(&audio_tools::awc_pcm_mux);
+ audio_tools::awc_pcm.last_call=0;
+ portEXIT_CRITICAL(&audio_tools::awc_pcm_mux);
+}
+static void pausePcm(){
  audio_tools::awc_pcm_pause();
+ resetReaderClock();
  audio_tools::awc_pcm_discard_ring();
  if(bluetoothStarted)a2dpPtr->clear();
  else audio_tools::a2dp_buffer.clear(); // TX config is private to the startup worker
@@ -1277,7 +1284,7 @@ void releaseRadio(bool play){
 void setup(){
  Serial.begin(115200);
  AudioLogger::instance().begin(Serial, AudioLogger::Warning);
- Serial.println("AudioTools AAC WG.04.2 - WireGuard radio / A2DP + Internal Speaker");
+ Serial.println("AudioTools AAC WG.04.3 - WireGuard radio / A2DP + Internal Speaker");
  Serial.printf("[BOOT] reset reason=%d\n", (int)esp_reset_reason());
 
  mem("setup entry");
@@ -1510,6 +1517,7 @@ void loop(){
  if(renewal.step(millis(),eligible,refill,reserve))radioRx.refresh.store(session);
  if(holding && !wasHolding){
    audio_tools::awc_pcm_pause();
+   resetReaderClock();
    uiStableSince=0;
    radioHealth::mark(radioHealth::Recover);
  }else if(wasHolding && !holding){
@@ -1564,6 +1572,7 @@ void loop(){
    // Freeze the interval before formatting. The consumer never reads
    // live interval counters while emitting this snapshot.
    auto pcm=audio_tools::awc_pcm_snapshot();
+   if(radioBt::rt)radioBt::rt->reportedBt+=pcm.underruns;
    const uint32_t reportStart=micros();
    const unsigned reportFill=a2dpPtr->buffer().available();
    if(usingBluetooth)pacing.beginLog();
@@ -1582,6 +1591,7 @@ void loop(){
    report.printf("[PCM] underrun_source=A2DP fill=%u/%u min=%d calls=%u underruns=%u missing_bytes=%u max_gap_ms=%u max_read_ms=%u short_writes=%u dropped_bytes=%u\n",reportFill,(unsigned)a2dpPtr->buffer().size(),pcm.calls?(int)pcm.min_fill:-1,(unsigned)pcm.calls,(unsigned)pcm.underruns,(unsigned)pcm.missing,(unsigned)pcm.max_gap,(unsigned)pcm.max_read,(unsigned)pcm.short_writes,(unsigned)pcm.dropped);
    if(!usingBluetooth){
      const auto speaker=speakerPcm.snapshot();
+     if(radioBt::rt)radioBt::rt->reportedSpeaker+=speaker.underruns;
      if(speaker.underruns || speaker.enqueueFailures)uiStableSince=0;
      report.printf("[SPEAKER] queued_blocks=%u/2 underruns=%u enqueue_failures=%u "
                    "source_rail_frames=%u limited_frames=%u\n",

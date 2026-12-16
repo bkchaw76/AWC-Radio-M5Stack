@@ -135,12 +135,24 @@ inline int hci(unsigned status) {
 }
 struct LinkEvidence {
   int acl=-1,reason=-1,auth=-1,disc=-1;
-  uint32_t aclAt=0;
+  uint32_t aclAt=0,linkedAt=0,startedAt=0;
+  bool sawLink=false,sawMedia=false;
+  bool acceptAcl(int code,uint32_t at){
+    if(acl>=0 || code<0)return false;
+    acl=code;aclAt=at;return true;
+  }
+  void connected(uint32_t at){
+    if(!sawLink){sawLink=true;linkedAt=at;}
+  }
+  void started(uint32_t at){
+    if(sawLink && !sawMedia){sawMedia=true;startedAt=at;}
+  }
   const char* outcome(bool closing,bool timedOut,bool linked) const {
     if(closing)return timedOut?"app-timeout":"cancel";
+    if(!linked && acl==4)return "page-timeout";
+    if(auth==10)return "peer-down"; // ESP_BT_STATUS_RMT_DEV_DOWN
     if(auth>0)return "auth-failed";
     if(linked)return reason==0x13?"remote-close":"link-loss";
-    if(acl==4)return "page-timeout";
     if(acl>=0x0d && acl<=0x0f)return "remote-reject";
     if(acl>0)return "controller";
     return acl==0?"profile-failed":"no-acl-status";
@@ -222,27 +234,26 @@ struct Policy {
     if(pendingScan)notice="Scan complete";
     pendingScan=false;
   }
-  void failure(uint32_t now,const char* why) {
+  void failure(uint32_t now,const char* why,unsigned spread=0) {
     notice=why;
     if(manual){target={};manual=false;}
     else if(target.id.valid()){
-      retryAt=now+(retries<3?(3000u<<retries):30000u);
+      retryAt=now+(retries<2?(3000u<<retries):9000u)+spread%1000;
       if(retries<3)++retries;
       waiting=true;
     }
   }
   void gone(uint32_t now,int acl=-1,unsigned spread=0) {
     if(phase==Phase::Linked && desired()){
-      ++losses;failure(now,"Link lost");
+      ++losses;failure(now,"Link lost",spread);
     }else if(phase==Phase::Dialing && desired()){
       // Only retry a manual request on a confirmed controller page timeout.
       // Keep automatic reconnect's capped backoff. Vary the retry phase.
       if(manual && acl==4 && retries<2){
-        retryAt=now+(3000u<<retries);
+        retryAt=now+(3000u<<retries)+spread%1000;
         ++retries;
         waiting=true;notice="Retrying";
-      }else failure(now,"Connection failed");
-      if(waiting && acl==4)retryAt+=spread%1000;
+      }else failure(now,"Connection failed",spread);
     }
     current={};phase=Phase::Idle;
   }

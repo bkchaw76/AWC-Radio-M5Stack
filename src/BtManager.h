@@ -8,10 +8,21 @@
 #include <esp_wifi.h>
 
 namespace radioBt {
+static_assert(ESP_BT_STATUS_RMT_DEV_DOWN==10,"review SDK status mapping");
+static int powerMode(){
+  wifi_ps_type_t mode;
+  return esp_wifi_get_ps(&mode)==ESP_OK?int(mode):-1;
+}
+static unsigned pendingBt(){
+  portENTER_CRITICAL(&audio_tools::awc_pcm_mux);
+  const unsigned count=audio_tools::awc_pcm.underruns;
+  portEXIT_CRITICAL(&audio_tools::awc_pcm_mux);
+  return count;
+}
 struct Signals {
   Address expected,removing,peer;
   LinkEvidence detail;
-  bool reasonPending=false;
+  bool reasonPending=false,aclPending=false,aclChanged=false;
   uint16_t handle=0xffff;
   bool closing=false,linked=false,ended=false,authFailed=false;
   int removed=0;
@@ -23,6 +34,9 @@ struct Event {
   char target[64]{};
   unsigned startFill=0,lowFill=0,endFill=0,rx=0,rate=0,span=0,held=0,pausedRx=0,recovery=0;
   bool pageEvent=false;
+  int ps0=-1,ps1=-1,ps2=-1;
+  int profileMs=-1,mediaMs=-1;
+  unsigned btUnder=0,spUnder=0;
   unsigned attempt=0,elapsed=0,aclMs=0,retry=0;
   unsigned heap=0,block=0,low=0,ps=0,ms=0;
 };
@@ -30,6 +44,10 @@ struct Runtime {
   Policy policy;
   PageWindow page;
   Device dialing;
+  unsigned reportedBt=0,reportedSpeaker=0,btBase=0,spBase=0;
+  int beforePs=-1,duringPs=-1,afterPs=-1;
+  bool drain=false,deferredEnd=false;
+  Address lostPeer;
   unsigned lostAt=0,heldAt=0,rxAt=0;
   bool recovering=false;
   radioHealth::Telemetry telemetry;
@@ -60,6 +78,11 @@ struct Runtime {
     e.recovery=recovering?e.ms-lostAt:0;
     label(e.target,dialing);
     e.attempt=policy.attempts;e.detail=latest;
+    e.ps0=beforePs;e.ps1=duringPs;e.ps2=afterPs;
+    e.profileMs=latest.sawLink?int(latest.linkedAt-dialAt):-1;
+    e.mediaMs=latest.sawMedia?int(latest.startedAt-dialAt):-1;
+    e.btUnder=reportedBt+pendingBt()-btBase;
+    e.spUnder=reportedSpeaker+speakerPcm.pendingUnderruns()-spBase;
     e.elapsed=e.attempt?e.ms-dialAt:0;
     e.aclMs=latest.acl>=0?latest.aclAt-dialAt:0;
     e.retry=policy.waiting && int32_t(policy.retryAt-e.ms)>0?policy.retryAt-e.ms:0;
@@ -69,6 +92,11 @@ struct Runtime {
     e.ps=heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     if(head-tail>12)++tail;
     changed=true;
+  }
+  void finishPriority(const char* cause){
+    radioHealth::releasePage();
+    afterPs=powerMode();
+    pageEvent(cause);
   }
   void pageEvent(const char* why){
     record(why);
@@ -189,9 +217,10 @@ bool awcGap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* data){
       const auto& c=data->acl_conn_cmpl_stat;
       const uint32_t tick=millis();
       portENTER_CRITICAL(&radioBt::lock);
-      if(sig.expected==address(c.bda) && sig.expected.valid()){
+      if(sig.aclPending && sig.peer==address(c.bda) && sig.peer.valid() &&
+         sig.detail.acceptAcl(hci(unsigned(c.stat)),tick)){
         radioHealth::releasePage();
-        sig.detail.acl=hci(unsigned(c.stat));sig.detail.aclAt=tick;
+        sig.aclPending=false;sig.aclChanged=true;
         sig.handle=sig.detail.acl==0?c.handle:0xffff;
       }
       portEXIT_CRITICAL(&radioBt::lock);
@@ -218,6 +247,8 @@ bool awcGap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* data){
       portENTER_CRITICAL(&radioBt::lock);
       if(sig.expected==address(data->auth_cmpl.bda))sig.detail.auth=int(data->auth_cmpl.stat);
       portEXIT_CRITICAL(&radioBt::lock);
+      // Remote power loss is transient. Keep the saved reconnect target.
+      if(data->auth_cmpl.stat==ESP_BT_STATUS_RMT_DEV_DOWN)return true;
       nameFromPeer(data->auth_cmpl.bda,data->auth_cmpl.device_name,sizeof(data->auth_cmpl.device_name),
                    data->auth_cmpl.stat==ESP_BT_STATUS_SUCCESS);
       return true;
@@ -242,18 +273,36 @@ bool awcLink(uint16_t event,esp_a2d_cb_param_t* data){
     rt->profile=data->a2d_prof_stat.init_state==ESP_A2D_INIT_SUCCESS;
     return false;
   }
-  if(event==ESP_A2D_AUDIO_STATE_EVT)return requested(address(data->audio_stat.remote_bda));
+  if(event==ESP_A2D_AUDIO_STATE_EVT){
+    const auto id=address(data->audio_stat.remote_bda);
+    const uint32_t now=millis();
+    portENTER_CRITICAL(&radioBt::lock);
+    const bool ok=id.valid() && sig.expected==id && !sig.closing && sig.linked;
+    if(ok && data->audio_stat.state==ESP_A2D_AUDIO_STATE_STARTED)sig.detail.started(now);
+    portEXIT_CRITICAL(&radioBt::lock);
+    return ok;
+  }
   if(event!=ESP_A2D_CONNECTION_STATE_EVT)return true;
   const auto id=address(data->conn_stat.remote_bda);
   const auto state=data->conn_stat.state;
+  const uint32_t now=millis();
   portENTER_CRITICAL(&radioBt::lock);
   const bool ours=sig.expected==id && id.valid();
   const bool accept=ours && (!sig.closing || state==ESP_A2D_CONNECTION_STATE_DISCONNECTED);
+  if(accept && sig.linked && (state==ESP_A2D_CONNECTION_STATE_CONNECTED ||
+                             state==ESP_A2D_CONNECTION_STATE_CONNECTING)){
+    portEXIT_CRITICAL(&radioBt::lock);
+    return false; // A duplicate must not invalidate a live media generation.
+  }
   if(ours && state==ESP_A2D_CONNECTION_STATE_DISCONNECTED){
     radioHealth::releasePage();
     sig.detail.disc=int(data->conn_stat.disc_rsn);
     sig.ended=true;sig.expected={};sig.linked=false;
-  }else if(accept && state==ESP_A2D_CONNECTION_STATE_CONNECTED)sig.linked=true;
+  }else if(accept && state==ESP_A2D_CONNECTION_STATE_CONNECTED){
+    sig.detail.connected(now);
+    sig.linked=true;
+    radioHealth::releasePage();
+  }
   portEXIT_CRITICAL(&radioBt::lock);
   if(!accept && state==ESP_A2D_CONNECTION_STATE_CONNECTED)
     esp_a2d_source_disconnect(data->conn_stat.remote_bda);
@@ -339,9 +388,17 @@ static void advance(Policy& p,uint32_t now){
   if(r.stopped.exchange(false) && p.scanning()){p.stopped();r.record("scan-done");}
   Signals e;
   portENTER_CRITICAL(&lock);
-  e=sig;sig.reasonPending=false;sig.ended=sig.authFailed=false;sig.named={};sig.removed=0;
+  e=sig;sig.reasonPending=sig.aclChanged=false;sig.ended=sig.authFailed=false;sig.named={};sig.removed=0;
   portEXIT_CRITICAL(&lock);
   r.latest=e.detail;
+  e.ended=e.ended || r.deferredEnd;
+  r.drain=PageWindow::draining(now,r.dialAt,e.aclPending && !e.detail.sawLink &&
+                              (e.ended || p.phase==Phase::Idle));
+  // If profile-down won the race, wait for GAP before deciding whether a
+  // manual page timeout is retryable. Never wait past the original guard.
+  r.deferredEnd=e.ended && r.drain && p.phase==Phase::Dialing && p.manual &&
+                p.desired() && !e.authFailed;
+  if(e.aclChanged && !r.page.active)r.record("acl-late");
   if(e.reasonPending && !e.ended)r.record("acl-down");
   if(e.removed){p.removed(e.removed>0);r.record(e.removed>0?"forgot":"forget-failed");}
   if(e.named.id.valid() && e.named.id==p.current.id){
@@ -356,10 +413,11 @@ static void advance(Policy& p,uint32_t now){
     p.failure(now,"Pairing failed");p.target={};r.record("auth-failed");
   }
   if(e.ended){
+    if(r.deferredEnd)return;
     const bool closing=p.phase==Phase::Closing || (!p.desired() && !e.authFailed);
     const char* why=e.detail.outcome(closing,p.timedOut,p.phase==Phase::Linked);
-    if(p.phase==Phase::Linked && p.desired()){r.lostAt=now;r.recovering=true;}
-    p.gone(now,e.detail.acl,e.detail.acl==4?esp_random():0);
+    if(p.phase==Phase::Linked && p.desired()){r.lostAt=now;r.recovering=true;r.lostPeer=p.current.id;}
+    p.gone(now,e.detail.acl,esp_random());
     r.record(why);
   }
   else if(e.linked && p.phase==Phase::Dialing && p.desired()){
@@ -383,6 +441,9 @@ static void perform(Policy& p,Op op,uint32_t now){
       r.changed=true;break;
     case Op::Connect:{
       r.dialing=p.current;
+      r.beforePs=powerMode();r.duringPs=r.afterPs=-1;
+      r.btBase=r.reportedBt+pendingBt();
+      r.spBase=r.reportedSpeaker+speakerPcm.pendingUnderruns();
       r.dialAt=millis();r.latest=LinkEvidence{};r.mediaReady=false;
       r.page.begin(r.dialAt,netFill(),stationRevision.load(),radioRx.session.load(),radioHealth::rxBytes.load());
       r.rxAt=radioHealth::pausedBytes.load();
@@ -396,15 +457,16 @@ static void perform(Policy& p,Op op,uint32_t now){
       portENTER_CRITICAL(&lock);
       sig.peer=sig.expected=p.current.id;sig.closing=sig.linked=sig.ended=false;
       sig.detail=LinkEvidence{};sig.reasonPending=false;sig.handle=0xffff;
+      sig.aclPending=true;sig.aclChanged=false;
       radioHealth::paging=true;
       radioHealth::quiet=suspend;
       portEXIT_CRITICAL(&lock);
       r.pageEvent(radioHealth::quiet.load()?"dial-quiet":"dial-live");
       if(esp_a2d_source_connect(p.current.id.bytes)!=ESP_OK){
-        portENTER_CRITICAL(&lock);sig.expected={};portEXIT_CRITICAL(&lock);
+        portENTER_CRITICAL(&lock);sig.expected={};sig.aclPending=false;portEXIT_CRITICAL(&lock);
         radioHealth::releasePage();
-        p.gone(now);++r.errors;r.record("api-failed");
-      }
+        p.gone(now,-1,esp_random());++r.errors;r.record("api-failed");
+      }else if(radioHealth::paging.load())r.duringPs=powerMode();
       break;
     }
     case Op::Disconnect:
@@ -435,27 +497,30 @@ static bool service(uint32_t now,bool allow,bool live,bool started){
     const bool room=r.room;
     if(p.pendingScan && !room && !p.scanning()){p.pendingScan=false;p.notice="Low memory";r.changed=true;}
     if(!room && p.phase==Phase::Idle && p.target.id.valid())p.notice="Low memory";
-    const bool candidate=allow && room && p.phase==Phase::Idle && p.saved.enabled &&
+    const bool candidate=allow && room && !r.drain && p.phase==Phase::Idle && p.saved.enabled &&
       p.target.id.valid() && !p.pendingScan && !p.erase.valid() &&
       (!p.waiting || int32_t(now-p.retryAt)>=0);
     const bool streaming=netOnline.load() && !boundary.load() && !stationPcmPaused &&
       !recoveryPrefill && !parked && netWanted.load();
     r.page.sample(now,radioHealth::rxBytes.load());
     const bool defer=r.page.wait(now,candidate,streaming,netFill());
-    auto op=p.poll(now,true,allow && room && !defer,started);
-    const bool ongoing=p.phase==Phase::Dialing && p.desired() && allow &&
-      radioHealth::paging.load() && !boundary.load() && !wifiHold.load();
-    if(r.page.update(millis(),netFill(),stationRevision.load(),radioRx.session.load(),
-                     radioHealth::rxBytes.load(),ongoing)){
-      radioHealth::releasePage();
-      r.pageEvent("page-end");
+    auto op=p.poll(now,!r.drain,allow && room && !defer,started);
+    // Decide from the same locked snapshot as advance(). The atomic
+    // priority bit may already reflect a newer BTC callback.
+    if(r.page.active){
+      const unsigned tick=millis(),revision=stationRevision.load(),session=radioRx.session.load();
+      const char* why=r.page.releaseReason(tick,revision,session,p.phase==Phase::Closing,
+        !allow || wifiHold.load(),boundary.load(),r.latest.acl,r.latest.sawLink,
+        r.deferredEnd || p.phase==Phase::Idle);
+      if(r.page.update(tick,netFill(),revision,session,radioHealth::rxBytes.load(),!why))
+        r.finishPriority(why?why:"guard");
     }
-    if(!p.target.id.valid() || !p.saved.enabled)r.recovering=false;
+    if(p.target.id!=r.lostPeer || !p.saved.enabled)r.recovering=false;
     perform(p,op,now);
     if(op==Op::Connect && p.phase!=Phase::Dialing){
       r.page.update(millis(),netFill(),stationRevision.load(),radioRx.session.load(),
                     radioHealth::rxBytes.load(),false);
-      r.pageEvent("page-end");
+      r.finishPriority("api");
     }
     // A fresh remote name request adds radio work. Wait until
     // media is ready before refreshing the connected device name.
@@ -489,7 +554,7 @@ static bool event(PeriodicReport& out){
   if(e.attempt)out.printf("[BT LINK] n=%u %s ms=%u acl_ms=%u hci=%d reason=%d auth=%d a2dp=%d retry_ms=%u\n",
     e.attempt,e.reason,e.elapsed,e.aclMs,e.detail.acl,e.detail.reason,e.detail.auth,e.detail.disc,e.retry);
   if(e.pageEvent){
-    out.printf("[PAGE] n=%u %s target=%.63s ms=%u recovery_ms=%u\n",
+    out.printf("[PAGE] n=%u priority=%s target=%.63s ms=%u recovery_ms=%u\n",
       e.attempt,e.reason,*e.target?e.target:"unnamed",e.span,e.recovery);
 #if CONFIG_ESP32_WIFI_SW_COEXIST_ENABLE || CONFIG_SW_COEXIST_ENABLE
     constexpr unsigned swCoex=1;
@@ -499,6 +564,15 @@ static bool event(PeriodicReport& out){
     out.printf("[PAGE NET] sw_coex=%u rf=default aac=%u/%u/%u paused_ms=%u quiet_rx=%u pre_Bps=%u rx_bytes=%u\n",
       swCoex,e.startFill,e.lowFill,e.endFill,e.held,e.pausedRx,e.rate,e.rx);
   }else if(e.recovery)out.printf("[BT RECOVERY] n=%u ms=%u state=%s\n",e.attempt,e.recovery,e.reason);
+  if(e.attempt && (e.pageEvent || e.detail.sawMedia || e.detail.sawLink || e.detail.disc>=0)){
+    out.printf("[LINK TIME] n=%u ps=%d/%d/%d a2dp_ms=%d media_ms=%d start_ms=%d under_bt_sp=%u/%u\n",
+      e.attempt,e.ps0,e.ps1,e.ps2,e.profileMs,e.mediaMs,
+      e.mediaMs>=0 && e.profileMs>=0?e.mediaMs-e.profileMs:-1,e.btUnder,e.spUnder);
+    if(e.pageEvent && strncmp(e.reason,"dial-",5)!=0)
+      out.printf("[PAGE STACK] n=%u loop=%u ctrl=%d btu=%d app=%d\n",e.attempt,
+        unsigned(uxTaskGetStackHighWaterMark(nullptr)),btStackMinimum("btController"),
+        btStackMinimum("BTU_TASK"),btStackMinimum("BtAppT"));
+  }
   return out.publishEvent();
 }
 } // namespace radioBt

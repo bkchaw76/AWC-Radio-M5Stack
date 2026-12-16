@@ -118,6 +118,9 @@ class Core2SpeakerPcm {
                   speakerDividerHz(n, a, b, m, bits, apll != 0));
   }
 
+  uint32_t pendingUnderruns() const {
+    return underruns_.load(std::memory_order_relaxed);
+  }
   Diagnostics snapshot() {
     return {static_cast<unsigned>(M5.Speaker.isPlaying(channel)),
             underruns_.exchange(0, std::memory_order_relaxed),

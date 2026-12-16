@@ -219,3 +219,21 @@ for the current station and session, with the 24 KiB floor. Release on
 ACL result, cancellation, failure or deadline. Do not count quiet time
 as HTTP idleness. Compare PAGE NET against AP counters before inferring
 airtime. Run all prior checks plus wg042/tests before one Actions build.
+
+## WG.04.3 controller and reconnection experiment
+
+- Rollback WG.04.2 at 237b0ab09ff18dfd68dafcf4c59eb8017b83bc4f,
+  Actions 49664967838. Preserve its application, symbols and NVS.
+- Both .56 and WG.04.2 can fail on reconnect. .56 reproduced with HTTP
+  stopped and 45–48 KB free. WG.04.2 recorded HCI 4 near 5.13 s.
+  IDF 4.4.7 bta_dm_cfg.c defines 8192 slots. No confirmed RF cause.
+- Keep modem sleep enabled even after controller startup. Do not repeat
+  .29 or use private HCI writes or deprecated coexistence overrides.
+  Keep actual GAP status separate from release of the network window.
+- Saved peers retry after 3, 6, then 9 s plus 0–999 ms jitter on page
+  failures. Keep manual paging bounded. Require media STARTED before
+  speaker handoff. Never clear bonds on transient peer-down status.
+- Run inherited suites and wg043/tests before the single Actions build.
+  See wg043/README.md for both receivers, 10 consecutive reconnects per
+  route and receiver, power cycling and hour-long GTA sessions per route.
+  No hardware pass may be inferred from CI.
