@@ -1,0 +1,220 @@
+name: WG.04.5 Core2 Bluetooth devices and split tunnel
+on:
+  push:
+    branches: [test/wg04-5-bluetooth-paging]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: smartalock/wireguard-lwip
+          ref: cfba91666590e86bd67842c71cedf9a423be823a
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check protocol sources and prepare 32-bit harness
+        run: |
+          python wg02/prepare.py upstream
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-multilib
+          python -m pip install platformio==6.2.0 cryptography==45.0.7 pillow pyelftools
+      - name: Interoperate with independent ephemeral peer and test profile, route and HTTP
+        run: |
+          set -eu
+          mkdir -p /tmp/include/lwip
+          printf '#pragma once\n#include <stdint.h>\ntypedef uint8_t u8_t; typedef uint16_t u16_t; typedef uint32_t ip_addr_t; struct netif; struct udp_pcb;\n' > /tmp/include/lwip/arch.h
+          for f in netif udp ip_addr; do echo '#include "arch.h"' > "/tmp/include/lwip/$f.h"; done
+          flags="-m32 -Os -fno-strict-aliasing -Isrc/wg -Isrc/wg/core -I/tmp/include"
+          gcc $flags -std=gnu11 -c src/wg/core/*.c src/wg/core/crypto/refc/*.c
+          g++ $flags -std=gnu++11 -Wall -Wextra -Werror wg02/tests/check.cpp *.o -o /tmp/wg-test
+          timeout 30s python wg02/tests/interop.py
+          g++ -std=gnu++11 -O2 -Wall -Wextra -Werror -DAWC_WG02=1 -DAWC_UDP_ARTWORK=0 -Isrc -Isrc/wg wg02/tests/policy.cpp -o /tmp/routes
+          /tmp/routes
+          g++ -std=gnu++11 -O2 -Wall -Wextra -Werror -Isrc -Isrc/wg wg02/tests/stream.cpp -o /tmp/remote-stream
+          /tmp/remote-stream
+          touch /tmp/include/lwip/tcpip.h
+          g++ $flags -std=gnu++11 -Wall -Wextra -Werror wg02/tests/tunnel.cpp -o /tmp/tunnel
+          /tmp/tunnel
+          python wg02/tests/integration.py
+      - name: Check shared subscriptions, cue positions, ID withdrawal, pressure and Setup
+        run: |
+          python wg03/tests/check.py
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -DAWC_WG02=1 -DAWC_UDP_ARTWORK=1 -DAWC_UDP_METADATA=1 -Isrc wg03/tests/feed.cpp -o /tmp/metadata-feed
+          /tmp/metadata-feed
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -DAWC_WG02=1 -DAWC_UDP_ARTWORK=1 -DAWC_UDP_METADATA=1 -Isrc -Itests/fat wg03/tests/song_hint.cpp -o /tmp/song-hint
+          /tmp/song-hint
+      - name: Check Bluetooth device management, switching and persistence
+        run: |
+          python wg04/tests/check.py
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc wg04/tests/devices.cpp -o /tmp/core2-bt
+          /tmp/core2-bt
+      - name: Check page retries, cancellation, refill, scheduling and credits
+        run: |
+          python wg041/tests/check.py
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc wg041/tests/health.cpp -o /tmp/core2-health
+          /tmp/core2-health
+      - name: Check bounded ACL priority, cancellation, automatic recovery and network restoration
+        run: |
+          python wg042/tests/check.py
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc wg042/tests/page.cpp -o /tmp/core2-page
+          /tmp/core2-page
+      - name: Check controller lifecycle, radio invariants and capped retries
+        run: |
+          python wg043/tests/check.py
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc wg043/tests/controller.cpp -o /tmp/core2-controller
+          /tmp/core2-controller
+      - name: Check measured pause, refill, ACL teardown, PSRAM, JPEG and version navigation
+        run: |
+          python wg044/tests/check.py
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -DAWC_WG02=1 -DAWC_UDP_ARTWORK=1 -Isrc wg044/tests/optimization.cpp -o /tmp/core2-optimization
+          /tmp/core2-optimization
+      - name: Check partial refill, first dial, repeated pauses and release
+        run: |
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc wg045/tests/paging.cpp -o /tmp/core2-paging
+          /tmp/core2-paging
+      - name: Generate embedded Inter fonts
+        run: python scripts/inter_fonts.py
+      - name: Check deferred touch gestures, simultaneous releases and UART backpressure
+        run: g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc tests/touch_trace.cpp -o /tmp/core2-touch && /tmp/core2-touch
+      - name: Check PNG transparency and logo reuse
+        run: g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc tests/logo_composition.cpp -o /tmp/core2-logo && /tmp/core2-logo
+      - name: Check display themes, persistence, Setup navigation, refresh and peer identity
+        run: |
+          for art in 0 1; do
+            g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -DAWC_UDP_ARTWORK=$art -Isrc tests/setup_status.cpp -o /tmp/core2-status
+            /tmp/core2-status
+          done
+      - name: Check spectrum analysis with PCM test signals
+        run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/spectrum.cpp -o /tmp/core2-spectrum-test && /tmp/core2-spectrum-test
+      - name: Check UDP metadata packet decoder
+        run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/metadata_udp.cpp -o /tmp/core2-udp-test && /tmp/core2-udp-test
+      - name: Check speaker mixer restarts, release intervals and dividers
+        run: g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc tests/speaker_timing.cpp -o /tmp/core2-speaker-timing && /tmp/core2-speaker-timing
+      - name: Check internal speaker filter and limiter
+        run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/speaker_dsp.cpp -o /tmp/core2-speaker-dsp-test && /tmp/core2-speaker-dsp-test
+      - name: Check Singapore text framing and PCM position mapping
+        run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/singapore_metadata.cpp -o /tmp/core2-singapore-metadata-test && /tmp/core2-singapore-metadata-test
+      - name: Check volume idle, expiry and palette selection
+        run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/volume_ui.cpp -o /tmp/core2-volume-ui-test && /tmp/core2-volume-ui-test
+      - name: Check artwork offer matching and UDP JPEG assembly
+        run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Isrc tests/udp_artwork.cpp -o /tmp/core2-udp-artwork-test && /tmp/core2-udp-artwork-test
+      - name: Check artwork navigation, invalidation and recovery routes
+        run: g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc tests/art_restore.cpp -o /tmp/core2-restore && /tmp/core2-restore
+      - name: Check legacy artwork, cancellation, CRC, short writes and eviction
+        run: g++ -std=c++11 -O2 -Wall -Wextra -Werror -Itests/fat -Isrc tests/art_sd.cpp -o /tmp/core2-cache && /tmp/core2-cache
+      - name: Check fragmented radio HTTP, delayed framing and positioned cues
+        run: g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc tests/radio_chunks.cpp -o /tmp/core2-http-test && /tmp/core2-http-test
+      - name: Check Bluetooth PCM timing, pauses and report correlation
+        run: g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc tests/bt_pacing.cpp -o /tmp/core2-bt-pacing && /tmp/core2-bt-pacing
+      - name: Install pinned .42 Arduino framework and toolchain
+        run: pio pkg install -e m5stack-core2
+      - name: Check calibrated touch mapping against pinned M5Unified button timing
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -I.pio/libdeps/m5stack-core2/M5Unified/src tests/core2_buttons.cpp -o /tmp/core2-buttons
+          /tmp/core2-buttons
+      - name: Validate pinned Arduino Wi-Fi ownership
+        run: python scripts/check_wifi.py
+      - name: Check offline boot, IP validation, cancellation and recovery gates
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/wifi_manager.cpp -o /tmp/wifi-manager
+          /tmp/wifi-manager
+      - name: Check profile migration, torn writes, forget and fallback
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi tests/wifi_profiles.cpp -o /tmp/wifi-profiles
+          /tmp/wifi-profiles
+      - name: Check bounded scan ownership, memory and late completion
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi tests/wifi_scan.cpp -o /tmp/wifi-scan
+          /tmp/wifi-scan
+      - name: Check password input, diagnostic suppression and strip isolation
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi tests/wifi_ui.cpp -o /tmp/wifi-ui
+          /tmp/wifi-ui
+      - name: Check fragmented catalogue reception, status, schema and deadlines
+        run: |
+          g++ -std=c++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Itests/wifi -I.pio/libdeps/m5stack-core2/ArduinoJson/src tests/wifi_probe.cpp -o /tmp/wifi-probe
+          /tmp/wifi-probe
+      - name: Check paging integration and unused standard stream initialization
+        run: python wg045/tests/check.py .pio/libdeps/m5stack-core2/*/src/AudioTools/CoreAudio/AudioBasic/Collections/BitVector.h
+      - name: Check discovery hooks against pinned ESP32-A2DP
+        run: python scripts/bt_devices.py .pio/libdeps/m5stack-core2/*/src/BluetoothA2DPSource.cpp
+      - name: Identify SDK recipe
+        id: recipe
+        run: echo "key=esp32-bt-4.4.7-${{ hashFiles('scripts/bt_sdk.py', 'scripts/bt_sdk.sh') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.recipe.outputs.key }}
+          github-token: ${{ github.token }}
+          run-id: '49147115518'
+          path: bt-sdk
+      - name: Verify SDK inputs, configuration, object list and Xtensa relocations
+        env:
+          SDK_HASH: '848a2890c145dc01b200fe951b2f1ba8ace9f7b2a88eddddcdaae8ed74cdebfd'
+          AWC_RUNNER_TYPE: ${{ runner.environment }}
+        run: |
+          (cd bt-sdk && sha256sum -c SHA256SUMS)
+          test "$SDK_HASH" = "$(sha256sum bt-sdk/libbt.a | cut -d' ' -f1)"
+          python scripts/bt_sdk.py install
+      - run: python scripts/art_sd.py
+      - name: Compile WG.04.5 once
+        run: pio run -e m5stack-core2
+      - name: Verify Wi-Fi ownership in the linked application
+        run: python scripts/check_wifi.py linked
+      - name: Validate linked protocol, partitions and package
+        run: |
+          set -euo pipefail
+          build=.pio/build/m5stack-core2
+          packages="$HOME/.platformio/packages"
+          tool="$packages/toolchain-xtensa-esp32/bin/xtensa-esp32-elf"
+          "$tool-nm" "$build/firmware.elf" > /tmp/wg-nm
+          for sym in __wrap_esp_netif_receive esp_netif_receive wireguard_check_replay wireguard_process_handshake_response wireguard_encrypt_packet wireguard_decrypt_packet tcp_bind_netif udp_bind_netif pbuf_alloced_custom; do
+            grep " $sym$" /tmp/wg-nm
+          done
+          "$tool-nm" -u "$build"/lib*/libWiFi.a > /tmp/wg-refs
+          grep ' U lwip_connect$' /tmp/wg-refs
+          grep ' __wrap_lwip_connect$' /tmp/wg-nm
+          grep ' i2s_driver_install$' /tmp/wg-nm
+          python wg04/tests/check.py .pio/libdeps/m5stack-core2/*/src/BluetoothA2DPSource.cpp
+          for sym in esp_a2d_source_connect esp_bt_gap_start_discovery esp_bt_gap_cancel_discovery esp_bt_gap_remove_bond_device esp_a2d_source_register_data_callback esp_a2d_source_disconnect; do
+            grep " $sym$" /tmp/wg-nm
+          done
+          "$tool-size" -A "$build/firmware.elf" | grep -E 'iram0|dram0|flash\.'
+          cmp "$packages/framework-arduinoespressif32/tools/sdk/esp32/lib/libbt.a" bt-sdk/libbt.a
+          mkdir -p delivery
+          cp "$build/firmware.bin" wg045/README.md delivery/
+          cp wg02/NOTICES.txt delivery/
+          python "$packages/tool-esptoolpy/esptool.py" --chip esp32 image_info delivery/firmware.bin
+          python - <<'PY'
+          import hashlib,struct,pathlib
+          root=pathlib.Path('.pio/build/m5stack-core2')
+          app=(root/'firmware.bin').read_bytes()
+          assert len(app)<=0x3f0000 and app[0]==0xe9
+          assert hashlib.sha256((root/'firmware.elf').read_bytes()).digest()==app[176:208]
+          entries=(root/'partitions.bin').read_bytes()
+          assert struct.unpack_from('<II',entries,4)==(0x9000,0x5000)
+          assert struct.unpack_from('<II',entries,68)==(0x10000,0x3f0000)
+          print('PASS NVS and application layout, ELF identity and flash size',len(app))
+          PY
+          (cd delivery && sha256sum firmware.bin README.md NOTICES.txt > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Core2-WG.04.5-firmware
+          path: delivery/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Core2-WG.04.5-symbols
+          path: |
+            .pio/build/m5stack-core2/firmware.elf
+            .pio/build/m5stack-core2/firmware.map
+          if-no-files-found: error

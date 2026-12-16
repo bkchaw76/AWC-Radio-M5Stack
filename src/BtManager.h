@@ -33,7 +33,10 @@ struct Event {
   LinkEvidence detail;
   char target[64]{};
   unsigned startFill=0,lowFill=0,endFill=0,rx=0,rate=0,span=0,held=0,pausedRx=0,recovery=0;
-  bool pageEvent=false,manual=false;
+  bool pageEvent=false,manual=false,refillPending=false;
+  const char* decision=nullptr;
+  const char* termination=nullptr;
+  unsigned slack=0,debt=0;
   unsigned consume=0,budget=0,floor=0,tryIndex=0;
   int ps0=-1,ps1=-1,ps2=-1;
   int profileMs=-1,mediaMs=-1;
@@ -51,7 +54,8 @@ struct Runtime {
   Device dialing;
   unsigned reportedBt=0,reportedSpeaker=0,btBase=0,spBase=0;
   int beforePs=-1,duringPs=-1,afterPs=-1;
-  bool drain=false,deferredEnd=false;
+  bool drain=false,deferredEnd=false,waitingAcl=false;
+  bool intentional=false,speakerChosen=false;
   Address lostPeer;
   unsigned lostAt=0,heldAt=0,rxAt=0;
   bool recovering=false;
@@ -79,6 +83,7 @@ struct Runtime {
     auto& e=history[head++%12];
     const auto caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
     e.reason=why;e.ms=millis();
+    e.decision=nullptr;e.termination=nullptr;
     e.pageEvent=false;e.manual=manual;e.tryIndex=tryIndex;
     e.consume=reserve.rate;e.budget=reserve.budget;e.floor=reserve.floor;
     e.recovery=recovering?e.ms-lostAt:0;
@@ -413,7 +418,11 @@ static void advance(Policy& p,uint32_t now){
   r.deferredEnd=e.ended && r.drain && e.aclPending && p.phase==Phase::Dialing && p.manual &&
                 p.desired() && !e.authFailed;
   if(e.aclChanged && !r.page.active)r.record("acl-late");
-  if(e.reasonPending && !e.ended)r.record("acl-down");
+  if(e.reasonPending && !e.ended){
+    r.record("acl-down");
+    r.history[(r.head-1)%12].termination=e.detail.termination(r.intentional || (p.phase!=Phase::Idle && !p.desired()),
+        r.speakerChosen || !p.saved.enabled);
+  }
   if(e.removed){p.removed(e.removed>0);r.record(e.removed>0?"forgot":"forget-failed");}
   if(e.named.id.valid() && e.named.id==p.current.id){
     p.current=e.named;
@@ -431,8 +440,12 @@ static void advance(Policy& p,uint32_t now){
     const bool closing=p.phase==Phase::Closing || (!p.desired() && !e.authFailed);
     const char* why=e.detail.outcome(closing,p.timedOut,p.phase==Phase::Linked);
     if(p.phase==Phase::Linked && p.desired()){r.lostAt=now;r.recovering=true;r.lostPeer=p.current.id;}
+    r.intentional=closing && !p.timedOut;r.speakerChosen=r.intentional && !p.saved.enabled;
+    const bool hadLink=e.detail.sawLink || p.phase==Phase::Linked;
     p.gone(now,e.detail.acl,esp_random());
     r.record(why);
+    if(hadLink || r.intentional)
+      r.history[(r.head-1)%12].termination=e.detail.termination(r.intentional,r.speakerChosen);
   }
   else if(e.linked && p.phase==Phase::Dialing && p.desired()){
     p.linked(now);
@@ -454,6 +467,7 @@ static void perform(Policy& p,Op op,uint32_t now){
       if(esp_bt_gap_cancel_discovery()!=ESP_OK)++r.errors;
       r.changed=true;break;
     case Op::Connect:{
+      r.intentional=r.speakerChosen=false;
       r.dialing=p.current;r.manual=p.manual;r.tryIndex=p.retries+1;
       r.beforePs=powerMode();r.duringPs=r.afterPs=-1;
       r.btBase=r.reportedBt+pendingBt();
@@ -466,15 +480,20 @@ static void perform(Policy& p,Op op,uint32_t now){
       radioHealth::pageSession=r.page.session;
       radioHealth::pageRevision=r.page.station;
       radioHealth::negotiating=true;
-      const bool suspend=netOnline.load() && !stationPcmPaused && !boundary.load() &&
-        !recoveryPrefill && !parked && netWanted.load() && PageWindow::safe(r.page.before);
       auto& reserve=r.reserve;
-      const unsigned budget=suspend && reserve.session==r.page.session && reserve.revision==r.page.station?
-        reserve.plan(r.dialAt,r.page.before):0;
-      if(!budget)reserve.budget=0;
+      const char* blocked=nullptr;
+      if(boundary.load() || stationBoundary.load() || (reserve.sampling && r.page.station!=reserve.revision) ||
+         (netOnline.load() && streamStation.load()!=requestedStation.load()))blocked="station_transition";
+      else if(!netOnline.load() || !netWanted.load() || parked || wifiHold.load() ||
+              wifiLost.load() || !r.page.session)blocked="stream_offline";
+      else if(stationPcmPaused || recoveryPrefill || refill.holding)blocked="prefill";
+      else if(!reserve.sampling || reserve.session!=r.page.session)blocked="session_change";
+      const unsigned latency=radioRx.late.load()+(radioRx.poll.load()+999)/1000+
+                             (radioRx.readUs.load()+999)/1000;
+      const unsigned budget=reserve.plan(r.dialAt,r.page.before,latency,blocked);
+      radioHealth::withheld=false;
       radioHealth::pageBudget.store(budget);
       radioHealth::pageFloor.store(reserve.floor);
-      if(budget)r.recoveryAttempt=p.attempts;
       portENTER_CRITICAL(&lock);
       sig.peer=sig.expected=p.current.id;sig.closing=sig.linked=sig.ended=false;
       sig.detail=LinkEvidence{};sig.reasonPending=false;sig.handle=0xffff;
@@ -482,7 +501,10 @@ static void perform(Policy& p,Op op,uint32_t now){
       radioHealth::paging=true;
       radioHealth::quiet=budget!=0;
       portEXIT_CRITICAL(&lock);
-      r.pageEvent(radioHealth::quiet.load()?"dial-quiet":"dial-live");
+      r.pageEvent(budget?"dial-quiet":"dial-live");
+      auto& entry=r.history[(r.head-1)%12];
+      entry.decision=reserve.decision;entry.refillPending=reserve.recovering;
+      entry.slack=reserve.slackMs;entry.debt=reserve.debt;
       if(esp_a2d_source_connect(p.current.id.bytes)!=ESP_OK){
         portENTER_CRITICAL(&lock);sig.expected={};sig.aclPending=false;portEXIT_CRITICAL(&lock);
         radioHealth::releasePage();
@@ -491,6 +513,7 @@ static void perform(Policy& p,Op op,uint32_t now){
       break;
     }
     case Op::Disconnect:
+      r.intentional=!p.timedOut;r.speakerChosen=r.intentional && !p.saved.enabled;
       radioHealth::releasePage();
       portENTER_CRITICAL(&lock);sig.closing=true;portEXIT_CRITICAL(&lock);
       if(esp_a2d_source_disconnect(p.current.id.bytes)!=ESP_OK)++r.errors;
@@ -518,17 +541,35 @@ static bool service(uint32_t now,bool allow,bool live,bool started){
     const bool room=r.room;
     if(p.pendingScan && !room && !p.scanning()){p.pendingScan=false;p.notice="Low memory";r.changed=true;}
     if(!room && p.phase==Phase::Idle && p.target.id.valid())p.notice="Low memory";
-    const bool candidate=allow && room && !r.drain && p.phase==Phase::Idle && p.saved.enabled &&
+    const bool readyToDial=allow && room && p.phase==Phase::Idle && p.saved.enabled &&
       p.target.id.valid() && !p.pendingScan && !p.erase.valid() &&
       (!p.waiting || int32_t(now-p.retryAt)>=0);
+    if(readyToDial && r.drain && !r.waitingAcl){
+      r.record("dial-deferred");
+      auto& wait=r.history[(r.head-1)%12];
+      wait.decision=r.teardown.pending?"acl_teardown":"acl_pending";
+      wait.attempt=0;wait.startFill=netFill();wait.budget=wait.floor=0;
+      wait.refillPending=r.reserve.recovering;wait.slack=wait.debt=0;
+    }
+    r.waitingAcl=readyToDial && r.drain;
+    const bool candidate=readyToDial && !r.drain;
     const bool streaming=netOnline.load() && !boundary.load() && !stationPcmPaused &&
       !recoveryPrefill && !parked && netWanted.load();
     auto& reserve=r.reserve;
     const unsigned session=radioRx.session.load(),revision=stationRevision.load();
     const unsigned head=nh.load(),tail=nt.load();
-    reserve.sample(now,session,revision,streaming && allow && !refill.holding &&
+    reserve.sample(now,session,revision,streaming && !wifiHold.load() && !wifiLost.load() && !refill.holding &&
                    streamStation.load()==requestedStation.load(),head,tail);
-    if(reserve.armed && !radioHealth::quiet.load())reserve.resume(now,head,tail);
+    if(radioHealth::quiet.load() && (!streaming || !allow || !reserve.armed ||
+       reserve.session!=r.page.session || reserve.revision!=r.page.station ||
+       !PageReserve::hold(now-r.dialAt,radioHealth::pageBudget.load(),head-tail,radioHealth::pageFloor.load())))
+      radioHealth::quiet=false;
+    if(reserve.armed && !radioHealth::quiet.load()){
+      if(radioHealth::withheld.load()){
+        reserve.resume(now,head,tail);
+        r.recoveryAttempt=p.attempts;
+      }else reserve.cancelUnused();
+    }
     r.page.sample(now,radioHealth::rxBytes.load());
     // Backoff has already provided a refill opportunity. Do not add
     // another wait to a due retry when the source is paced in real time.
@@ -572,10 +613,11 @@ static void diagnostics(PeriodicReport& out){
   auto& r=*rt;
   const auto& p=r.policy;
   auto& guard=r.reserve;
-  if(guard.recovering || guard.settled){
-    out.printf("[PAGE REFILL] n=%u first_ms=%d restored_ms=%d elapsed=%u aac_low=%u target=%u\n",
+  if(guard.recovering || guard.settled || guard.expired){
+    out.printf("[PAGE REFILL] n=%u first_ms=%d restored_ms=%d elapsed=%u aac_low=%u target=%u state=%s\n",
       r.recoveryAttempt,guard.first?int(guard.firstMs):-1,guard.settled?int(guard.recoveredMs):-1,
-      millis()-guard.releaseAt,guard.low,guard.baseline);
+      millis()-guard.releaseAt,guard.low,guard.baseline,
+      guard.settled?"restored":guard.expired?"expired":"pending");
     guard.settled=false;
   }
   out.printf("[BT] enabled=%u phase=%u tries=%u ok=%u api_err=%u coex_guard=%u wifi_loss=%u scan_drop=%u init_stack=%u name=%.63s\n",
@@ -589,6 +631,11 @@ static bool event(PeriodicReport& out){
              e.reason,e.ms,e.heap,e.block,e.low,e.ps);
   if(e.attempt)out.printf("[BT LINK] n=%u %s ms=%u acl_ms=%u hci=%d reason=%d auth=%d a2dp=%d retry_ms=%u\n",
     e.attempt,e.reason,e.elapsed,e.aclMs,e.detail.acl,e.detail.reason,e.detail.auth,e.detail.disc,e.retry);
+  if(e.termination)out.printf("[BT END] n=%u source=%s reason=%d\n",
+    e.attempt,e.termination,e.detail.reason);
+  if(e.decision)out.printf("[PAGE DECISION] n=%u eligible=%u reason=%s aac=%u floor=%u budget_ms=%u refill_pending=%u slack_ms=%u debt=%u\n",
+    e.attempt,unsigned(e.budget!=0),e.decision,e.startFill,e.floor,e.budget,
+    unsigned(e.refillPending),e.slack,e.debt);
   if(e.pageEvent){
     out.printf("[PAGE] n=%u priority=%s target=%.63s ms=%u recovery_ms=%u\n",
       e.attempt,e.reason,*e.target?e.target:"unnamed",e.span,e.recovery);

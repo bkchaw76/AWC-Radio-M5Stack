@@ -23,6 +23,21 @@ def replace_once(s, old, new):
         raise RuntimeError("AWC BT patch target changed: " + old)
     return s.replace(old, new)
 
+# WG.04.5: avoid startup of C++ console streams from the pinned collection
+# header. Keep stream types and operators available to other headers.
+def patch_bit_vector(source):
+    old = "#include <iostream>"
+    new = "#include <istream>\n#include <ostream>"
+    if new in source and old not in source:
+        return source
+    if source.count(old) != 1 or "class BitVector" not in source or "std::" in source:
+        raise RuntimeError("Review the pinned BitVector includes")
+    return source.replace(old, new)
+
+
+bit_vector, = root.glob("*/src/AudioTools/CoreAudio/AudioBasic/Collections/BitVector.h")
+bit_vector.write_text(patch_bit_vector(bit_vector.read_text()))
+
 # .45: only the persistent radio request opts in. Leave every other
 # request, including catalogue, logos and plain HTTP bodies, on stock paths.
 def patch_radio_http(http_dir, source):

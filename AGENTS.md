@@ -262,3 +262,22 @@ single-use experiment for the next direct GTA station change only. Keep
 the .56 PSRAM-first SDK, pinning and stacks. Measure CPU, low water,
 underruns and stack minima on the Core2 before claiming improvement.
 Check wg044/README.md and run all inherited and wg044 tests in Actions.
+
+## WG.04.5 paging and refill experiment
+
+Rollback WG.04.4 at 8f76cb97c7a9e96b022e21c97cbcc1d075d905d6,
+Actions 49837672266. Preserve the application, NVS, SD and .56 SDK.
+The final read-only Firmware version row and boot banner must match.
+
+WG.04.4 could veto all future pauses after a missed pre-page peak.
+Keep the eight-second pending limit distinct from actual restoration.
+Require recent delivery and measured reserve on the first and subsequent
+dials. Retain a shortfall charge across incomplete refills. Stop HTTP
+withholding on release or reserve pressure without closing the stream.
+Retain WG044 aliases for WG045 LAN100 and LAN32. LAN100 remains one-shot.
+Do not change modem sleep, HCI, RF preferences, cores, stacks, decoder,
+prefill defaults or the ACL teardown fence to chase HCI 4. Keep speaker
+output until media STARTED. Only explicit HCI 0x15 confirms the peer
+reported power-off. Count cancellations separately.
+Run all inherited suites and wg045/tests. Follow wg045/README.md on
+both receivers before claiming hardware reliability or heap improvement.

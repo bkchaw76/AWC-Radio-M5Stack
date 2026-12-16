@@ -147,11 +147,19 @@ struct LinkEvidence {
   void started(uint32_t at){
     if(sawLink && !sawMedia){sawMedia=true;startedAt=at;}
   }
+  const char* termination(bool intentional,bool speaker) const {
+    if(intentional)return speaker?"speaker":"local-request";
+    if(reason==0x15)return "peer-power-off";
+    if(reason==0x13)return "remote-close";
+    if(reason==0x08)return "link-timeout";
+    return "unexpected";
+  }
   const char* outcome(bool closing,bool timedOut,bool linked) const {
     if(closing)return timedOut?"app-timeout":"cancel";
     if(!linked && acl==4)return "page-timeout";
     if(auth==10)return "peer-down"; // ESP_BT_STATUS_RMT_DEV_DOWN
     if(auth>0)return "auth-failed";
+    if(linked && reason==0x15)return "peer-power-off";
     if(linked)return reason==0x13?"remote-close":"link-loss";
     if(acl>=0x0d && acl<=0x0f)return "remote-reject";
     if(acl>0)return "controller";

@@ -30,7 +30,7 @@
 namespace radioHealth {
 std::atomic<unsigned> rxBytes{0},pausedBytes{0},pauseMs{0},pageStart{0},pageSession{0},pageRevision{0};
 std::atomic<unsigned> pageBudget{0},pageFloor{0};
-std::atomic<bool> paging{false},quiet{false};
+std::atomic<bool> paging{false},quiet{false},withheld{false};
 void releasePage(){
   quiet.store(false);
   paging.store(false);
@@ -1151,11 +1151,14 @@ static void networkTask(void*){
    // pump, TCP stack, Wi-Fi association and ordinary recovery timers live.
    if(radioHealth::quiet.load()){
      const unsigned since=radioHealth::pageStart.load();
-     if(!deadPending && radioHealth::pageSession.load()==attempts &&
+     if(!deadPending && !wifiHold.load() && !wifiLost.load() && netWanted.load() &&
+        requestedStation.load()==currentStation && radioHealth::pageSession.load()==attempts &&
         radioHealth::pageRevision.load()==stationRevision.load() &&
-        millis()-since<radioHealth::pageBudget.load() &&
-        NET_CAP-free>radioHealth::pageFloor.load() &&
-        radioBt::PageWindow::safe(NET_CAP-free) && WiFi.status()==WL_CONNECTED){
+        radioBt::PageWindow::safe(NET_CAP-free) && WiFi.status()==WL_CONNECTED &&
+        radioBt::PageReserve::hold(millis()-since,radioHealth::pageBudget.load(),
+                                   NET_CAP-free,radioHealth::pageFloor.load()) &&
+        radioHealth::quiet.load()){
+       radioHealth::withheld.store(true);
        const unsigned t=millis();
        const unsigned baseline=radioHealth::rxBytes.load();
        delay(5);

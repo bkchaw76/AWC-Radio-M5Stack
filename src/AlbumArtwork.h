@@ -248,7 +248,12 @@ class Client {
     if(critical(low)) return changed;
     const bool dipped=low<s.low;
     s.low=low;
-    const char* why=dipped?"heap":job.blocked(s.decoded);
+    // During download the opening gate below already checks both the
+    // audio thresholds and the stricter heap limits. Avoid a duplicate
+    // pair of heap walks. Retain the live pre-send safety check.
+    const char* why=dipped?"heap":network?
+      (!job.current()?"session":radioHealth::negotiating.load()?"negotiating":nullptr):
+      job.blocked(s.decoded);
     if(why) {
       flow->defer(why);
       ++s.deferred;++deferrals_;
@@ -282,7 +287,11 @@ class Client {
       const unsigned heap=heap_caps_get_free_size(internalCaps);
       const unsigned largest=heap_caps_get_largest_free_block(internalCaps);
       const bool ready=s.budget.ready(now,heap,largest,low);
-      if(heap<10240 || largest<4096){++flow->memory;return changed;}
+      if(heap<10240 || largest<4096){
+        ++flow->memory;++s.deferred;++deferrals_;
+        s.budget.reset();s.nextPoll=now+500;s.deadline=now+60000;
+        return changed;
+      }
       const bool creditDue=due(now,s.nextCredit);
       if(!flow->grant(creditDue,ready,!creditDue || !ready || wg02::roomForArtwork())){
         s.nextPoll=now+flow->pollDelay(creditDue,ready);
