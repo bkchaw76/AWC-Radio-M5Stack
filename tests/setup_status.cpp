@@ -7,7 +7,7 @@
 int main() {
   using namespace setupUi;
   static_assert(unsigned(Item::Bluetooth)==0 && unsigned(Item::Speaker)==1,"Output mapping");
-  static_assert(unsigned(Item::Count)==6+AWC_UDP_ARTWORK,"Menu size");
+  static_assert(unsigned(Item::Count)==7+AWC_UDP_ARTWORK,"Menu size");
   assert(!info(Item::Theme));
   assert(step(Item::Theme,false,false)==Item::Power);
   assert(step(Item::Power,true,false)==Item::Theme);
@@ -48,8 +48,12 @@ int main() {
     assert(p.track!=p.accent && p.border!=p.surface);
   }
   assert(!info(Item::Speaker) && !info(Item::Artwork) && !info(Item::Count));
-  assert(step(Item::Bluetooth,true,false)==Item::Link);
-  assert(step(Item::Link,false,false)==Item::Bluetooth);
+  assert(step(Item::Bluetooth,true,false)==Item::Version);
+  assert(step(Item::Link,false,false)==Item::Version);
+  assert(step(Item::Version,true,false)==Item::Link);
+  assert(step(Item::Version,false,false)==Item::Bluetooth);
+  assert(!info(Item::Version) && step(Item::Link,false,true)==Item::Power);
+  assert(!strcmp(title(Item::Version),"Firmware version") && *firmwareVersion);
   assert(step(Item::Power,true,true)==Item::Link);
   for (bool back : {true,false}) {
     Item item=Item::Power;

@@ -3,6 +3,7 @@
 #include <string.h>
 
 namespace setupUi {
+constexpr char firmwareVersion[]="WG.04.4";
 enum class Item : uint8_t { Bluetooth, Speaker,
 #if AWC_UDP_ARTWORK
   Artwork,
@@ -10,19 +11,24 @@ enum class Item : uint8_t { Bluetooth, Speaker,
 #ifdef AWC_WG02
   WireGuard,
 #endif
-  Theme, Power, Network, Link, Count
+  Theme, Power, Network, Link, Version, Count
 #if !AWC_UDP_ARTWORK
   , Artwork
 #endif
 };
-inline bool info(Item i) { return i >= Item::Power && i < Item::Count; }
+constexpr unsigned visibleRows=8;
+inline unsigned firstRow(Item i) {
+  return unsigned(i)<visibleRows?0:unsigned(i)+1-visibleRows;
+}
+inline bool info(Item i) { return i >= Item::Power && i < Item::Version; }
 inline Item step(Item i, bool back, bool pages) {
   const unsigned first = pages ? unsigned(Item::Power) : 0;
-  const unsigned count = unsigned(Item::Count) - first;
+  const unsigned count = unsigned(pages ? Item::Version : Item::Count) - first;
   return Item(first + (unsigned(i)-first + (back ? count-1 : 1)) % count);
 }
 inline const char* title(Item i) {
   switch(i) {
+    case Item::Version: return "Firmware version";
     case Item::Power: return "Power Status";
     case Item::Network: return "Network Status";
     case Item::Link: return "Bluetooth Status";

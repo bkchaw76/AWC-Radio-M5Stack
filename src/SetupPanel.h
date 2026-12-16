@@ -246,27 +246,32 @@ class Panel {
     if(inMenu && !btChanged && active==wasActive && selected==menuCursor && wgEnabled==lastEnabled && wgState==lastState && error==lastError && artwork==wasArtwork) return;
     refresh.page=Item::Count;
     auto& d=M5.Display;
+    const unsigned first=firstRow(selected);
+    const bool repaint=!inMenu || first!=firstRow(menuCursor);
     if (!inMenu) {
       d.fillScreen(displayTheme::colors().bg);
       text("Setup",12,15,true);
       text("A/C Select     B Apply / open     Hold B Exit",12,228);
     }
-    for (unsigned i=0;i<unsigned(Item::Count);++i) {
+    // Eight existing rows fit between the title and controls. Scroll one
+    // row only at the end, without redrawing the header or footer.
+    for (unsigned i=first;i<unsigned(Item::Count) && i<first+visibleRows;++i) {
       const auto item=Item(i);
-      const int y=36+int(i)*24;
+      const int y=36+int(i-first)*24;
+      if(repaint && inMenu)d.fillRect(7,y-11,306,23,displayTheme::colors().bg);
       if(item==Item::Bluetooth){
-        if(!inMenu || btChanged){
+        if(repaint || btChanged){
           d.fillRect(14,y-10,294,21,displayTheme::colors().bg);
           text(btOn?"Bluetooth (on)":"Bluetooth (off)",16,y);
           fitted(receiver,305,y,146,true);
         }
       }else if(item==Item::WireGuard) {
         const auto& palette=displayTheme::colors();
-        if(!inMenu || wgEnabled!=lastEnabled) {
+        if(repaint || wgEnabled!=lastEnabled) {
           if(inMenu) d.fillRect(16,y-10,148,20,palette.bg);
           text(wg02::settingLabel(wgEnabled),16,y);
         }
-        if(!inMenu || wgState!=lastState) {
+        if(repaint || wgState!=lastState) {
           // Reuse the status-page canvas. Its top line overlaps the selection edge.
           if(auto* card=overlay.setupRow()) {
             card->fillSprite(palette.bg);
@@ -285,18 +290,19 @@ class Panel {
             d.drawString(wg02::label(wgState),307,y,&setupFont(false));
           }
         }
-      } else if (!inMenu || (item==Item::Artwork && wasArtwork!=artwork)) {
+      } else if (!inMenu || repaint || (item==Item::Artwork && wasArtwork!=artwork)) {
         if (inMenu) d.fillRect(16,y-10,250,20,displayTheme::colors().bg);
         const char* label = item==Item::Theme?displayTheme::label():item==Item::Speaker?
           "Internal Speaker":item==Item::Artwork?(artwork?"Album artwork On":"Album artwork Off"):item==Item::Network?"Wi-Fi":title(item);
         text(label,16,y);
-        if (info(item)) text(">",285,y);
+        if(item==Item::Version)fitted(firmwareVersion,305,y,140,true);
+        else if (info(item)) text(">",285,y);
       }
-      if (!inMenu || menuCursor!=selected) {
+      if (repaint || menuCursor!=selected) {
         if (item==selected || item==menuCursor)
           d.drawRoundRect(7,y-11,306,23,5,item==selected?displayTheme::colors().accent:displayTheme::colors().bg);
       }
-      if (item!=Item::Bluetooth && item!=Item::WireGuard && !info(item) && (!inMenu || active!=wasActive))
+      if (item!=Item::Bluetooth && item!=Item::WireGuard && item!=Item::Version && !info(item) && (repaint || active!=wasActive))
         d.fillCircle(290,y,4,item==active?displayTheme::colors().accent:displayTheme::colors().bg);
     }
     if (!inMenu || error!=lastError) {

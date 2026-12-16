@@ -237,3 +237,28 @@ airtime. Run all prior checks plus wg042/tests before one Actions build.
   See wg043/README.md for both receivers, 10 consecutive reconnects per
   route and receiver, power cycling and hour-long GTA sessions per route.
   No hardware pass may be inferred from CI.
+
+## Permanent Setup menu requirement from WG.04.4 onward
+
+All future firmware builds must keep Firmware version as the final selectable,
+read-only Setup row, never a footer or detail page. Use the same authoritative
+setupUi::firmwareVersion in SetupModel.h for the serial banner and the row.
+Keep A/C navigation, inert B, both palettes, existing typography and row size.
+Add future rows before Version. Keep the navigation and banner identity tests.
+
+## WG.04.4 experimental safeguards
+
+WG.04.3 rollback tag ec8b38390651c93c0c9ca1d93adc9764304c5b8a,
+run 49755646823. HCI 4 persisted on both peers and routes. No proof that
+Wi-Fi, CPU, heap or the peer alone caused the missed pages. Keep the
+controller settings, modem sleep and built-in coexistence policy. Do not
+use private HCI writes or deprecated preference overrides. Wait for the
+matching ACL teardown when observed, keep automatic retries bounded,
+and never hand off before STARTED.
+
+Use recent AAC consumption and actual replenishment to admit HTTP pauses.
+Preserve the 256 KiB ring and normal 32/100 KiB targets. USB LAN100 is a
+single-use experiment for the next direct GTA station change only. Keep
+the .56 PSRAM-first SDK, pinning and stacks. Measure CPU, low water,
+underruns and stack minima on the Core2 before claiming improvement.
+Check wg044/README.md and run all inherited and wg044 tests in Actions.

@@ -33,7 +33,8 @@ struct Event {
   LinkEvidence detail;
   char target[64]{};
   unsigned startFill=0,lowFill=0,endFill=0,rx=0,rate=0,span=0,held=0,pausedRx=0,recovery=0;
-  bool pageEvent=false;
+  bool pageEvent=false,manual=false;
+  unsigned consume=0,budget=0,floor=0,tryIndex=0;
   int ps0=-1,ps1=-1,ps2=-1;
   int profileMs=-1,mediaMs=-1;
   unsigned btUnder=0,spUnder=0;
@@ -43,6 +44,10 @@ struct Event {
 struct Runtime {
   Policy policy;
   PageWindow page;
+  PageReserve reserve;
+  AclFence teardown;
+  bool manual=false;
+  unsigned tryIndex=0,recoveryAttempt=0;
   Device dialing;
   unsigned reportedBt=0,reportedSpeaker=0,btBase=0,spBase=0;
   int beforePs=-1,duringPs=-1,afterPs=-1;
@@ -74,7 +79,8 @@ struct Runtime {
     auto& e=history[head++%12];
     const auto caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
     e.reason=why;e.ms=millis();
-    e.pageEvent=false;
+    e.pageEvent=false;e.manual=manual;e.tryIndex=tryIndex;
+    e.consume=reserve.rate;e.budget=reserve.budget;e.floor=reserve.floor;
     e.recovery=recovering?e.ms-lostAt:0;
     label(e.target,dialing);
     e.attempt=policy.attempts;e.detail=latest;
@@ -394,9 +400,17 @@ static void advance(Policy& p,uint32_t now){
   e.ended=e.ended || r.deferredEnd;
   r.drain=PageWindow::draining(now,r.dialAt,e.aclPending && !e.detail.sawLink &&
                               (e.ended || p.phase==Phase::Idle));
+  // Do not replace a known ACL handle while the previous transport
+  // is still closing. A GAP disconnect can precede A2DP or follow it.
+  const bool wasClosingAcl=r.teardown.pending;
+  const bool closingAcl=r.teardown.wait(now,e.ended || (e.aclChanged && !e.expected.valid()),
+                                         e.handle!=0xffff,e.detail.reason>=0);
+  if(closingAcl)r.drain=true;
+  if(wasClosingAcl!=closingAcl)r.record(closingAcl?"acl-drain":
+    e.detail.reason>=0?"acl-released":"acl-guard-expired");
   // If profile-down won the race, wait for GAP before deciding whether a
   // manual page timeout is retryable. Never wait past the original guard.
-  r.deferredEnd=e.ended && r.drain && p.phase==Phase::Dialing && p.manual &&
+  r.deferredEnd=e.ended && r.drain && e.aclPending && p.phase==Phase::Dialing && p.manual &&
                 p.desired() && !e.authFailed;
   if(e.aclChanged && !r.page.active)r.record("acl-late");
   if(e.reasonPending && !e.ended)r.record("acl-down");
@@ -440,7 +454,7 @@ static void perform(Policy& p,Op op,uint32_t now){
       if(esp_bt_gap_cancel_discovery()!=ESP_OK)++r.errors;
       r.changed=true;break;
     case Op::Connect:{
-      r.dialing=p.current;
+      r.dialing=p.current;r.manual=p.manual;r.tryIndex=p.retries+1;
       r.beforePs=powerMode();r.duringPs=r.afterPs=-1;
       r.btBase=r.reportedBt+pendingBt();
       r.spBase=r.reportedSpeaker+speakerPcm.pendingUnderruns();
@@ -454,12 +468,19 @@ static void perform(Policy& p,Op op,uint32_t now){
       radioHealth::negotiating=true;
       const bool suspend=netOnline.load() && !stationPcmPaused && !boundary.load() &&
         !recoveryPrefill && !parked && netWanted.load() && PageWindow::safe(r.page.before);
+      auto& reserve=r.reserve;
+      const unsigned budget=suspend && reserve.session==r.page.session && reserve.revision==r.page.station?
+        reserve.plan(r.dialAt,r.page.before):0;
+      if(!budget)reserve.budget=0;
+      radioHealth::pageBudget.store(budget);
+      radioHealth::pageFloor.store(reserve.floor);
+      if(budget)r.recoveryAttempt=p.attempts;
       portENTER_CRITICAL(&lock);
       sig.peer=sig.expected=p.current.id;sig.closing=sig.linked=sig.ended=false;
       sig.detail=LinkEvidence{};sig.reasonPending=false;sig.handle=0xffff;
       sig.aclPending=true;sig.aclChanged=false;
       radioHealth::paging=true;
-      radioHealth::quiet=suspend;
+      radioHealth::quiet=budget!=0;
       portEXIT_CRITICAL(&lock);
       r.pageEvent(radioHealth::quiet.load()?"dial-quiet":"dial-live");
       if(esp_a2d_source_connect(p.current.id.bytes)!=ESP_OK){
@@ -502,8 +523,16 @@ static bool service(uint32_t now,bool allow,bool live,bool started){
       (!p.waiting || int32_t(now-p.retryAt)>=0);
     const bool streaming=netOnline.load() && !boundary.load() && !stationPcmPaused &&
       !recoveryPrefill && !parked && netWanted.load();
+    auto& reserve=r.reserve;
+    const unsigned session=radioRx.session.load(),revision=stationRevision.load();
+    const unsigned head=nh.load(),tail=nt.load();
+    reserve.sample(now,session,revision,streaming && allow && !refill.holding &&
+                   streamStation.load()==requestedStation.load(),head,tail);
+    if(reserve.armed && !radioHealth::quiet.load())reserve.resume(now,head,tail);
     r.page.sample(now,radioHealth::rxBytes.load());
-    const bool defer=r.page.wait(now,candidate,streaming,netFill());
+    // Backoff has already provided a refill opportunity. Do not add
+    // another wait to a due retry when the source is paced in real time.
+    const bool defer=r.page.wait(now,candidate && !p.waiting,streaming,netFill());
     auto op=p.poll(now,!r.drain,allow && room && !defer,started);
     // Decide from the same locked snapshot as advance(). The atomic
     // priority bit may already reflect a newer BTC callback.
@@ -542,6 +571,13 @@ static void diagnostics(PeriodicReport& out){
   if(!rt || (!rt->startup && !rt->coex))return;
   auto& r=*rt;
   const auto& p=r.policy;
+  auto& guard=r.reserve;
+  if(guard.recovering || guard.settled){
+    out.printf("[PAGE REFILL] n=%u first_ms=%d restored_ms=%d elapsed=%u aac_low=%u target=%u\n",
+      r.recoveryAttempt,guard.first?int(guard.firstMs):-1,guard.settled?int(guard.recoveredMs):-1,
+      millis()-guard.releaseAt,guard.low,guard.baseline);
+    guard.settled=false;
+  }
   out.printf("[BT] enabled=%u phase=%u tries=%u ok=%u api_err=%u coex_guard=%u wifi_loss=%u scan_drop=%u init_stack=%u name=%.63s\n",
     unsigned(p.saved.enabled),unsigned(p.phase),p.attempts,p.connections,r.errors,r.coex,r.wifiInterruptions,
     r.overflow.load(),r.startup==2?r.initStack:0u,connected()?p.current.name:"-");
@@ -561,6 +597,8 @@ static bool event(PeriodicReport& out){
 #else
     constexpr unsigned swCoex=0;
 #endif
+    out.printf("[PAGE PLAN] n=%u mode=%s try=%u Bps=%u budget_ms=%u floor=%u rf_api=not_called\n",
+      e.attempt,e.manual?"manual":"automatic",e.tryIndex,e.consume,e.budget,e.floor);
     out.printf("[PAGE NET] sw_coex=%u rf=default aac=%u/%u/%u paused_ms=%u quiet_rx=%u pre_Bps=%u rx_bytes=%u\n",
       swCoex,e.startFill,e.lowFill,e.endFill,e.held,e.pausedRx,e.rate,e.rx);
   }else if(e.recovery)out.printf("[BT RECOVERY] n=%u ms=%u state=%s\n",e.attempt,e.recovery,e.reason);

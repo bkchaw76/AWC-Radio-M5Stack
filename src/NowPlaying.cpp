@@ -721,7 +721,7 @@ struct UdpMetadata : wg03::Feed {
   wg03::SongHint hint;
   albumArtwork::Progress flow,published;
   bool updated=false;
-  unsigned hintTx=0;
+  unsigned hintTx=0,feedAt=0,feedGap=0;
   static_assert(wg03::SongHint::limit==SingaporeText::fieldLimit,"use exactly the audible fields");
   uint8_t bytes[artworkUdp::packetLimit+1];
   int fd=-1;
@@ -789,6 +789,8 @@ void serviceFeed(const NowPlayingRequest& request,const char* name,const View& v
   if(!udpMetadata || networkSuspended || !request.currentStation()) return;
   auto& udp=*udpMetadata;
   const uint32_t now=millis();
+  if(udp.feedAt && now-udp.feedAt>udp.feedGap)udp.feedGap=now-udp.feedAt;
+  udp.feedAt=now;
   sampleDisplayResources(now);
   const unsigned path=wg02::metadataPath();
   if(udp.path!=path && udp.fd>=0) udp.closePeer();
@@ -798,9 +800,10 @@ void serviceFeed(const NowPlayingRequest& request,const char* name,const View& v
   }
   if(uint32_t(now-udp.logAt)>=10000 && Serial.availableForWrite()>=100) {
     udp.logAt=now;
-    Serial.printf("[NOW UDP] route=%s port=%u fd=%u/%u sub=%u tx=%u rx=%u gap=%u bad=%u err=%u\n",
+    Serial.printf("[NOW UDP] route=%s port=%u fd=%u/%u sub=%u tx=%u rx=%u gap=%u bad=%u err=%u ui_gap_ms=%u\n",
       !udp.path?"off":udp.path==1?"LAN":"WG",udp.port,udp.opens,udp.closes,udp.subscriptions,
-      udp.sent,udp.received,udp.missed,udp.rejected,udp.errors);
+      udp.sent,udp.received,udp.missed,udp.rejected,udp.errors,udp.feedGap);
+    udp.feedGap=0;
   }
   if(udp.hint.selected() && uint32_t(now-udp.hintLogAt)>=10000 &&
      uint32_t(now-udp.logAt)>=500 && Serial.availableForWrite()>=80) {
@@ -930,8 +933,8 @@ void reportArtworkProgress(PeriodicReport& out){
   out.printf("[ART HOLD] aac=%u pcm=%u rssi=%u queue=%u heap=%u bt=%u other=%u warm=%u\n",
     p.audio,p.pcm,p.signal,p.queue,p.memory,p.bt,p.other,p.warm);
   if(p.jpeg || p.sdUs || p.read)
-    out.printf("[ART COST] read_us=%u jpeg_us=%u lcd_us=%u sd_ms=%u calls_us=%u data_us=%u ui_ticks=%u\n",
-      p.read,p.jpeg,p.lcd,p.sdSpan,p.sdUs,p.dataUs,p.sdCpu);
+    out.printf("[ART COST] read_us=%u jpeg_us=%u lcd_us=%u sd_ms=%u calls_us=%u data_us=%u ui_ticks=%u read_max_us=%u read_jpeg_ticks=%u/%u\n",
+      p.read,p.jpeg,p.lcd,p.sdSpan,p.sdUs,p.dataUs,p.sdCpu,p.readPeak,p.readTicks,p.jpegTicks);
 #endif
 }
 

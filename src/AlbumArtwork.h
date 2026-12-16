@@ -283,7 +283,9 @@ class Client {
       const unsigned largest=heap_caps_get_largest_free_block(internalCaps);
       const bool ready=s.budget.ready(now,heap,largest,low);
       if(heap<10240 || largest<4096){++flow->memory;return changed;}
-      if(!flow->grant(due(now,s.nextCredit),ready,wg02::roomForArtwork())){
+      const bool creditDue=due(now,s.nextCredit);
+      if(!flow->grant(creditDue,ready,!creditDue || !ready || wg02::roomForArtwork())){
+        s.nextPoll=now+flow->pollDelay(creditDue,ready);
         if(ready && due(now,s.nextCredit)){++deferrals_;s.deadline=now+60000;}
         return changed;
       }
@@ -333,6 +335,8 @@ class Client {
     Done };
   struct Work : ArtworkSelection {
     artworkUdp::Assembly image;
+    static_assert(side==116 && sourceSide==160,"update JPEG mapping");
+    JpegAxis axis;
     M5Canvas canvas{&M5.Display};
     alignas(4) uint16_t pixels[side * side + 2];
     alignas(4) uint8_t jpegPool[3900];
@@ -460,10 +464,14 @@ class Client {
   void readCache(Work& s) {
     using Result = ArtworkCache::Result;
     const uint32_t start = micros();
+    const unsigned cpu=radioHealth::displayTicks();
     radioHealth::mark(radioHealth::SD);
     const Result result = s.stage == Stage::Read ? s.cache.readBlock(s.image) :
         (displayCacheReady() ? s.cache.lookup(s.image) : Result::Miss);
-    s.readUs += micros() - start;
+    const unsigned span=micros()-start;
+    flow->readTicks+=radioHealth::displayTicks()-cpu;
+    if(span>flow->readPeak)flow->readPeak=span;
+    s.readUs+=span;
     vTaskDelay(1);
     s.nextDisk = millis() + 32;
     if (result == Result::More) {
@@ -511,9 +519,10 @@ class Client {
         (right - left) * (bottom - top) > sizeof(io.work.tile) / sizeof(io.work.tile[0])) return 0;
     auto* pixels = static_cast<const lgfx::bgr888_t*>(bitmap);
     auto* out = io.work.tile;
+    const auto* axis=io.work.axis.source;
     for (unsigned y = top; y < bottom; ++y) {
-      const auto* row = pixels + (y * sourceSide / side - rect->top) * stride;
-      for (unsigned x = left; x < right; ++x) *out++ = row[x * sourceSide / side - rect->left];
+      const auto* row = pixels + (axis[y] - rect->top) * stride;
+      for (unsigned x = left; x < right; ++x) *out++ = row[axis[x] - rect->left];
     }
     if (right > left && bottom > top)
       io.work.canvas.pushImage(left, top, right - left, bottom - top, io.work.tile);
@@ -523,6 +532,7 @@ class Client {
   bool decode(Work& s, const Job& job, uint32_t now) {
     const uint32_t started = micros();
     radioHealth::mark(radioHealth::Jpeg);
+    const unsigned cpu=radioHealth::displayTicks();
     Decoder io{s, job, 0, now, false};
     lgfxJdec dec{};
     const bool ok = lgfx_jd_prepare(&dec, readJpeg, s.jpegPool, sizeof(s.jpegPool), &io) == JDR_OK &&
@@ -530,6 +540,7 @@ class Client {
                     lgfx_jd_decomp(&dec, drawJpeg, 0) == JDR_OK;
     decodeUs_ = micros() - started;
     flow->jpeg=decodeUs_;
+    flow->jpegTicks=radioHealth::displayTicks()-cpu;
     trace("[ART JPEG] t=%u elapsed_us=%u bytes=%u cache=%u ok=%u paused=%u\n",
           unsigned(millis()), decodeUs_, unsigned(s.image.size), unsigned(s.fromCache),
           unsigned(ok), unsigned(io.interrupted));

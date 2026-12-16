@@ -30,6 +30,7 @@ class TouchTrace {
   }
 
  public:
+  unsigned lostReports() const {return dropped;}
   template<class Device>
   void sample(uint32_t now, Device& device) {
     auto& touch = device.Touch;

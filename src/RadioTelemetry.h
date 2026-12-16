@@ -8,7 +8,7 @@
 namespace radioHealth {
 std::atomic<unsigned> recent{0};
 std::atomic<bool> negotiating{false};
-enum Slot : unsigned { Idle, Http, WifiTask, Tcp, Pump, Screen, Loop, Controller, Btu, Btc, Feed, Mixer, Other, Count };
+enum Slot : unsigned { Idle, Http, WifiTask, Tcp, Pump, Screen, Loop, Controller, Btu, Btc, BtApp, Hci, Feed, Mixer, Other, Count };
 // Only ordinary internal DRAM is touched from the tick hook. Single writer
 // per row. Handles are comparison tokens only and never dereferenced.
 struct Core {
@@ -34,6 +34,7 @@ struct Telemetry {
   unsigned hooks=0,printed=UINT32_MAX,seen=0;
   unsigned freeAtLow=0,blockAtLow=0,psAtLow=0,changes=0;
   HeapWindow heap;
+  unsigned freeMin=UINT32_MAX,blockMin=UINT32_MAX,freeMask=0;
   bool speaker=false,bt=false;
   void assign(unsigned i,TaskHandle_t handle){
     for(auto& row:cores)__atomic_store_n(&row.task[i],handle,__ATOMIC_RELAXED);
@@ -44,6 +45,8 @@ struct Telemetry {
       assign(Controller,xTaskGetHandle("btController"));
       assign(Btu,xTaskGetHandle("BTU_TASK"));
       assign(Btc,xTaskGetHandle("BTC_TASK"));
+      assign(BtApp,xTaskGetHandle("BtAppT"));
+      assign(Hci,xTaskGetHandle("hciT"));
     }
     if(speaker!=internal){
       speaker=internal;
@@ -74,6 +77,15 @@ struct Telemetry {
       ++changes;
     }
     active|=recent.exchange(0);
+    // Sample task context only. A new lifetime low is not required to
+    // see a later dip near the 20 KiB target.
+    constexpr unsigned caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    const unsigned available=heap_caps_get_free_size(caps); // four samples/s
+    if(available<freeMin){freeMin=available;freeMask=active;}
+    if(active || available<20480){
+      const unsigned largest=heap_caps_get_largest_free_block(caps);
+      if(largest<blockMin)blockMin=largest;
+    }
     seen|=active;
     heap.sample(now,low,active);
   }
@@ -84,6 +96,9 @@ struct Telemetry {
         unsigned(heap.observed),printed,unsigned(heap.flags),freeAtLow,blockAtLow,psAtLow,changes,unsigned(uxTaskGetStackHighWaterMark(nullptr)));
     }
     out.printf("[ACT] mask=%u cpu_hooks=%u\n",seen,hooks);
+    if(freeMin!=UINT32_MAX)out.printf("[RAM WINDOW] sampled_min=%u mask=%u busy_block_min=%d\n",
+      freeMin,freeMask,blockMin==UINT32_MAX?-1:int(blockMin));
+    freeMin=blockMin=UINT32_MAX;
     seen=0;
     for(unsigned c=0;c<2;++c){
       if(!(hooks&(1u<<c)))continue;
@@ -95,9 +110,9 @@ struct Telemetry {
       }
       if(!total)continue;
       const auto pct=[&](unsigned i){return unsigned((100ULL*latest[i]+total/2)/total);};
-      out.printf("[CPU%u] n=%u busy_pct=%u http=%u wifi=%u tcp=%u wg=%u ui=%u loop=%u bt=%u/%u/%u spk=%u/%u other=%u\n",
+      out.printf("[CPU%u] n=%u busy_pct=%u http=%u wifi=%u tcp=%u wg=%u ui=%u loop=%u bt=%u/%u/%u spk=%u/%u other=%u app_hci=%u/%u\n",
         c,total,100u-pct(Idle),pct(Http),pct(WifiTask),pct(Tcp),pct(Pump),pct(Screen),pct(Loop),
-        pct(Controller),pct(Btu),pct(Btc),pct(Feed),pct(Mixer),pct(Other));
+        pct(Controller),pct(Btu),pct(Btc),pct(Feed),pct(Mixer),pct(Other),pct(BtApp),pct(Hci));
     }
   }
 };

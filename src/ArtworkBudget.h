@@ -3,6 +3,12 @@
 #include <string.h>
 
 namespace albumArtwork {
+// Precompute the exact original nearest-neighbour mapping once per
+// PSRAM workspace. Never allocate or divide per output pixel.
+struct JpegAxis {
+  uint8_t source[116];
+  JpegAxis(){for(unsigned i=0;i<116;++i)source[i]=uint8_t(i*160/116);}
+};
 constexpr unsigned criticalHeap = 1024;
 constexpr unsigned socketLimit = 3;  // First attempt plus two retries.
 
@@ -69,7 +75,10 @@ struct Progress {
   unsigned since=0,age=0,offered=0,first=0,sent=0,received=0,maxReply=0,last=0;
   unsigned audio=0,pcm=0,signal=0,queue=0,memory=0,bt=0,other=0,warm=0;
   unsigned sdStart=0,sdSpan=0,sdUs=0,sdCpu=0,dataUs=0,stage=0;
-  unsigned jpeg=0,lcd=0,read=0,hit=0;
+  unsigned jpeg=0,lcd=0,read=0,hit=0,jpegTicks=0,readTicks=0,readPeak=0;
+  // A room veto is instantaneous. Retry a qualified, due credit on
+  // the next display frame without advancing its nonce or retry count.
+  unsigned pollDelay(bool due,bool ready) const {return ready && due?33u:100u;}
   void defer(const char* why){
     if(!why || !strcmp(why,"heap"))++memory;
     else if(!strcmp(why,"wifi-signal"))++signal;
