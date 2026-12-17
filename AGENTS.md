@@ -281,3 +281,24 @@ output until media STARTED. Only explicit HCI 0x15 confirms the peer
 reported power-off. Count cancellations separately.
 Run all inherited suites and wg045/tests. Follow wg045/README.md on
 both receivers before claiming hardware reliability or heap improvement.
+
+## WG.04.6 experimental paging and TCP observations
+
+Rollback is tag WG.04.5, commit f2abb140ccb7ae02eb45865420aeaaa603161e50,
+run 49848932049. Retain the WG.04.5 application at 0x10000, SD and NVS.
+Reuse the existing .56 Bluetooth SDK from 49147115518. Keep the server,
+controller, modem sleep, scheduling, decoder, routing and prefill unchanged.
+
+WG.04.5 could submit the page before HTTP observed the hold. A retry
+could also land 751 ms before the pending refill veto expired. Neither
+observation proves a radio cause for HCI 4. Require a current HTTP
+acknowledgement before a quiet dial. Charge preparation to the original
+budget, use the 300 ms minimum safety allowance and retain the live
+fallback. Wait at most 1200 ms from the original retry deadline only
+when pending refill alone vetoes a safe quiet dial. Continue receiving
+during that wait. Keep the original attempt limits and ACL guards.
+Do not infer TCP window behaviour from application delivery alone.
+Run inherited suites plus wg046/tests. Use wg046/README.md to compare
+manual and automatic first tries, retries, cancellations, sequence times,
+post-release delivery, stack margins and both audio outputs on hardware.
+Keep the read-only version row and boot banner in sync.

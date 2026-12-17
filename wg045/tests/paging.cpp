@@ -41,7 +41,7 @@ static void stale(){
   assert(g.expired && !g.recovering && !g.settled && !g.recoveredMs);
   unsigned budget=g.plan(s.t,102934);
   assert(budget>0 && !strcmp(g.decision,"stable_partial"));
-  assert(g.debt==3079 && g.floor==67962+3079);
+  assert(g.debt==3079 && g.floor==71149+3079);
   s.release(80000);
   s.plateau(99000,9);
   unsigned smaller=g.plan(s.t,99000);
@@ -67,7 +67,7 @@ static void protection(){
   assert(!g.plan(s.t,105000,0,"prefill") && !strcmp(g.decision,"prefill"));
   assert(!g.plan(s.t,105000,5400) && !strcmp(g.decision,"worker_latency"));
   unsigned normal=g.plan(s.t,105000);
-  assert(normal && g.slackMs==150);
+  assert(normal && g.slackMs==300);
   g.cancelUnused();
   unsigned slower=g.plan(s.t,105000,350);
   assert(slower<normal && slower>0 && g.slackMs==355);

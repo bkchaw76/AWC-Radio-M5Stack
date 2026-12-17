@@ -24,7 +24,7 @@ static void budgets(){
     measured(g,now,p,102400,17000);
     assert(!g.plan(now,35000));
     const unsigned ms=g.plan(now,102400);
-    assert(g.floor==64774+3188 && ms==1620 && ms<5300);
+    assert(g.floor==64774+6375 && ms==1470 && ms<5300);
     assert(102400-((ms+5)*21250/1000)>3*21250);
     assert(!g.plan(now,102400)); // pending
     g.resume(now+1700,p+102400,p+30000);
@@ -42,7 +42,7 @@ static void budgets(){
   }
   PageReserve g;
   measured(g,3000,20000,84000,6144);
-  assert(g.plan(3000,84000)==5300 && g.floor==24576+1152);
+  assert(g.plan(3000,84000)==5300 && g.floor==24576+2304);
   g.sample(3200,7,4,true,120000,24000);
   assert(!g.armed && !g.rate);
   g.reset();measured(g,3000,42000,100000,16400);

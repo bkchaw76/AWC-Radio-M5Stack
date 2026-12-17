@@ -79,7 +79,7 @@ struct PageReserve {
     floor=padded*(reserveMs/1000)+1024;
     if(floor<PageWindow::Floor)floor=PageWindow::Floor;
     if(latency>PageWindow::Limit)return reject("worker_latency");
-    slackMs=latency<145?150:latency+5;
+    slackMs=latency<295?300:latency+5;
     floor+=unsigned((uint64_t(padded)*slackMs+999)/1000);
     if(recovering)return reject("refill_pending");
     if(!delivering)return reject("delivery_deficit");
@@ -119,7 +119,7 @@ struct LanTrial {
   unsigned length=0;
   int accept(char c){
     if(c=='\r' || c=='\n'){
-      const bool prefix=!memcmp(line,"WG045 ",6) || !memcmp(line,"WG044 ",6);
+      const bool prefix=!memcmp(line,"WG046 ",6) || !memcmp(line,"WG045 ",6) || !memcmp(line,"WG044 ",6);
       const int result=prefix && length==12 && !memcmp(line+6,"LAN100",6)?100:
                        prefix && length==11 && !memcmp(line+6,"LAN32",5)?32:0;
       length=0;memset(line,0,sizeof(line));return result;

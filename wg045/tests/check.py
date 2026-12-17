@@ -9,14 +9,14 @@ main=src("main.cpp")
 worker=main.split("if(radioHealth::quiet.load()){",1)[1].split("const size_t wire=pollRadio",1)[0]
 assert all(x in worker for x in ("PageReserve::hold","pageBudget.load()","pageFloor.load()",
     "pageSession.load()==attempts","pageRevision.load()==stationRevision.load()",
-    "requestedStation.load()==currentStation","!wifiLost.load()","radioHealth::quiet=false","last+=held"))
+    "requestedStation.load()==currentStation","!wifiLost.load()","radioHealth::stopQuiet(grant)","last+=held"))
 assert all(x not in worker for x in ("finish(",".close(",".stop(","Serial."))
-assert bt.index("reserve.plan(")<bt.index("radioHealth::quiet=budget!=0")<bt.index("esp_a2d_source_connect(")
+assert bt.index("reserve.plan(")<bt.index("radioHealth::requestQuiet(now,reserve.rate)")<bt.index("radioHealth::commitQuiet(")<bt.index("esp_a2d_source_connect(")
 assert "r.teardown.pending" in bt and "p.poll(now,!r.drain," in bt
-assert "reserve.cancelUnused()" in bt and "radioHealth::withheld.load()" in bt
+assert "reserve.cancelUnused()" in bt and "gate.acked && same" in bt
 assert "[PAGE DECISION]" in bt and "guard.expired" in bt
 assert "if(selected==SetupItem::Version)return;" in main
-assert "WG.04.5" in src("SetupModel.h")
+assert "WG.04.6" in src("SetupModel.h")
 assert "firmwareVersion" in src("SetupPanel.h")
 assert main.count("lanTrial.exchange(false)")==1
 assert "if(radioBt::LanTrial::eligible(remote,workspace->singapore[currentStation],selected)" in main

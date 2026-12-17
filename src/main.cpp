@@ -23,16 +23,51 @@
 #include "PeriodicReport.h"
 #include "RadioTelemetry.h"
 #include "PageWindow.h"
-#include "PageReserve.h"
+#include "PageTiming.h"
 #include <esp_netif.h>
 
+static std::atomic<uint32_t> nt{0};
 // Count driver-delivered data only. No frame inspection or ownership change.
 namespace radioHealth {
 std::atomic<unsigned> rxBytes{0},pausedBytes{0},pauseMs{0},pageStart{0},pageSession{0},pageRevision{0};
 std::atomic<unsigned> pageBudget{0},pageFloor{0};
-std::atomic<bool> paging{false},quiet{false},withheld{false};
+std::atomic<bool> paging{false};
+std::atomic<unsigned> quiet{0};
+static portMUX_TYPE pauseLock=portMUX_INITIALIZER_UNLOCKED;
+static radioBt::PageGate gate;
+static radioBt::PageGate snapshotGate(){
+  portENTER_CRITICAL(&pauseLock);
+  const auto copy=gate;
+  portEXIT_CRITICAL(&pauseLock);
+  return copy;
+}
+static unsigned requestQuiet(unsigned now,unsigned rate){
+  portENTER_CRITICAL(&pauseLock);
+  const unsigned id=gate.begin(now,rate);
+  quiet=id;
+  portEXIT_CRITICAL(&pauseLock);
+  return id;
+}
+static bool acknowledge(unsigned id,unsigned written){
+  portENTER_CRITICAL(&pauseLock);
+  const bool ok=gate.acknowledge(id,millis(),written);
+  portEXIT_CRITICAL(&pauseLock);
+  return ok;
+}
+static bool commitQuiet(unsigned id,unsigned fill,unsigned n){
+  portENTER_CRITICAL(&pauseLock);
+  const bool ok=gate.commit(id,millis(),pageBudget.load(),fill,pageFloor.load(),n);
+  portEXIT_CRITICAL(&pauseLock);
+  return ok;
+}
+static void stopQuiet(unsigned id){
+  if(!id)return;
+  portENTER_CRITICAL(&pauseLock);
+  if(gate.stop(id,millis(),nt.load()))quiet=0;
+  portEXIT_CRITICAL(&pauseLock);
+}
 void releasePage(){
-  quiet.store(false);
+  stopQuiet(quiet.load());
   paging.store(false);
 }
 }
@@ -238,6 +273,7 @@ static constexpr unsigned MAX_STATIONS=128;
 static char (*stationUrls)[512]=nullptr;
 // One verified external allocation on both the boot and retry paths.
 struct RadioWorkspace {
+  radioBt::DeliveryWatch delivery;
   radioWifi::Manager manager;
   TouchTrace trace;
   uint32_t lastInput=0,pollMax=0,pollLate=0;
@@ -891,7 +927,7 @@ static_assert(NET_CAP && !(NET_CAP & (NET_CAP-1)), "AAC ring capacity must be a 
 static_assert(RECOVERY_PREFILL <= NET_CAP, "AAC prefill must fit in the ring");
 static bool recoveryPrefill=true; // startup and recovery prefill, decoder task only
 static uint8_t* netData=nullptr;
-static std::atomic<uint32_t> nh{0},nt{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
+static std::atomic<uint32_t> nh{0},netBytes{0},netRecoveries{0},boundaryAt{0},stackFree{0};
 static std::atomic<bool> netOnline{false},boundary{false},stationBoundary{false};
 static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std::memory_order_acquire);}
 
@@ -1012,8 +1048,11 @@ static void networkTask(void*){
  wg02::HttpRetry retry;
  auto& vpn=*wgStream;
  auto& stationNames=workspace->names;
+ auto& delivery=workspace->delivery;
  bool selected=false;
  auto finish=[&](){
+   delivery.cancel();
+   radioHealth::stopQuiet(radioHealth::quiet.load());
    netOnline=false;streamStation.store(MAX_STATIONS);
    if(remote)vpn.release();
    else if(opening || opened){urlPtr->end();httpClientPtr->stop();}
@@ -1143,6 +1182,8 @@ static void networkTask(void*){
    uint32_t h=nh.load(std::memory_order_relaxed),free=NET_CAP-(h-nt.load(std::memory_order_acquire));
    const bool waiting=boundary.load();
    if(waiting || free<sizeof(chunk)){
+     delivery.cancel();
+     radioHealth::stopQuiet(radioHealth::quiet.load());
      if(waiting)++radioRx.fence;else ++radioRx.ring;
      radioRx.pause(waiting?8:7);
      last=now;deadPending=false;delay(5);continue;
@@ -1150,6 +1191,7 @@ static void networkTask(void*){
    // Apply TCP backpressure only to this audio session. Keep the tunnel
    // pump, TCP stack, Wi-Fi association and ordinary recovery timers live.
    if(radioHealth::quiet.load()){
+     const unsigned grant=radioHealth::quiet.load();
      const unsigned since=radioHealth::pageStart.load();
      if(!deadPending && !wifiHold.load() && !wifiLost.load() && netWanted.load() &&
         requestedStation.load()==currentStation && radioHealth::pageSession.load()==attempts &&
@@ -1157,8 +1199,8 @@ static void networkTask(void*){
         radioBt::PageWindow::safe(NET_CAP-free) && WiFi.status()==WL_CONNECTED &&
         radioBt::PageReserve::hold(millis()-since,radioHealth::pageBudget.load(),
                                    NET_CAP-free,radioHealth::pageFloor.load()) &&
-        radioHealth::quiet.load()){
-       radioHealth::withheld.store(true);
+        radioHealth::acknowledge(grant,h)){
+       delivery.hold(grant,stationRevision.load());
        const unsigned t=millis();
        const unsigned baseline=radioHealth::rxBytes.load();
        delay(5);
@@ -1169,13 +1211,16 @@ static void networkTask(void*){
        radioRx.pause(10);
        continue;
      }
-     radioHealth::quiet=false; // once the reserve runs low, stay open
+     radioHealth::stopQuiet(grant);
    }
+   if(delivery.ticket)
+     delivery.resume(radioHealth::snapshotGate(),millis(),attempts,stationRevision.load(),remote);
    const size_t wire=pollRadio(chunk,sizeof(chunk),last,remote);
    const size_t n=directIcy?singaporeMetadata->strip(chunk,wire,h):wire;
    now=millis();
    if(wire){last=now;deadPending=false;}
    if(stale())continue;
+   const unsigned beforePublish=delivery.measuring?h-nt.load():0;
    if(n){
      retry.reset();
      uint32_t pos=h&(NET_CAP-1),first=min((uint32_t)n,NET_CAP-pos);
@@ -1184,6 +1229,9 @@ static void networkTask(void*){
      if(directIcy)singaporeLegacy.store(legacy,std::memory_order_relaxed);
      nh.store(h+n,std::memory_order_release);netBytes.fetch_add(n);
    }
+   // Read cached staging counters only. Count AAC after ICY stripping.
+   if(delivery.measuring)
+     delivery.observe(millis(),attempts,stationRevision.load(),beforePublish,n,radioRx.raw.load()+wire);
    // A valid final chunk or broken framing ends this response even on a
    // persistent socket. Use the same 500 ms dead-response grace period.
    bool dead=radioChunks.terminal() || (remote?vpn.step==wg02::Stream::Failed:
