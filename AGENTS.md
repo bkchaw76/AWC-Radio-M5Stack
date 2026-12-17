@@ -302,3 +302,23 @@ Run inherited suites plus wg046/tests. Use wg046/README.md to compare
 manual and automatic first tries, retries, cancellations, sequence times,
 post-release delivery, stack margins and both audio outputs on hardware.
 Keep the read-only version row and boot banner in sync.
+
+## WG.04.7 car pairing experiment
+
+Rollback tag WG.04.6 points to 8a5f089c2429121941a884fe564e57783666cb6d,
+run 49956783528. Keep SD, NVS, the WG.04.6 quiet paging grant and ACL
+fence, output gain, buffers and the already verified .56 Bluetooth SDK.
+The pre-change source did not enable DisplayYesNo. Its library silently
+accepted numeric requests and supplied a fixed PIN. This does not prove
+which stage failed on MG BT_EFBF. Verify in the parked car.
+
+Require explicit consent for new pairings. Only the active peer and
+attempt may authorize a response. Never log pairing digits or touch
+positions. Bluedroid owns link keys. The application owns awc-bt/devices.
+Do not reset either to troubleshoot the car. IDF 4.4.7 handles Just Works
+before the public GAP callback. The application wraps BTA_DmConfirm to
+gate that path and observes the original A2D_FindService completion.
+Reaudit the ABI, threading and callers if the pinned SDK changes. Never
+start an extra SDP search in the paging window. Keep the firmware row last.
+The display worker owns the bounded SD log. Run all inherited tests
+and wg047/tests. See wg047/README.md for hardware checks.

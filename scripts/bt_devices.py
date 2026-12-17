@@ -26,6 +26,20 @@ extern bool awcLink(uint16_t,esp_a2d_cb_param_t*);''')
          """  if (awcGap(event,param)) return;
   switch (event) {
 """)
+    # Handle every pairing method in the manager. No library fallback
+    # may confirm a number, print a passkey or supply a default PIN.
+    span("    case ESP_BT_GAP_AUTH_CMPL_EVT:", "#if ESP_IDF_VERSION > ESP_IDF_VERSION_VAL(4, 4, 4)",
+         """    case ESP_BT_GAP_AUTH_CMPL_EVT:
+    case ESP_BT_GAP_CFM_REQ_EVT:
+    case ESP_BT_GAP_KEY_NOTIF_EVT:
+    case ESP_BT_GAP_KEY_REQ_EVT:
+    case ESP_BT_GAP_PIN_REQ_EVT:
+      return;
+""")
+    once("    esp_bt_gap_set_security_param(param_type, &iocap, sizeof(uint8_t));",
+         "    if (esp_bt_gap_set_security_param(param_type, &iocap, sizeof(uint8_t)) != ESP_OK) return;")
+    once("  esp_bt_gap_set_pin(pin_type, 0, pin_code);",
+         "  if (esp_bt_gap_set_pin(pin_type, 0, pin_code) != ESP_OK) return;")
     once("  app_task_start_up();","  app_task_start_up();\n  if (!app_task_queue || !app_task_handle) return;")
     # The profile-ready event can run on BTC before source_init returns.
     span("      esp_a2d_source_init();", "      /* Avoid the state error", """      if (esp_a2d_register_callback(&ccall_app_a2d_callback) != ESP_OK ||

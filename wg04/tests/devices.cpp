@@ -81,7 +81,7 @@ static void links(){
   Finding f;f.sink=true;f.device=a;
   assert(p.list.add(f,0));
   menu.open();
-  for(int i=0;i<3;++i)menu.input(p,false,true,false);
+  for(int i=0;i<4;++i)menu.input(p,false,true,false);
   menu.input(p,false,false,true);
   assert(menu.page==Menu::Actions);
   menu.input(p,false,false,true);

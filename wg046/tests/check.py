@@ -5,7 +5,7 @@ def source(p):
 bt=source("BtManager.h")
 main=source("main.cpp")
 timing=source("PageTiming.h")
-assert "WG.04.6" in source("SetupModel.h")
+assert "WG.04.7" in source("SetupModel.h")
 assert "radioWifi::external(sizeof(RadioWorkspace))" in main and "DeliveryWatch delivery;" in main
 assert main.index("radioHealth::acknowledge(grant,h)") < main.index("delivery.hold(grant,") < main.index("delivery.resume(")
 assert main.index("delivery.resume(") < main.index("singaporeMetadata->strip(chunk,wire,h)") < main.index("delivery.observe(")

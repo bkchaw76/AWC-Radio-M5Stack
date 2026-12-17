@@ -613,6 +613,7 @@ static void stationDisplayTask(void*){
      volumeOverlay.update(showingSetup?volumeUi::hidden:volumeUi::levelOf(state),backdrop,
                           pageRepainted || (nowPlaying && redrawNowPlaying));
    }
+   if(!wifiVisible)radioBt::serviceLog();
    redraw=false;
    shownRevision=revision;
  }
@@ -676,6 +677,14 @@ static void serviceVolume(){
  }
  auto& touchTrace=workspace->trace;
  const bool managerVisible=wifiMenu->visible();
+ if(radioBt::pairing()){
+   const bool touching=M5.Touch.getCount()!=0;
+   wifiPrivacy.protect(true,touching,touchTrace);
+   workspace->lastInput=0;
+   radioBt::pairInput(radioButtons.BtnA.wasClicked(),radioButtons.BtnC.wasClicked(),
+                      radioButtons.BtnB.wasClicked(),radioButtons.BtnB.wasHold(),touching);
+   return;
+ }
  if(wifiPrivacy.protect(managerVisible,M5.Touch.getCount()!=0,touchTrace)){
    workspace->lastInput=0;
    // Never collect password coordinates, including the final release.
@@ -1660,6 +1669,14 @@ void loop(){
  uint32_t now=millis();
  sampleDisplayAudio(playing && !holding,now);
  if(radioBt::rt){
+   auto& journal=radioBt::rt->log;
+   if(journal.dirty || radioBt::rt->menu.page==radioBt::Menu::Diagnostics){
+     if(!playing || holding)journal.audioGood=0;
+     else if(now-journal.sampled>=80){
+       journal.sampled=now;
+       journal.audioGood=a2dpPtr->buffer().available()>=3072?now:0u;
+     }
+   }
    auto& meter=radioBt::rt->telemetry;
    meter.tasks(bluetoothStarted,!usingBluetooth);
    meter.watch(now,((wifiHold.load() || wifiLost.load())?unsigned(radioHealth::Wifi):0u) |

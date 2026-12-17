@@ -2,7 +2,8 @@
 // Implementation included once by main.cpp after the .56 PCM/media hooks.
 // The decoder loop owns policy, NVS and output changes. BtAppT and BTC
 // publish bounded events only. No new persistent task or audio buffer.
-#include "BtMenu.h"
+#include "BtDialogs.h"
+#include "BtJournal.h"
 #include <esp_gap_bt_api.h>
 #include <esp_bt_main.h>
 #include <esp_wifi.h>
@@ -48,6 +49,12 @@ struct Event {
 };
 struct Runtime {
   Policy policy;
+  Editor editor;
+  Journal log;
+  std::atomic<unsigned> paintedPrompt{0};
+  unsigned screenId=0,pairTick=0;
+  bool inspectBond=false;
+  int lastDrop=-1;
   PageWindow page;
   PageReserve reserve;
   AclFence teardown;
@@ -129,6 +136,7 @@ struct Runtime {
 static Runtime* rt=nullptr;
 static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 static Signals sig;
+static PairGate pairingGate;
 static std::atomic<bool> online{false};
 bool connected(){return online.load();}
 bool enabled(){return rt && rt->shown.load();}
@@ -181,6 +189,13 @@ const Screen* screen(){
     rt->copy=rt->front;
     rt->gate.clear(std::memory_order_release);
   }
+  auto& s=rt->copy;
+  if(s.details){
+    if(s.history)diagnosticsPage(s,rt->log.disk.read(s.history-1));
+    if(rt->log.failed)copyText(s.status,sizeof(s.status),"SD error");
+    else if(rt->log.dirty)copyText(s.status,sizeof(s.status),"Pending");
+    else copyText(s.status,sizeof(s.status),rt->log.loaded?"SD ready":"SD idle");
+  }
   return &rt->copy;
 }
 static void publish(uint32_t now,bool live){
@@ -188,15 +203,24 @@ static void publish(uint32_t now,bool live){
   if(!r.changed && now-r.published<500)return;
   if(r.gate.test_and_set(std::memory_order_acquire))return;
   r.menu.draw(r.policy,r.front,now,live,r.startup==1);
-  if(r.storageError)copyText(r.front.heading,sizeof(r.front.heading),"NVS save failed");
+  if(r.editor.c.valid())showPair(r.front,r.editor,r.policy.current);
+  else if(r.front.details)diagnosticsPage(r.front,&r.log.live);
+  else if(r.storageError)copyText(r.front.heading,sizeof(r.front.heading),"NVS save failed");
   r.gate.clear(std::memory_order_release);
   r.published=now;r.changed=false;
 }
-static bool requested(Address id){
-  portENTER_CRITICAL(&lock);
-  const bool ok=sig.expected==id && !sig.closing;
-  portEXIT_CRITICAL(&lock);
-  return ok;
+void rendered(unsigned id){if(rt)rt->paintedPrompt.store(id);}
+bool pairing(){return rt && rt->editor.c.valid();}
+void serviceLog(){
+  if(!rt || radioHealth::paging.load() || radioHealth::negotiating.load() ||
+     wifiHold.load() || wifiLost.load() || boundary.load() || stationBoundary.load())return;
+  auto& log=rt->log;
+  const unsigned now=millis();
+  if((!log.dirty && (!rt->copy.details || log.loaded)) || (log.next && int32_t(now-log.next)<0))return;
+  if(netWanted.load() && (!log.audioGood.load() || now-log.audioGood.load()>300 || netFill()<24576))return;
+  const auto caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+  if(heap_caps_get_free_size(caps)<16384 || heap_caps_get_largest_free_block(caps)<4096){log.next=now+500;return;}
+  log.service(now,rt->copy.details);
 }
 static void inquiry(esp_bt_gap_cb_param_t* data){
   if(!rt->accepting.load())return;
@@ -228,7 +252,8 @@ static void nameFromPeer(const uint8_t* bda,const uint8_t* text,size_t size,bool
 }
 } // namespace radioBt
 
-// Called on BTC. Keep the library's SSP/PIN handler for our chosen peer only.
+#include "BtPairBridge.h"
+// BTC records requests. Only a fresh user decision can authorize the peer.
 bool awcGap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* data){
   using namespace radioBt;
   switch(event){
@@ -250,6 +275,7 @@ bool awcGap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* data){
       portENTER_CRITICAL(&radioBt::lock);
       if(sig.peer==address(c.bda) && sig.peer.valid() && sig.handle==c.handle){
         sig.detail.reason=hci(unsigned(c.reason));sig.reasonPending=true;
+        pairingGate.close();
       }
       portEXIT_CRITICAL(&radioBt::lock);
       return true;
@@ -260,11 +286,32 @@ bool awcGap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* data){
         rt->accepting=false;rt->stopped=true;
       }
       return true;
-    case ESP_BT_GAP_PIN_REQ_EVT:return !requested(address(data->pin_req.bda));
-    case ESP_BT_GAP_CFM_REQ_EVT:return !requested(address(data->cfm_req.bda));
+    case ESP_BT_GAP_PIN_REQ_EVT:{
+      auto& pin=data->pin_req;
+      if(!challenge(pin.bda,pin.min_16_digit?Method::Pin16:Method::Pin)){
+        esp_bt_pin_code_t empty={};
+        esp_bt_gap_pin_reply(pin.bda,false,0,empty);
+      }
+      return true;
+    }
+    case ESP_BT_GAP_CFM_REQ_EVT:
+      if(!challenge(data->cfm_req.bda,Method::Compare,data->cfm_req.num_val))
+        esp_bt_gap_ssp_confirm_reply(data->cfm_req.bda,false);
+      return true;
+    case ESP_BT_GAP_KEY_REQ_EVT:
+      if(!challenge(data->key_req.bda,Method::Enter))
+        esp_bt_gap_ssp_passkey_reply(data->key_req.bda,false,0);
+      return true;
+    case ESP_BT_GAP_KEY_NOTIF_EVT:
+      if(!challenge(data->key_notif.bda,Method::Show,data->key_notif.passkey))
+        esp_a2d_source_disconnect(data->key_notif.bda);
+      return true;
     case ESP_BT_GAP_AUTH_CMPL_EVT:
       portENTER_CRITICAL(&radioBt::lock);
-      if(sig.expected==address(data->auth_cmpl.bda))sig.detail.auth=int(data->auth_cmpl.stat);
+      if(sig.peer.valid() && sig.peer==address(data->auth_cmpl.bda)){
+        sig.detail.auth=int(data->auth_cmpl.stat);
+        pairingGate.close();
+      }
       portEXIT_CRITICAL(&radioBt::lock);
       // Remote power loss is transient. Keep the saved reconnect target.
       if(data->auth_cmpl.stat==ESP_BT_STATUS_RMT_DEV_DOWN)return true;
@@ -316,7 +363,7 @@ bool awcLink(uint16_t event,esp_a2d_cb_param_t* data){
   if(ours && state==ESP_A2D_CONNECTION_STATE_DISCONNECTED){
     radioHealth::releasePage();
     sig.detail.disc=int(data->conn_stat.disc_rsn);
-    sig.ended=true;sig.expected={};sig.linked=false;
+    sig.ended=true;sig.expected={};sig.linked=false;pairingGate.close();
   }else if(accept && state==ESP_A2D_CONNECTION_STATE_CONNECTED){
     sig.detail.connected(now);
     sig.linked=true;
@@ -346,6 +393,7 @@ static void launch(void*){
           esp_bt_controller_get_status()==ESP_BT_CONTROLLER_STATUS_INITED;
   if(ok){
     audio_tools::awc_a2dp_connection_observer=onA2dpConnectionState;
+    a2dpPtr->source().set_ssp_enabled(true);
     a2dpPtr->source().set_on_audio_state_changed(onA2dpAudioState,nullptr);
     ok=a2dpPtr->begin(cfg) && esp_bluedroid_get_status()==ESP_BLUEDROID_STATUS_ENABLED;
   }
@@ -397,6 +445,7 @@ static void removeBond(Policy& p){
   }
   p.removed(true); // record can outlive a bond erased by the stack
 }
+#include "BtPairService.h"
 static void advance(Policy& p,uint32_t now){
   auto& r=*rt;
   for(unsigned i=0;i<20 && r.read.load()!=r.write.load();++i){
@@ -411,6 +460,8 @@ static void advance(Policy& p,uint32_t now){
   if(r.stopped.exchange(false) && p.scanning()){p.stopped();r.record("scan-done");}
   Signals e;
   portENTER_CRITICAL(&lock);
+  const auto method=pairingGate.observed;
+  const auto search=pairingGate.search;
   e=sig;sig.reasonPending=sig.aclChanged=false;sig.ended=sig.authFailed=false;sig.named={};sig.removed=0;
   portEXIT_CRITICAL(&lock);
   r.latest=e.detail;
@@ -429,6 +480,7 @@ static void advance(Policy& p,uint32_t now){
   // manual page timeout is retryable. Never wait past the original guard.
   r.deferredEnd=e.ended && r.drain && e.aclPending && p.phase==Phase::Dialing && p.manual &&
                 p.desired() && !e.authFailed;
+  observeAttempt(r,e,method,search,now);
   if(e.aclChanged && !r.page.active)r.record("acl-late");
   if(e.reasonPending)r.lastDown=now;
   if(e.reasonPending && !e.ended){
@@ -465,7 +517,7 @@ static void advance(Policy& p,uint32_t now){
       r.history[(r.head-1)%12].termination=e.detail.termination(r.intentional,r.speakerChosen);
   }
   else if(e.linked && p.phase==Phase::Dialing && p.desired()){
-    p.linked(now);
+    p.linked(now);r.inspectBond=true;
     awcStatusName(p.current.id.bytes,p.current.name);
     r.readName=true;r.record("connected");
   }
@@ -588,8 +640,14 @@ static void perform(Policy& p,Op op,uint32_t now){
         reserve.reject("prep_guard");
       }
       const unsigned budget=reserve.budget;
+      auto& attempt=r.log.live;
+      attempt=Attempt{};
+      attempt.n=p.attempts;attempt.quiet=budget!=0;
+      attempt.reason=r.lastDrop;label(attempt.name,p.current);
+      r.inspectBond=false;
       radioHealth::negotiating=true;
       portENTER_CRITICAL(&lock);
+      pairingGate.begin(p.attempts);
       sig.peer=sig.expected=p.current.id;sig.closing=sig.linked=sig.ended=false;
       sig.detail=LinkEvidence{};sig.reasonPending=false;sig.handle=0xffff;
       sig.aclPending=true;sig.aclChanged=false;
@@ -598,7 +656,7 @@ static void perform(Policy& p,Op op,uint32_t now){
       // Submit before taking diagnostic heap snapshots.
       const bool accepted=esp_a2d_source_connect(p.current.id.bytes)==ESP_OK;
       if(!accepted){
-        portENTER_CRITICAL(&lock);sig.expected={};sig.aclPending=false;portEXIT_CRITICAL(&lock);
+        portENTER_CRITICAL(&lock);sig.expected={};sig.aclPending=false;pairingGate.close();portEXIT_CRITICAL(&lock);
         radioHealth::releasePage();
       }else if(radioHealth::paging.load())r.duringPs=powerMode();
       auto& counts=r.counts[r.manual];
@@ -619,6 +677,7 @@ static void perform(Policy& p,Op op,uint32_t now){
       entry.seenAge=index>=0 && r.seenAt[index]?int(r.dialAt-r.seenAt[index]):-1;
       r.retryGate.reset();
       if(!accepted){
+        attempt.stage=Stage::Api;r.log.enqueue();
         counts.finish(false,false);
         p.gone(now,-1,esp_random());r.lastBackoff=p.waiting?p.retryAt-now:0;
         ++r.errors;r.record("api-failed");
@@ -629,8 +688,12 @@ static void perform(Policy& p,Op op,uint32_t now){
     case Op::Disconnect:
       r.intentional=!p.timedOut;r.speakerChosen=r.intentional && !p.saved.enabled;
       radioHealth::releasePage();
-      portENTER_CRITICAL(&lock);sig.closing=true;portEXIT_CRITICAL(&lock);
+      portENTER_CRITICAL(&lock);sig.closing=true;pairingGate.close();portEXIT_CRITICAL(&lock);
       if(esp_a2d_source_disconnect(p.current.id.bytes)!=ESP_OK)++r.errors;
+      if(p.timedOut)r.log.live.stage=Stage::Timeout;
+      else if(!refused(r.log.live.stage) && r.log.live.stage!=Stage::AuthError)
+        r.log.live.stage=Stage::Cancelled;
+      r.log.enqueue();
       r.record(p.timedOut?"app-timeout":"cancel");break;
     case Op::Remove:removeBond(p);r.changed=true;break;
     case Op::None:break;
@@ -645,6 +708,11 @@ static bool service(uint32_t now,bool allow,bool live,bool started){
   start(now,allow);
   if(r.initialized){
     advance(p,now);
+    if(p.phase==Phase::Dialing || p.phase==Phase::Linked || r.editor.c.valid())servicePair(r,allow);
+    if(r.inspectBond && p.active()){
+      r.inspectBond=false;
+      r.log.live.bonded=bonded(p.current.id);
+    }
     // No heap walks while connected or playing normally.
     if((p.pendingScan || p.scanning() || (p.phase==Phase::Idle && p.target.id.valid())) &&
        (!r.lastCheck || now-r.lastCheck>=250)){
@@ -703,6 +771,10 @@ static bool service(uint32_t now,bool allow,bool live,bool started){
   const bool handoff=p.handoff(connectedNow,started);
   if(handoff && !r.mediaReady){
     r.mediaReady=true;r.record("media");r.recovering=false;
+    auto& a=r.log.live;
+    a.stage=Stage::Playing;a.started=1;a.elapsed=millis()-r.dialAt;
+    label(a.name,p.current);
+    r.log.enqueue();
     auto& counts=r.counts[r.manual];
     if(counts.finish(true,false)){
       auto& entry=r.history[(r.head-1)%12];

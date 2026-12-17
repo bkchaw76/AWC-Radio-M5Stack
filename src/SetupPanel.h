@@ -194,7 +194,13 @@ class Panel {
     const auto& colors=displayTheme::colors();
     if(!inDevices){
       d.fillScreen(colors.bg);
-      text("A/C Select     B Apply     Hold B Back",12,227);
+    }
+    if(!inDevices || prior.details!=s.details || bool(prior.prompt)!=bool(s.prompt) ||
+       (s.details && strcmp(prior.status,s.status))){
+      d.fillRect(0,215,320,25,colors.bg);
+      text(s.prompt?"A/C Select   B OK   Hold B Reject":
+           s.details?"A/C History   B Back":"A/C Select     B Apply     Hold B Back",12,227);
+      if(s.details)fitted(s.status,306,227,106,true);
     }
     if(!inDevices || strcmp(prior.heading,s.heading)){
       d.fillRect(10,3,300,26,colors.bg);
@@ -212,6 +218,7 @@ class Panel {
         d.drawRoundRect(7,cy-12,306,25,5,i==s.selected?colors.accent:colors.bg);
     }
     prior=s;
+    radioBt::rendered(s.prompt);
     inMenu=false;inDevices=true;refresh.page=Item::Count;
   }
   uint32_t remaining(uint32_t now) const {

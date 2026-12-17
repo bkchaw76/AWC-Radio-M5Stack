@@ -1,5 +1,5 @@
 #pragma once
-#include "BtDevices.h"
+#include "BtPairing.h"
 #include <stdio.h>
 
 namespace radioBt {
@@ -9,7 +9,8 @@ struct Line {
 struct Screen {
   bool open=false,enabled=false,connected=false;
   char status[64]{},heading[48]{};
-  unsigned selected=0;
+  unsigned selected=0,prompt=0,history=0;
+  bool details=false;
   Line rows[7]{};
 };
 inline void copyText(char* out,size_t len,const char* text) {
@@ -22,7 +23,7 @@ inline void label(char (&text)[64],const Device& d) {
   else snprintf(text,sizeof(text),"Unnamed %02X%02X",unsigned(d.id.bytes[4]),unsigned(d.id.bytes[5]));
 }
 struct Menu {
-  enum Page { Closed, Devices, Actions, Confirm } page=Closed;
+  enum Page { Closed, Devices, Actions, Confirm, Diagnostics } page=Closed;
   unsigned cursor=0,previous=0;
   Device chosen;
   void open(){page=Devices;cursor=0;}
@@ -32,7 +33,8 @@ struct Menu {
   bool busy(const Policy& p) const {return p.pendingScan || p.scanning();}
   bool existing(const Policy& p) const {return p.saved.find(chosen.id)>=0;}
   unsigned size(const Policy& p) const {
-    if(page==Devices)return 3+p.list.count;
+    if(page==Diagnostics)return Archive::Count+1;
+    if(page==Devices)return 4+p.list.count;
     if(page==Actions)return existing(p)?3:2;
     return 2;
   }
@@ -41,6 +43,7 @@ struct Menu {
     if(cursor>=n)cursor=0;
     if(a || c){cursor=(cursor+(a?n-1:1))%n;return;}
     if(!b)return;
+    if(page==Diagnostics){page=Devices;cursor=2;return;}
     if(page==Devices){
       if(cursor==0)p.power(!p.saved.enabled);
       else if(cursor==1){
@@ -49,8 +52,9 @@ struct Menu {
           if(!p.saved.enabled)p.power(true);
           p.scan();
         }
-      }else if(cursor==2)leave(p);
-      else {chosen=p.list.rows[cursor-3];previous=cursor;cursor=0;page=Actions;}
+      }else if(cursor==2){page=Diagnostics;cursor=0;}
+      else if(cursor==3)leave(p);
+      else {chosen=p.list.rows[cursor-4];previous=cursor;cursor=0;page=Actions;}
     }else if(page==Actions){
       if(cursor==0){
         if(p.target.id==chosen.id)p.disconnect();
@@ -68,11 +72,13 @@ struct Menu {
     }
   }
   void draw(const Policy& p,Screen& s,uint32_t now,bool linked,bool starting) const {
+    if(s.prompt)wipe(&s,sizeof(s));
+    s.details=page==Diagnostics;s.history=s.details?cursor:0;
     s.open=page!=Closed;s.connected=linked;s.enabled=p.saved.enabled;
     if(linked && s.enabled)label(s.status,p.current);
     else copyText(s.status,sizeof(s.status),!s.enabled?"Disabled":busy(p)?"Searching":
         starting || p.phase==Phase::Dialing?"Connecting":"Disconnected");
-    if(!s.open)return;
+    if(!s.open || s.details)return;
     const unsigned count=size(p);
     const unsigned pos=cursor<count?cursor:0;
     const unsigned top=pos<7?0:pos-6;
@@ -93,19 +99,19 @@ struct Menu {
       auto& line=s.rows[i];
       line.label[0]=line.value[0]=0;
       if(k>=count)continue;
-      if(page==Devices && k>=3){
-        const auto& d=p.list.rows[k-3];
+      if(page==Devices && k>=4){
+        const auto& d=p.list.rows[k-4];
         label(line.label,d);
         const bool known=p.saved.find(d.id)>=0;
         const char* state=linked && d.id==p.current.id?"Connected":
           p.phase==Phase::Dialing && d.id==p.current.id?"Connecting":
-          p.list.seen[k-3]?(known?"Saved / near":"Available"):"Saved";
+          p.list.seen[k-4]?(known?"Saved / near":"Available"):"Saved";
         copyText(line.value,sizeof(line.value),state);
       }else if(page==Devices){
         if(k==0)copyText(line.value,sizeof(line.value),linked?"Connected":busy(p)?"Searching":
                      starting || p.phase==Phase::Dialing?"Connecting":s.enabled?"On":"Off");
         copyText(line.label,sizeof(line.label),k==0?(s.enabled?"Disable Bluetooth":"Enable Bluetooth"):
-                 k==1?(busy(p)?"Cancel scan":"Find devices"):"Back to Setup");
+                 k==1?(busy(p)?"Cancel scan":"Find devices"):k==2?"Bluetooth Diagnostics":"Back to Setup");
       }else if(page==Confirm){
         copyText(line.label,sizeof(line.label),k?"Forget device":"Cancel");
       }else{
@@ -122,6 +128,10 @@ struct Menu {
   }
 };
 void init();
+bool pairing();
+void pairInput(bool a,bool c,bool b,bool back,bool touching);
+void rendered(unsigned prompt);
+void serviceLog();
 bool open();
 bool visible();
 void input(bool a,bool c,bool b,bool leave);

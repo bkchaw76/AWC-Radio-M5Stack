@@ -48,6 +48,15 @@ bool displayCacheReady() {
   return ready;
 }
 
+// Existing display task is the only SD/SPI owner. Update one ring slot.
+bool writeDisplayRecord(const char* path,unsigned offset,const uint8_t* bytes,size_t length){
+  File file=SD.open(path,SD.exists(path)?"r+":"w+");
+  if(!file)return false;
+  const bool ok=file.seek(offset) && file.write(bytes,length)==length;
+  file.close();
+  return ok;
+}
+
 size_t readDisplayCache(const char* path, uint8_t* data, size_t capacity) {
   File file = SD.open(path, FILE_READ);
   if (!file) return 0;

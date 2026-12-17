@@ -3,7 +3,7 @@
 #include <string.h>
 
 namespace setupUi {
-constexpr char firmwareVersion[]="WG.04.6";
+constexpr char firmwareVersion[]="WG.04.7";
 enum class Item : uint8_t { Bluetooth, Speaker,
 #if AWC_UDP_ARTWORK
   Artwork,

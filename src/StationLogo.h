@@ -22,6 +22,7 @@ void showStationLogo(M5Canvas& canvas);
 
 // The display task owns SD and LCD. Close each file before touching the LCD.
 bool displayCacheReady();
+bool writeDisplayRecord(const char* path,unsigned offset,const uint8_t* bytes,size_t length);
 size_t readDisplayCache(const char* path, uint8_t* data, size_t capacity);
 bool saveDisplayCache(const char* path, const char* temporary,
                       const uint8_t* data, size_t size);
