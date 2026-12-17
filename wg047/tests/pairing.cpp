@@ -72,12 +72,13 @@ struct Runtime {
   Menu menu;
   Journal log;
   bool changed=false,deferredEnd=false;
-  unsigned screenId=0,paintedPrompt=0,pairTick=0,dialAt=0;
+  unsigned screenId=0,pairTick=0,dialAt=0;
+  std::atomic<unsigned> paintedPrompt{0};
   int lastDrop=-1;
 };
 static Runtime state;
 static Runtime* rt=&state;
-static bool visible(){return rt->menu.page!=Menu::Closed;}
+bool visible(){return rt->menu.page!=Menu::Closed;}
 #include "BtPairService.h"
 }
 
