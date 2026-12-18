@@ -162,7 +162,42 @@ bool decodeLogo(M5Canvas& canvas, const uint8_t* data, size_t size) {
                         0, 0, 1.0f, 1.0f, middle_center);
 }
 
+bool cacheKey(const char* streamUrl, char (&route)[512],
+              char (&path)[sizeof(cacheDir)+64+sizeof(".png")]) {
+  // Reuse the AAC catalog's percent-encoded station name in the original
+  // firmware's PNG route, including its existing size parameter.
+  if (strncmp(streamUrl, streamPrefix, sizeof(streamPrefix) - 1)) return false;
+  const char* name = streamUrl + sizeof(streamPrefix) - 1;
+  const char* end = strchr(name, '/');
+  if (!end || end == name) return false;
+  const int routeSize = snprintf(route, sizeof(route), "/api/logo/%.*s?size=240&v=2",
+                                 int(end - name), name);
+  if (routeSize <= 0 || size_t(routeSize) >= sizeof(route)) return false;
+  unsigned char digest[32];
+  if (mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(route), routeSize, digest, 0)) return false;
+  static_assert(sizeof(path) == sizeof(cacheDir) + 64 + sizeof(".png"), "Logo cache path");
+  const int prefix = snprintf(path, sizeof(path), "%s/", cacheDir);
+  for (size_t i = 0; i < sizeof(digest); ++i) {
+    snprintf(path + prefix + 2 * i, 3, "%02x", unsigned(digest[i]));
+  }
+  strcpy(path + prefix + 64, ".png");
+
+  return true;
+}
 }  // namespace
+
+uint64_t StationLogo::assetStamp(const char* url) {
+  char route[512], path[sizeof(cacheDir)+64+sizeof(".png")];
+  if (!displayCacheReady() || !cacheKey(url,route,path)) return 0;
+  File file = SD.open(path,FILE_READ);
+  if (!file) return 0;
+  return (uint64_t(uint32_t(file.getLastWrite()))<<32) | uint32_t(file.size());
+}
+
+void StationLogo::bindPreview(uint16_t* pixels) {
+  canvas.setColorDepth(16);
+  canvas.setBuffer(pixels,logoSide,logoSide,16);
+}
 
 void showStationLogo(M5Canvas& canvas) {
   auto& display = M5.Display;
@@ -193,34 +228,19 @@ M5Canvas* StationLogo::image() {
 
 bool StationLogo::load(const char* streamUrl,
                        const std::atomic<unsigned>& selection, unsigned station,
-                       bool singapore) {
+                       bool singapore, bool localOnly, uint8_t* scratch) {
   composition.valid = false;
   path[0] = 0;
   const uint32_t started = millis();
   const size_t heapBefore = heap_caps_get_free_size(internalCaps);
   if (!displayCacheReady() || selection.load() != station) return false;
 
-  // Reuse the AAC catalog's percent-encoded station name in the original
-  // firmware's PNG route, including its existing size parameter.
-  if (strncmp(streamUrl, streamPrefix, sizeof(streamPrefix) - 1)) return false;
-  const char* name = streamUrl + sizeof(streamPrefix) - 1;
-  const char* end = strchr(name, '/');
-  if (!end || end == name) return false;
   char route[512];
-  const int routeSize = snprintf(route, sizeof(route), "/api/logo/%.*s?size=240&v=2",
-                                 int(end - name), name);
-  if (routeSize <= 0 || size_t(routeSize) >= sizeof(route)) return false;
-  unsigned char digest[32];
-  if (mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(route), routeSize, digest, 0)) return false;
-  static_assert(sizeof(path) == sizeof(cacheDir) + 64 + sizeof(".png"), "Logo cache path");
-  const int prefix = snprintf(path, sizeof(path), "%s/", cacheDir);
-  for (size_t i = 0; i < sizeof(digest); ++i) {
-    snprintf(path + prefix + 2 * i, 3, "%02x", unsigned(digest[i]));
-  }
-  strcpy(path + prefix + 64, ".png");
+  if (!cacheKey(streamUrl, route, path)) return false;
 
-  auto data = logoBuffer();
-  if (!data) return false;
+  auto owned = scratch ? LogoBuffer(nullptr,&free) : logoBuffer();
+  uint8_t* bytes = scratch ? scratch : owned.get();
+  if (!bytes) return false;
   if (!canvas.getBuffer()) {
     canvas.setColorDepth(16);
     canvas.setPsram(true);
@@ -231,25 +251,25 @@ bool StationLogo::load(const char* streamUrl,
     }
   }
   const uint32_t readStarted = millis();
-  size_t size = readDisplayCache(path, data.get(), maxLogoBytes);
+  size_t size = readDisplayCache(path, bytes, maxLogoBytes);
   const uint32_t sdReadMs = millis() - readStarted;
-  const bool hit = size && decodeLogo(canvas, data.get(), size);
+  const bool hit = size && decodeLogo(canvas, bytes, size);
   bool decoded = hit;
   bool saved = false;
   uint32_t downloadMs = 0, sdWriteMs = 0;
-  if (!hit && !singapore && selection.load() == station && logoHeadroom()) {
+  if (!localOnly && !hit && !singapore && selection.load() == station && logoHeadroom()) {
     const uint32_t start = millis();
-    size = downloadLogo(route, data.get(), selection, station);
+    size = downloadLogo(route, bytes, selection, station);
     downloadMs = millis() - start;
-    decoded = size && selection.load() == station && decodeLogo(canvas, data.get(), size);
+    decoded = size && selection.load() == station && decodeLogo(canvas, bytes, size);
     if (decoded && selection.load() == station) {
       const uint32_t writeStarted = millis();
-      saved = saveDisplayCache(path, tempPath, data.get(), size);
+      saved = saveDisplayCache(path, tempPath, bytes, size);
       sdWriteMs = millis() - writeStarted;
     }
   }
   canvas.releasePngMemory();
-  Serial.printf("[LOGO] station=%u hit=%d decoded=%d saved=%d bytes=%u total_ms=%u "
+  if (!scratch) Serial.printf("[LOGO] station=%u hit=%d decoded=%d saved=%d bytes=%u total_ms=%u "
                 "sd_read_ms=%u http_ms=%u sd_write_ms=%u "
                 "internal_before=%u internal_free=%u internal_min=%u internal_largest=%u stack_free=%u\n",
                 station, hit, decoded, saved, unsigned(size), unsigned(millis() - started),
@@ -260,6 +280,6 @@ bool StationLogo::load(const char* streamUrl,
                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
   if (!decoded || selection.load() != station) return false;
   if (!hit && !saved) path[0] = 0; // Never reload an older file after a failed commit.
-  composition.decoded(data.get(), size, displayTheme::colors().bg, singapore);
+  composition.decoded(bytes, size, displayTheme::colors().bg, singapore);
   return true;
 }

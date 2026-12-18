@@ -9,7 +9,10 @@
 class StationLogo {
  public:
   bool load(const char* streamUrl, const std::atomic<unsigned>& selection, unsigned station,
-            bool singapore);
+            bool singapore, bool localOnly=false, uint8_t* scratch=nullptr);
+  // The display owner supplies permanent PSRAM for the two optional preview slots.
+  void bindPreview(uint16_t* pixels);
+  static uint64_t assetStamp(const char* streamUrl);
   M5Canvas* image();   // Lazy SD-only restoration when a logo is actually painted.
   M5Canvas* current(); // Overlay lookup never initiates I/O.
 

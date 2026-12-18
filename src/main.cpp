@@ -16,6 +16,7 @@
 #include "AudioTools/AudioCodecs/CodecAACHelix.h"
 #include "AudioTools/Communication/A2DPStream.h"
 #include "StationLogo.h"
+#include "CarouselPanel.h"
 #include "NowPlaying.h"
 #include "Core2SpeakerPcm.h"
 #include "SingaporeMetadata.h"
@@ -273,6 +274,7 @@ static constexpr unsigned MAX_STATIONS=128;
 static char (*stationUrls)[512]=nullptr;
 // One verified external allocation on both the boot and retry paths.
 struct RadioWorkspace {
+  carousel::Channel carouselUi;
   radioBt::DeliveryWatch delivery;
   radioWifi::Manager manager;
   TouchTrace trace;
@@ -450,11 +452,17 @@ static void refreshSetup(){
 static std::atomic<unsigned> logoRequest{MAX_STATIONS},logoDone{MAX_STATIONS};
 static MetadataPlaybackGate nowPlayingPlaybackGate(unsigned station, bool opening);
 
+static carousel::Health displayHealth(uint32_t now);
 static void stationDisplayTask(void*){
  auto& panel=workspace->panel;
  bool setupWasVisible=false, wifiWasVisible=false;
  unsigned pausedAt=0;
- StationLogo logo;
+ StationLogo startupLogo;
+ StationLogo* logo=&startupLogo;
+ auto& control=workspace->carouselUi;
+ auto* strip=carousel::Panel<MAX_STATIONS>::create();
+ unsigned resolved=0,plainRevision=0;
+ bool previewWasVisible=false;
  VolumeOverlay volumeOverlay;
  unsigned logoStation=MAX_STATIONS, shownRevision=0;
  bool redraw=false;
@@ -475,6 +483,10 @@ static void stationDisplayTask(void*){
    }
    if(setupWasVisible && setupDetails.load()){
      const TickType_t remaining=pdMS_TO_TICKS(panel.remaining(millis()));
+     if(remaining<wait)wait=remaining?remaining:1;
+   }
+   if(strip && strip->showing){
+     const TickType_t remaining=pdMS_TO_TICKS(strip->wait(millis()));
      if(remaining<wait)wait=remaining?remaining:1;
    }
    ulTaskNotifyTake(pdTRUE,wait);
@@ -521,24 +533,28 @@ static void stationDisplayTask(void*){
      shownRevision=displayRevision.load()-1;
    }
    bool pageRepainted=false;
+   const auto sel=control.read();
    unsigned station=logoRequest.load();
    const unsigned grantRevision=displayRevision.load();
    // Use the requested palette even if a station grant arrived with a theme change.
    bool changedBeforeGrant=false;
    if(!ticket && station!=MAX_STATIONS && logoDone.load()!=station){
-     if(requestedStation.load()==station){
+     // A confirmed preview has no HTTP logo work. Release the HTTP worker
+     // immediately. The LCD owner restores the full canvas after zoom-out.
+     if(requestedStation.load()==station && control.sdOnly.load()!=station){
        changedBeforeGrant=displayTheme::apply(lightRequested.load());
-       if(!wifiVisible && !setupPage.load() && !nowPlayingPage.load() && shownRevision!=grantRevision){
+       if(!wifiVisible && !setupPage.load() && !nowPlayingPage.load() && !sel.shown(millis()) && shownRevision!=grantRevision){
          drawStationName(station);
          pageRepainted=true;
          shownRevision=grantRevision;
        }
        radioHealth::mark(radioHealth::Station);
-       logoStation=logo.load(stationCount ? stationUrls[station] : DEFAULT_URL,
+       logoStation=logo->load(stationCount ? stationUrls[station] : DEFAULT_URL,
                              requestedStation,station,workspace->singapore[station])?station:MAX_STATIONS;
-       if(!wifiVisible && !setupPage.load() && !nowPlayingPage.load() && displayRevision.load()==grantRevision &&
+       if(strip && station<stationCount)strip->loaded(station);
+       if(!wifiVisible && !setupPage.load() && !nowPlayingPage.load() && !sel.shown(millis()) && displayRevision.load()==grantRevision &&
           logoStation==station && requestedStation.load()==station){
-         if(auto* image=logo.current())showStationLogo(*image);
+         if(auto* image=logo->current())showStationLogo(*image);
          pageRepainted=true;
          shownRevision=grantRevision;
        }
@@ -550,6 +566,7 @@ static void stationDisplayTask(void*){
    // SD or HTTP may have taken time. Sample again before painting.
    const bool themeChanged=displayTheme::apply(lightRequested.load()) || changedBeforeGrant;
    if(themeChanged){
+     if(strip)strip->reset();
      panel.leave();
      setupWasVisible=false;
      redraw=true;
@@ -558,6 +575,24 @@ static void stationDisplayTask(void*){
    station=requestedStation.load();
    const bool showingSetup=setupPage.load();
    const bool nowPlaying=!wifiVisible && !showingSetup && nowPlayingPage.load();
+   const uint32_t paintAt=millis();
+   const bool preview=!wifiVisible && !showingSetup && !nowPlaying && sel.shown(paintAt);
+   const bool restore=previewWasVisible && !preview;
+   previewWasVisible=preview;
+   if(!preview && strip)strip->dismiss();
+   if(!ticket && station<stationCount && control.sdOnly.load()==station &&
+      sel.switches!=resolved && !sel.moving(paintAt)){
+     // Exactly once per confirmation, even if the HTTP route isn't ready.
+     // A cold miss may only use the original SD asset and name fallback.
+     const bool hit=strip && strip->promote(logo,logoStation,station);
+     const bool ok=hit || logo->load(stationUrls[station],requestedStation,station,
+                                   workspace->singapore[station],true);
+     if(strip && !hit)strip->loaded(station);
+     logoStation=ok?station:MAX_STATIONS;
+     resolved=sel.switches;
+     redraw=true;
+     shownRevision=revision-1;
+   }
    const NowPlayingRequest request{displayRevision,revision,stationRevision,stationGeneration,
                                    requestedStation,station,nowPlayingPlaybackGate,
                                    workspace->singapore[station]?singaporeMetadata:nullptr
@@ -589,8 +624,20 @@ static void stationDisplayTask(void*){
    }else if(!showingSetup){
      if(setupWasVisible)panel.leave();
      setupWasVisible=false;
-     if(!nowPlaying && (themeChanged || shownRevision!=revision) && request.current()){
-       auto* image=logoStation==station ? logo.image() : nullptr;
+     if(preview && request.current()){
+       if(strip){
+         auto health=displayHealth(paintAt);
+         // During an intentional switch there is no live PCM to protect.
+         if(sel.closing && control.stationPaused.load())health={health.aac,health.pcm,false,true,
+                         radioHealth::paging.load() || radioHealth::negotiating.load() || wifiHold.load()!=0};
+         pageRepainted=strip->paint(sel,paintAt,health,stationCount,
+                                    *logo,logoStation,workspace->names);
+       }else if(plainRevision!=sel.revision){
+         drawStationName(sel.selected);
+         pageRepainted=true;plainRevision=sel.revision;
+       }
+     }else if(!nowPlaying && (restore || themeChanged || shownRevision!=revision) && request.current()){
+       auto* image=logoStation==station ? logo->image() : nullptr;
        if(request.current()){
          if(image)showStationLogo(*image);
          else drawStationName(station);
@@ -601,7 +648,7 @@ static void stationDisplayTask(void*){
    const char* name=stationCount ? workspace->names[station] : DEFAULT_STATION_NAME;
    const bool redrawNowPlaying=redraw || shownRevision!=revision;
    serviceNowPlaying(request,stationCount ? stationUrls[station] : DEFAULT_URL,
-                     name ? name : "",logoStation==station ? &logo : nullptr,
+                     name ? name : "",logoStation==station ? logo : nullptr,
                      nowPlaying,redrawNowPlaying);
    if(!wifiVisible && request.current()){
      uint32_t state=volumeNotice.load(std::memory_order_relaxed);
@@ -609,21 +656,34 @@ static void stationDisplayTask(void*){
        if(volumeNotice.compare_exchange_strong(state,volumeUi::hidden,std::memory_order_relaxed))
          state=volumeUi::hidden;
      }
-     M5Canvas* backdrop=!nowPlaying && !showingSetup && logoStation==station ? logo.current() : nullptr;
+     M5Canvas* backdrop=!preview && !nowPlaying && !showingSetup && logoStation==station ? logo->current() : nullptr;
      volumeOverlay.update(showingSetup?volumeUi::hidden:volumeUi::levelOf(state),backdrop,
                           pageRepainted || (nowPlaying && redrawNowPlaying));
    }
    if(!wifiVisible)radioBt::serviceLog();
+   if(strip && !ticket && !wifiVisible && !showingSetup && !nowPlaying && request.current()){
+     const auto current=control.read();
+     const unsigned tick=millis();
+     if(current.revision==sel.revision && !current.moving(tick) && !restore &&
+        volumeNotice.load()==volumeUi::hidden && logoDone.load()==logoRequest.load()){
+       strip->preload(tick,sel,displayHealth(tick),stationCount,*logo,logoStation,
+                      station,stationUrls,workspace->singapore);
+       strip->reportIfDue(control,sel,millis());
+     }
+   }
    redraw=false;
    shownRevision=revision;
  }
 }
-static void changeStation(int delta){
- workspace->trace.action(stationCount<2?"ignored":(delta<0?"station-":"station+"));
- if(parked && !wifiHold.load()){
+static void resumeStation(){
+ if((parked || !netWanted.load()) && !wifiHold.load()){
    parked=false;
    netWanted=playbackOutput.load()==PlaybackOutput::Speaker?speakerPcm.active():btWasConnected;
  }
+}
+static void changeStation(int delta){
+ workspace->trace.action(stationCount<2?"ignored":(delta<0?"station-":"station+"));
+ resumeStation();
  if(stationCount<2){Serial.printf("[STATION] tap=%c ignored, catalog count=%u\n",delta<0?'A':'C',stationCount);return;}
  unsigned next=(requestedStation.load()+stationCount+delta)%stationCount;
  stationPcmPaused=true;
@@ -637,6 +697,45 @@ static void changeStation(int delta){
  if(!logoWorker)drawStationName(next);
  Serial.printf("[STATION] tap=%c requested=%u/%u %s\n",delta<0?'A':'C',next+1,stationCount,stationUrls[next]);
 }
+static void browseStation(int direction,uint32_t now){
+ auto& control=workspace->carouselUi;
+ if(nowPlayingPage.load() || !stationCount){
+   // A/C on Now Playing retain their immediate station-switch semantics.
+   control.choice.cancel();control.send();control.sdOnly=carousel::none;
+   changeStation(direction);
+   return;
+ }
+ if(control.choice.move(requestedStation.load(),stationCount,direction,now)){
+   workspace->trace.action(direction<0?"browse-":"browse+");
+   control.send();
+   if(logoWorker)xTaskNotifyGive(logoWorker);
+ }
+}
+static void commitStation(uint32_t now){
+ auto& control=workspace->carouselUi;
+ auto& sel=control.choice;
+ if(!sel.pending && !sel.visible)return;
+ if(setupPage.load() || wifiHold.load() || wifiMenu->visible()){
+   sel.cancel();control.send();return;
+ }
+ if(sel.closing && !sel.moving(now)){
+   sel.hide();control.send();
+   if(logoWorker)xTaskNotifyGive(logoWorker);
+   return;
+ }
+ const unsigned current=requestedStation.load();
+ const auto action=sel.confirm(current,parked || !netWanted.load(),now);
+ if(action==carousel::Action::None)return;
+ control.send();
+ if(action==carousel::Action::Switch){
+   control.sdOnly=sel.selected;
+   changeStation(int(sel.selected)-int(current));
+ }else{
+   if(action==carousel::Action::Start)resumeStation();
+   if(logoWorker)xTaskNotifyGive(logoWorker);
+ }
+}
+
 static void saveVolumeIfIdle(uint32_t now,bool held){
  const unsigned level=volumePercent;
  if(!volumePreference.due(level,now,held))return;
@@ -804,10 +903,12 @@ static void serviceVolume(){
    }
    return;
  }
- if(radioButtons.BtnA.wasClicked())changeStation(-1);
- else if(radioButtons.BtnC.wasClicked())changeStation(1);
+ if(radioButtons.BtnA.wasClicked())browseStation(-1,now);
+ else if(radioButtons.BtnC.wasClicked())browseStation(1,now);
  else if(radioButtons.BtnB.wasClicked() && logoWorker){
    touchTrace.action(nowPlayingPage.load()?"radio":"nowPlaying");
+   workspace->carouselUi.choice.hide();
+   workspace->carouselUi.send();
    nowPlayingPage.store(!nowPlayingPage.load());
    ++displayRevision;
    xTaskNotifyGive(logoWorker);
@@ -943,6 +1044,15 @@ static uint32_t netFill(){return nh.load(std::memory_order_acquire)-nt.load(std:
 // Best-effort UI traffic observes playback signals without owning audio state.
 static std::atomic<unsigned> uiPcmFill{0};
 static std::atomic<uint32_t> uiSampleAt{0},uiStableSince{0};
+
+static carousel::Health displayHealth(uint32_t now){
+ auto& ui=workspace->carouselUi;
+ const unsigned since=ui.stableAt.load();
+ const bool busy=wifiHold.load() || wifiLost.load() || radioHealth::paging.load() ||
+                 radioHealth::negotiating.load() || boundary.load();
+ return {netFill(),ui.pcm.load(),since && now-since>=1250 && now-ui.sampleAt.load()<=250,
+         !netWanted.load(),busy};
+}
 
 static MetadataPlaybackGate nowPlayingPlaybackGate(unsigned station, bool opening){
  const uint32_t now=millis();
@@ -1559,6 +1669,7 @@ void loop(){
    delay(10);
    return;
  }
+ commitStation(millis());
  if(wifiLost.load() && !wifiHold.load()){
    if(WiFi.status()==WL_CONNECTED)wifiLost=false;
    else {
@@ -1668,6 +1779,16 @@ void loop(){
  saveLastStation(playing);
  uint32_t now=millis();
  sampleDisplayAudio(playing && !holding,now);
+ // Keep the existing Now Playing gates independent. Sample shared PCM only
+ // while the main display can actually render or warm the SD thumbnails.
+ auto& carouselUi=workspace->carouselUi;
+ carouselUi.stationPaused.store(stationPcmPaused,std::memory_order_relaxed);
+ if(!playing || holding || nowPlayingPage.load() || setupPage.load())carouselUi.stableAt=0;
+ else if(now-carouselUi.sampleAt.load()>=80){
+   carouselUi.pcm=a2dpPtr->buffer().available();
+   carouselUi.sampleAt=now;
+   if(!carouselUi.stableAt.load())carouselUi.stableAt=now;
+ }
  if(radioBt::rt){
    auto& journal=radioBt::rt->log;
    if(journal.dirty || radioBt::rt->menu.page==radioBt::Menu::Diagnostics){
@@ -1755,6 +1876,7 @@ void loop(){
    report.publish(now,reportFill,cost);
  }else{
    if(!radioBt::event(report))workspace->trace.publish(report);
+   if(carouselUi.ready.load())carouselUi.log(report);
  }
  report.grant();
  delay(outputReady?1:20);

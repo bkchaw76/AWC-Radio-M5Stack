@@ -1,7 +1,7 @@
-name: WG.04.8 Core2 Bluetooth devices and split tunnel
+name: WG.04.9 Core2 station carousel
 on:
   push:
-    branches: [test/wg04-8-mg-a2dp]
+    branches: [test/station-carousel]
 permissions:
   contents: read
   actions: read
@@ -99,6 +99,12 @@ jobs:
           python wg048/tests/check.py
           g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc wg048/tests/car.cpp -o /tmp/core2-car
           /tmp/core2-car
+      - name: Check carousel selection, retargeting and SD-only rendering
+        run: |
+          set -euo pipefail
+          python wg049/tests/check.py
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Iwg049/tests/mock wg049/tests/carousel.cpp -o /tmp/carousel
+          /tmp/carousel
       - name: Generate embedded Inter fonts
         run: python scripts/inter_fonts.py
       - name: Check deferred touch gestures, simultaneous releases and UART backpressure
@@ -185,7 +191,7 @@ jobs:
           test "$SDK_HASH" = "$(sha256sum bt-sdk/libbt.a | cut -d' ' -f1)"
           python scripts/bt_sdk.py install
       - run: python scripts/art_sd.py
-      - name: Compile WG.04.8 once
+      - name: Compile WG.04.9 once
         run: pio run -e m5stack-core2
       - name: Verify Wi-Fi ownership in the linked application
         run: python scripts/check_wifi.py linked
@@ -211,7 +217,7 @@ jobs:
           "$tool-size" -A "$build/firmware.elf" | grep -E 'iram0|dram0|flash\.'
           cmp "$packages/framework-arduinoespressif32/tools/sdk/esp32/lib/libbt.a" bt-sdk/libbt.a
           mkdir -p delivery
-          cp "$build/firmware.bin" wg048/README.md delivery/
+          cp "$build/firmware.bin" wg049/README.md delivery/
           cp wg02/NOTICES.txt delivery/
           python "$packages/tool-esptoolpy/esptool.py" --chip esp32 image_info delivery/firmware.bin
           python - <<'PY'
@@ -228,12 +234,12 @@ jobs:
           (cd delivery && sha256sum firmware.bin README.md NOTICES.txt > SHA256SUMS.txt && cat SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: Core2-WG.04.8-firmware
+          name: Core2-WG.04.9-firmware
           path: delivery/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: Core2-WG.04.8-symbols
+          name: Core2-WG.04.9-symbols
           path: |
             .pio/build/m5stack-core2/firmware.elf
             .pio/build/m5stack-core2/firmware.map

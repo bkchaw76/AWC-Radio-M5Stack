@@ -16,7 +16,7 @@ assert "r.teardown.pending" in bt and "p.poll(now,!r.drain," in bt
 assert "reserve.cancelUnused()" in bt and "gate.acked && same" in bt
 assert "[PAGE DECISION]" in bt and "guard.expired" in bt
 assert "if(selected==SetupItem::Version)return;" in main
-assert "WG.04.8" in src("SetupModel.h")
+assert "WG.04.9" in src("SetupModel.h")
 assert "firmwareVersion" in src("SetupPanel.h")
 assert main.count("lanTrial.exchange(false)")==1
 assert "if(radioBt::LanTrial::eligible(remote,workspace->singapore[currentStation],selected)" in main

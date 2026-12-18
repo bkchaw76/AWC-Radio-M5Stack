@@ -32,5 +32,5 @@ assert "radioBt::serviceLog()" in main.split("static void stationDisplayTask(voi
 assert "writeDisplayRecord" in store and "readDisplayCache" in store
 assert not any(word in store for word in ("number","digits","passkey","Editor","Challenge","Serial."))
 assert not any(word in bridge+service for word in ("Serial.","NVS","printf","delay(","malloc("))
-assert 'firmwareVersion[]="WG.04.8"' in read("src/SetupModel.h")
+assert 'firmwareVersion[]="WG.04.9"' in read("src/SetupModel.h")
 print("PASS WG.04.7 pinned SSP configuration, authentication routing, display ownership and private input")

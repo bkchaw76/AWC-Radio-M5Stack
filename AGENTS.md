@@ -340,3 +340,16 @@ Never persist the live trace or capture credentials, digits or packet data.
 Keep the 100-byte SD summary compatible. Run wg048/tests plus inherited
 checks before firmware compilation. No merge until MG pairing and audio
 are physically verified. See wg048/README.md.
+
+## WG.04.9 station carousel experiment
+
+Use WG.04.8 fb74ae0500f5335912aeb67a1369dedd892b2d2e for rollback.
+Keep this change on test/station-carousel until hardware approval. The
+decoder loop owns the pending selection and its wrap-safe deadline. Never
+open a stream or write NVS during browsing. Short B hides the preview and
+keeps the deadline. Preserve other pages and existing hold handling.
+Only awc-logo may decode SD PNGs and drive the display. Do not allocate,
+read SD or decode in an animation frame. Keep the 1.5 MiB allocation
+reserve, pressure gates and thumbnail cap. Run all inherited checks plus
+wg049/tests before the single Actions firmware compile with the existing
+.56 SDK. See wg049/README.md for hardware tests, including MG acceptance.

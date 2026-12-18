@@ -21,7 +21,7 @@ assert "BTA_DmBondCancel(p.current.id.bytes)" in bt
 assert "e.detail.auth==0 && a.bonded==1" in bt
 assert "r.lastDrop" not in bt+read("src/BtPairService.h")
 assert not any(x in bridge for x in ("Serial.","malloc(","delay(","passkey","pin_code"))
-assert 'firmwareVersion[]="WG.04.8"' in read("src/SetupModel.h")
+assert 'firmwareVersion[]="WG.04.9"' in read("src/SetupModel.h")
 if len(sys.argv)>1:
     symbols={line.split()[-1] for line in read(sys.argv[1]).splitlines() if line.strip()}
     for name in wraps:
