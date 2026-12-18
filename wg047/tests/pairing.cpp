@@ -43,7 +43,8 @@ extern "C" uint8_t __real_A2D_FindService(uint16_t,uint8_t*,void*,void(*cb)(bool
   if(sdpDone)return 1;
   sdpDone=cb;return 0;
 }
-#include "BtPairBridge.h"
+#include "BtTrace.h"
+extern "C" void __wrap_BTA_DmConfirm(uint8_t*,bool);
 static unsigned returned=0;
 static void done(bool,void*){++returned;}
 using esp_bd_addr_t=uint8_t[6];
@@ -74,7 +75,7 @@ struct Runtime {
   bool changed=false,deferredEnd=false;
   unsigned screenId=0,pairTick=0,dialAt=0;
   std::atomic<unsigned> paintedPrompt{0};
-  int lastDrop=-1;
+  LinkTrace trace;
 };
 static Runtime state;
 static Runtime* rt=&state;
@@ -82,6 +83,7 @@ bool visible(){return rt->menu.page!=Menu::Closed;}
 #include "BtPairService.h"
 }
 
+#include "BtPairBridge.h"
 static void confirmation(){
   Device receiver;receiver.id.bytes[0]=12;strcpy(receiver.name,"Car audio");
   auto& p=rt->policy;p.power(true);p.choose(receiver);

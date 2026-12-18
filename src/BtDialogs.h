@@ -3,7 +3,7 @@
 namespace radioBt {
 inline void showPair(Screen& s,const Editor& e,const Device& d){
   wipe(s.rows,sizeof(s.rows));
-  s.open=true;s.details=false;s.prompt=e.shown;
+  s.open=true;s.timeline=false;s.details=false;s.prompt=e.shown;
   const auto& c=e.c;
   copyText(s.heading,sizeof(s.heading),e.entering()?"Enter pairing digits":
     c.method==Method::Consent?"Pair without code?":
@@ -63,6 +63,6 @@ inline void diagnosticsPage(Screen& s,const Attempt* a){
   copyText(row[5].value,24,a->started?"Started":a->linked?"A2DP up":a->disc>=0?"A2DP fail":"A2DP N/A");
   if(a->reason<0)copyText(row[6].label,64,"Last drop   N/A");
   else snprintf(row[6].label,64,"Last drop   0x%02X",unsigned(a->reason));
-  if(a->disc>=0)snprintf(row[6].value,24,"A2DP %d",int(a->disc));
+  if(a->disc>=0)snprintf(row[6].value,24,"API %d",int(a->disc));
 }
 }

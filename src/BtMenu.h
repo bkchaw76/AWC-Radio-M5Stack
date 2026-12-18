@@ -10,7 +10,7 @@ struct Screen {
   bool open=false,enabled=false,connected=false;
   char status[64]{},heading[48]{};
   unsigned selected=0,prompt=0,history=0;
-  bool details=false;
+  bool details=false,timeline=false;
   Line rows[7]{};
 };
 inline void copyText(char* out,size_t len,const char* text) {
@@ -23,8 +23,8 @@ inline void label(char (&text)[64],const Device& d) {
   else snprintf(text,sizeof(text),"Unnamed %02X%02X",unsigned(d.id.bytes[4]),unsigned(d.id.bytes[5]));
 }
 struct Menu {
-  enum Page { Closed, Devices, Actions, Confirm, Diagnostics } page=Closed;
-  unsigned cursor=0,previous=0;
+  enum Page { Closed, Devices, Actions, Confirm, Diagnostics, Timeline } page=Closed;
+  unsigned cursor=0,previous=0,pages=1;
   Device chosen;
   void open(){page=Devices;cursor=0;}
   void leave(Policy& p){
@@ -35,7 +35,8 @@ struct Menu {
   unsigned size(const Policy& p) const {
     if(page==Diagnostics)return Archive::Count+1;
     if(page==Devices)return 4+p.list.count;
-    if(page==Actions)return existing(p)?3:2;
+    if(page==Timeline)return pages;
+    if(page==Actions)return 4;
     return 2;
   }
   void input(Policy& p,bool a,bool c,bool b) {
@@ -43,7 +44,11 @@ struct Menu {
     if(cursor>=n)cursor=0;
     if(a || c){cursor=(cursor+(a?n-1:1))%n;return;}
     if(!b)return;
-    if(page==Diagnostics){page=Devices;cursor=2;return;}
+    if(page==Timeline){page=Diagnostics;cursor=0;return;}
+    if(page==Diagnostics){
+      if(!cursor){page=Timeline;return;}
+      page=Devices;cursor=2;return;
+    }
     if(page==Devices){
       if(cursor==0)p.power(!p.saved.enabled);
       else if(cursor==1){
@@ -62,7 +67,10 @@ struct Menu {
           if(!p.saved.enabled)p.power(true);
           p.choose(chosen);
         }
-      }else if(cursor==1 && existing(p)){
+      }else if(cursor==2){
+        if(!p.saved.enabled)p.power(true);
+        p.choose(chosen,true);
+      }else if(cursor==1){
         page=Confirm;cursor=0;return;
       }
       page=Devices;cursor=previous;
@@ -73,12 +81,13 @@ struct Menu {
   }
   void draw(const Policy& p,Screen& s,uint32_t now,bool linked,bool starting) const {
     if(s.prompt)wipe(&s,sizeof(s));
+    s.timeline=page==Timeline;
     s.details=page==Diagnostics;s.history=s.details?cursor:0;
     s.open=page!=Closed;s.connected=linked;s.enabled=p.saved.enabled;
     if(linked && s.enabled)label(s.status,p.current);
     else copyText(s.status,sizeof(s.status),!s.enabled?"Disabled":busy(p)?"Searching":
         starting || p.phase==Phase::Dialing?"Connecting":"Disconnected");
-    if(!s.open || s.details)return;
+    if(!s.open || s.details || s.timeline)return;
     const unsigned count=size(p);
     const unsigned pos=cursor<count?cursor:0;
     const unsigned top=pos<7?0:pos-6;
@@ -117,7 +126,8 @@ struct Menu {
       }else{
         const char* action=p.target.id==chosen.id?(linked && p.current.id==chosen.id?"Disconnect":"Cancel connection"):
             existing(p)?"Connect":"Pair and connect";
-        copyText(line.label,sizeof(line.label),!k?action:k==1 && existing(p)?"Forget...":"Back");
+        copyText(line.label,sizeof(line.label),!k?action:k==1?(existing(p)?"Forget...":"Forget bond..."):
+                 k==2?"Pair only (car)":"Back");
       }
     }
   }

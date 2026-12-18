@@ -1,7 +1,7 @@
-name: WG.04.7 Core2 Bluetooth devices and split tunnel
+name: WG.04.8 Core2 Bluetooth devices and split tunnel
 on:
   push:
-    branches: [test/wg04-7-car-bluetooth]
+    branches: [test/wg04-8-mg-a2dp]
 permissions:
   contents: read
   actions: read
@@ -93,6 +93,12 @@ jobs:
           set -euo pipefail
           g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc wg047/tests/pairing.cpp -o /tmp/core2-pair
           /tmp/core2-pair
+      - name: Check car bonding, key protection and connection timeline
+        run: |
+          set -euo pipefail
+          python wg048/tests/check.py
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc wg048/tests/car.cpp -o /tmp/core2-car
+          /tmp/core2-car
       - name: Generate embedded Inter fonts
         run: python scripts/inter_fonts.py
       - name: Check deferred touch gestures, simultaneous releases and UART backpressure
@@ -179,7 +185,7 @@ jobs:
           test "$SDK_HASH" = "$(sha256sum bt-sdk/libbt.a | cut -d' ' -f1)"
           python scripts/bt_sdk.py install
       - run: python scripts/art_sd.py
-      - name: Compile WG.04.7 once
+      - name: Compile WG.04.8 once
         run: pio run -e m5stack-core2
       - name: Verify Wi-Fi ownership in the linked application
         run: python scripts/check_wifi.py linked
@@ -201,10 +207,11 @@ jobs:
           for sym in __wrap_BTA_DmConfirm BTA_DmConfirm __wrap_A2D_FindService A2D_FindService esp_bt_gap_ssp_confirm_reply esp_bt_gap_ssp_passkey_reply esp_bt_gap_pin_reply esp_a2d_source_connect esp_bt_gap_start_discovery esp_bt_gap_cancel_discovery esp_bt_gap_remove_bond_device esp_a2d_source_register_data_callback esp_a2d_source_disconnect; do
             grep " $sym$" /tmp/wg-nm
           done
+          python wg048/tests/check.py /tmp/wg-nm
           "$tool-size" -A "$build/firmware.elf" | grep -E 'iram0|dram0|flash\.'
           cmp "$packages/framework-arduinoespressif32/tools/sdk/esp32/lib/libbt.a" bt-sdk/libbt.a
           mkdir -p delivery
-          cp "$build/firmware.bin" wg047/README.md delivery/
+          cp "$build/firmware.bin" wg048/README.md delivery/
           cp wg02/NOTICES.txt delivery/
           python "$packages/tool-esptoolpy/esptool.py" --chip esp32 image_info delivery/firmware.bin
           python - <<'PY'
@@ -221,12 +228,12 @@ jobs:
           (cd delivery && sha256sum firmware.bin README.md NOTICES.txt > SHA256SUMS.txt && cat SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: Core2-WG.04.7-firmware
+          name: Core2-WG.04.8-firmware
           path: delivery/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: Core2-WG.04.7-symbols
+          name: Core2-WG.04.8-symbols
           path: |
             .pio/build/m5stack-core2/firmware.elf
             .pio/build/m5stack-core2/firmware.map

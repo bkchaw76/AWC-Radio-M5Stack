@@ -195,11 +195,13 @@ class Panel {
     if(!inDevices){
       d.fillScreen(colors.bg);
     }
-    if(!inDevices || prior.details!=s.details || bool(prior.prompt)!=bool(s.prompt) ||
+    if(!inDevices || prior.details!=s.details || prior.timeline!=s.timeline ||
+       (s.details && bool(s.history)!=bool(prior.history)) || bool(prior.prompt)!=bool(s.prompt) ||
        (s.details && strcmp(prior.status,s.status))){
       d.fillRect(0,215,320,25,colors.bg);
       text(s.prompt?"A/C Select   B OK   Hold B Reject":
-           s.details?"A/C History   B Back":"A/C Select     B Apply     Hold B Back",12,227);
+           s.timeline?"A/C Pages   B Back   ms / hex":
+           s.details?(s.history?"A/C History   B Back":"A/C History   B Trace"):"A/C Select     B Apply     Hold B Back",12,227);
       if(s.details)fitted(s.status,306,227,106,true);
     }
     if(!inDevices || strcmp(prior.heading,s.heading)){

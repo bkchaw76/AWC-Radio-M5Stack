@@ -4,6 +4,7 @@
 // publish bounded events only. No new persistent task or audio buffer.
 #include "BtDialogs.h"
 #include "BtJournal.h"
+#include "BtTrace.h"
 #include <esp_gap_bt_api.h>
 #include <esp_bt_main.h>
 #include <esp_wifi.h>
@@ -25,7 +26,7 @@ struct Signals {
   LinkEvidence detail;
   bool reasonPending=false,aclPending=false,aclChanged=false;
   uint16_t handle=0xffff;
-  bool closing=false,linked=false,ended=false,authFailed=false;
+  bool pairingOnly=false,closing=false,linked=false,ended=false,authFailed=false;
   int removed=0;
   Device named;
 };
@@ -54,7 +55,10 @@ struct Runtime {
   std::atomic<unsigned> paintedPrompt{0};
   unsigned screenId=0,pairTick=0;
   bool inspectBond=false;
-  int lastDrop=-1;
+  LinkTrace trace,snapshot;
+  bool dedicated=false;
+  int8_t beforeBond=-1;
+  Address checkedPeer;
   PageWindow page;
   PageReserve reserve;
   AclFence teardown;
@@ -204,6 +208,13 @@ static void publish(uint32_t now,bool live){
   if(r.gate.test_and_set(std::memory_order_acquire))return;
   r.menu.draw(r.policy,r.front,now,live,r.startup==1);
   if(r.editor.c.valid())showPair(r.front,r.editor,r.policy.current);
+  else if(r.front.timeline){
+    portENTER_CRITICAL(&lock);
+    r.snapshot=r.trace;
+    portEXIT_CRITICAL(&lock);
+    r.menu.pages=r.snapshot.count?(r.snapshot.count+6)/7:1;
+    r.snapshot.draw(r.front,r.menu.cursor);
+  }
   else if(r.front.details)diagnosticsPage(r.front,&r.log.live);
   else if(r.storageError)copyText(r.front.heading,sizeof(r.front.heading),"NVS save failed");
   r.gate.clear(std::memory_order_release);
@@ -253,6 +264,7 @@ static void nameFromPeer(const uint8_t* bda,const uint8_t* text,size_t size,bool
 } // namespace radioBt
 
 #include "BtPairBridge.h"
+#include "BtTraceBridge.h"
 // BTC records requests. Only a fresh user decision can authorize the peer.
 bool awcGap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* data){
   using namespace radioBt;
@@ -310,6 +322,7 @@ bool awcGap(esp_bt_gap_cb_event_t event,esp_bt_gap_cb_param_t* data){
       portENTER_CRITICAL(&radioBt::lock);
       if(sig.peer.valid() && sig.peer==address(data->auth_cmpl.bda)){
         sig.detail.auth=int(data->auth_cmpl.stat);
+        rt->trace.add(millis(),"GAP auth",sig.detail.auth);
         pairingGate.close();
       }
       portEXIT_CRITICAL(&radioBt::lock);
@@ -344,7 +357,10 @@ bool awcLink(uint16_t event,esp_a2d_cb_param_t* data){
     const uint32_t now=millis();
     portENTER_CRITICAL(&radioBt::lock);
     const bool ok=id.valid() && sig.expected==id && !sig.closing && sig.linked;
-    if(ok && data->audio_stat.state==ESP_A2D_AUDIO_STATE_STARTED)sig.detail.started(now);
+    if(ok && data->audio_stat.state==ESP_A2D_AUDIO_STATE_STARTED){
+      if(!sig.detail.sawMedia)rt->trace.add(now,"Media started");
+      sig.detail.started(now);
+    }
     portEXIT_CRITICAL(&radioBt::lock);
     return ok;
   }
@@ -353,7 +369,8 @@ bool awcLink(uint16_t event,esp_a2d_cb_param_t* data){
   const auto state=data->conn_stat.state;
   const uint32_t now=millis();
   portENTER_CRITICAL(&radioBt::lock);
-  const bool ours=sig.expected==id && id.valid();
+  const bool ours=sig.expected==id && id.valid() && !sig.pairingOnly;
+  if(sig.peer==id && id.valid())rt->trace.add(now,"A2DP state",int(state));
   const bool accept=ours && (!sig.closing || state==ESP_A2D_CONNECTION_STATE_DISCONNECTED);
   if(accept && sig.linked && (state==ESP_A2D_CONNECTION_STATE_CONNECTED ||
                              state==ESP_A2D_CONNECTION_STATE_CONNECTING)){
@@ -370,8 +387,10 @@ bool awcLink(uint16_t event,esp_a2d_cb_param_t* data){
     radioHealth::releasePage();
   }
   portEXIT_CRITICAL(&radioBt::lock);
-  if(!accept && state==ESP_A2D_CONNECTION_STATE_CONNECTED)
+  if(!accept && state==ESP_A2D_CONNECTION_STATE_CONNECTED){
+    tracePeer(data->conn_stat.remote_bda,"App stale close");
     esp_a2d_source_disconnect(data->conn_stat.remote_bda);
+  }
   return accept;
 }
 
@@ -480,6 +499,8 @@ static void advance(Policy& p,uint32_t now){
   // manual page timeout is retryable. Never wait past the original guard.
   r.deferredEnd=e.ended && r.drain && e.aclPending && p.phase==Phase::Dialing && p.manual &&
                 p.desired() && !e.authFailed;
+  if(!r.dedicated && e.detail.auth>=0 && r.log.live.auth!=e.detail.auth)
+    r.log.live.bonded=bonded(e.peer);
   observeAttempt(r,e,method,search,now);
   if(e.aclChanged && !r.page.active)r.record("acl-late");
   if(e.reasonPending)r.lastDown=now;
@@ -496,6 +517,29 @@ static void advance(Policy& p,uint32_t now){
     if(i>=0)p.list.rows[i]=e.named;
     if(p.active())p.dirty=p.saved.remember(e.named) || p.dirty;
     awcStatusName(e.named.id.bytes,e.named.name);r.changed=true;
+  }
+  // The dedicated procedure has no outgoing audio profile and thus no
+  // A2DP DISCONNECTED to wait for. GAP auth is delivered after key storage.
+  if(r.dedicated){
+    const bool closing=p.phase==Phase::Closing;
+    const bool complete=e.detail.auth>=0 || e.detail.acl>0;
+    if(!complete && !(closing && (e.detail.reason>=0 || now-p.since>=PageWindow::Limit)))return;
+    auto& a=r.log.live;
+    a.bonded=bonded(p.current.id);
+    const bool success=!closing && p.desired() && e.detail.auth==0 && a.bonded==1;
+    if(!closing && !refused(a.stage))
+      a.stage=!p.desired()?Stage::Cancelled:success?Stage::Bonded:Stage::AuthError;
+    portENTER_CRITICAL(&lock);
+    sig.expected={};sig.closing=true;pairingGate.close();
+    r.trace.add(millis(),success?"Bond saved":closing?"Pair stopped":"Pair failed");
+    portEXIT_CRITICAL(&lock);
+    radioHealth::releasePage();
+    r.drain=r.teardown.wait(now,true,e.handle!=0xffff,e.detail.reason>=0) ||
+            PageWindow::draining(now,r.dialAt,e.aclPending);
+    r.deferredEnd=false;r.dedicated=false;
+    p.finishPair(success);
+    r.log.enqueue();r.record(success?"bond-saved":"bond-ended");
+    return;
   }
   if(e.authFailed && p.phase==Phase::Dialing && p.desired()){
     p.failure(now,"Pairing failed");p.target={};r.record("auth-failed");
@@ -643,24 +687,32 @@ static void perform(Policy& p,Op op,uint32_t now){
       auto& attempt=r.log.live;
       attempt=Attempt{};
       attempt.n=p.attempts;attempt.quiet=budget!=0;
-      attempt.reason=r.lastDrop;label(attempt.name,p.current);
+      attempt.bonded=r.beforeBond;label(attempt.name,p.current);
+      r.checkedPeer={};
+      r.dedicated=p.pairOnly==p.current.id;
+      if(r.dedicated)p.notice="Pairing only";
       r.inspectBond=false;
       radioHealth::negotiating=true;
       portENTER_CRITICAL(&lock);
       pairingGate.begin(p.attempts);
+      sig.pairingOnly=r.dedicated;
+      r.trace.begin(p.current.id,p.attempts,r.dialAt,r.dedicated,r.beforeBond);
       sig.peer=sig.expected=p.current.id;sig.closing=sig.linked=sig.ended=false;
       sig.detail=LinkEvidence{};sig.reasonPending=false;sig.handle=0xffff;
       sig.aclPending=true;sig.aclChanged=false;
       radioHealth::paging=true;
       portEXIT_CRITICAL(&lock);
       // Submit before taking diagnostic heap snapshots.
-      const bool accepted=esp_a2d_source_connect(p.current.id.bytes)==ESP_OK;
+      bool accepted=true;
+      if(r.dedicated)BTA_DmBondByTransport(p.current.id.bytes,1); // BR/EDR, asynchronous
+      else accepted=esp_a2d_source_connect(p.current.id.bytes)==ESP_OK;
       if(!accepted){
+        tracePeer(p.current.id.bytes,"API rejected");
         portENTER_CRITICAL(&lock);sig.expected={};sig.aclPending=false;pairingGate.close();portEXIT_CRITICAL(&lock);
         radioHealth::releasePage();
       }else if(radioHealth::paging.load())r.duringPs=powerMode();
       auto& counts=r.counts[r.manual];
-      counts.dial(r.firstPending?r.firstDue:r.dialAt,p.retries!=0);
+      if(!r.dedicated)counts.dial(r.firstPending?r.firstDue:r.dialAt,p.retries!=0);
       r.tryIndex=counts.index;
       r.firstPending=false;
       r.pageEvent(budget?"dial-quiet":"dial-live");
@@ -689,7 +741,11 @@ static void perform(Policy& p,Op op,uint32_t now){
       r.intentional=!p.timedOut;r.speakerChosen=r.intentional && !p.saved.enabled;
       radioHealth::releasePage();
       portENTER_CRITICAL(&lock);sig.closing=true;pairingGate.close();portEXIT_CRITICAL(&lock);
-      if(esp_a2d_source_disconnect(p.current.id.bytes)!=ESP_OK)++r.errors;
+      tracePeer(p.current.id.bytes,p.timedOut?"App timeout":"App cancel");
+      if(r.dedicated){
+        BTA_DmBondCancel(p.current.id.bytes);
+        p.stopRetries=3; // Single cancel, then bounded drain in advance().
+      }else if(esp_a2d_source_disconnect(p.current.id.bytes)!=ESP_OK)++r.errors;
       if(p.timedOut)r.log.live.stage=Stage::Timeout;
       else if(!refused(r.log.live.stage) && r.log.live.stage!=Stage::AuthError)
         r.log.live.stage=Stage::Cancelled;
@@ -734,7 +790,15 @@ static bool service(uint32_t now,bool allow,bool live,bool started){
       wait.refillPending=r.reserve.recovering;wait.slack=wait.debt=0;
     }
     r.waitingAcl=readyToDial && r.drain;
-    const bool candidate=readyToDial && !r.drain;
+    bool candidate=readyToDial && !r.drain;
+    // Before requesting quiet time, once per target. Never use dedicated
+    // bonding to overwrite an existing key or an unreadable key database.
+    if(!candidate)r.checkedPeer={};
+    else if(p.target.id!=r.checkedPeer){
+      r.checkedPeer=p.target.id;
+      r.beforeBond=bonded(p.target.id);
+    }
+    if(candidate && !p.checkPairKey(r.beforeBond)){candidate=false;r.changed=true;}
     const bool streaming=netOnline.load() && !boundary.load() && !stationPcmPaused &&
       !recoveryPrefill && !parked && netWanted.load();
     const bool defer=prepareDial(r,now,candidate,streaming);

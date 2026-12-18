@@ -322,3 +322,21 @@ Reaudit the ABI, threading and callers if the pinned SDK changes. Never
 start an extra SDP search in the paging window. Keep the firmware row last.
 The display worker owns the bounded SD log. Run all inherited tests
 and wg047/tests. See wg047/README.md for hardware checks.
+
+## WG.04.8 MG car bonding and connection trace
+
+WG.04.7 rollback 1b78cc7000996246acb9d4d5454e5b60c838aaf2, run 50085626344.
+Keep WG.04.6 too. MG attempt 67 reached ACL and Sink SDP. The reason 0
+in btc_av.c is synthetic on open failure. Previous attempts could supply
+the Last drop value. Neither proves the peer refused authentication.
+Preserve normal Connect, quiet paging, explicit pairing consent, Bluetooth
+SDK and all existing audio and network settings. Pair only (car) uses
+BTA_DmBondByTransport for Classic only and requires a confirmed absent
+bond. Never remove or overwrite keys as an automatic recovery. Verify the
+local key after GAP authentication before remembering the device.
+Version-specific trace hooks consume event codes only. Audit libbt.a, the
+IDF structures, callback ABI and symbol call sites before a toolchain change.
+Never persist the live trace or capture credentials, digits or packet data.
+Keep the 100-byte SD summary compatible. Run wg048/tests plus inherited
+checks before firmware compilation. No merge until MG pairing and audio
+are physically verified. See wg048/README.md.

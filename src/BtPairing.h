@@ -6,7 +6,7 @@ enum class Method : uint8_t { None, Compare, Consent, Show, Enter, Pin, Pin16 };
 enum class Reply : uint8_t { Wait, Yes, No, Expired };
 enum class Search : uint8_t { Unknown, Looking, Found, Failed, Busy };
 enum class Stage : uint8_t { Page, Services, Pairing, Profile, Media, Playing, Failed,
-                             Cancelled, Rejected, Expired, Lost, Api, Timeout, AuthError, ReplyError };
+                             Cancelled, Rejected, Expired, Lost, Api, Timeout, AuthError, ReplyError, Bonded };
 inline void wipe(void* data,size_t len){
   auto p=static_cast<volatile uint8_t*>(data);
   while(len--)*p++=0;
@@ -124,6 +124,7 @@ inline const char* stageName(Stage s){
     case Stage::Timeout:return "App timeout";
     case Stage::AuthError:return "Auth failed";
     case Stage::ReplyError:return "Reply error";
+    case Stage::Bonded:return "Bond saved";
     default:return "Unknown";
   }
 }

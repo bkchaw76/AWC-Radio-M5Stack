@@ -171,7 +171,7 @@ struct Policy {
   List list;
   Phase phase=Phase::Idle;
   Device target,current;
-  Address erase;
+  Address erase,pairOnly;
   bool pendingScan=false,dirty=false,manual=false,resumeAfterBrowse=false;
   unsigned attempts=0,losses=0,connections=0,retries=0,stopRetries=0;
   uint32_t since=0,retryAt=0;
@@ -191,7 +191,7 @@ struct Policy {
   }
   void power(bool on) {
     if(on!=bool(saved.enabled))dirty=true;
-    saved.enabled=on;retries=0;
+    pairOnly={};saved.enabled=on;retries=0;
     pendingScan=waiting=manual=resumeAfterBrowse=false;
     target={};notice="";
     const int i=saved.find(saved.last);
@@ -199,7 +199,7 @@ struct Policy {
   }
   void scan() {
     if(!saved.enabled || erase.valid() || scanning() || pendingScan)return;
-    pendingScan=true;resumeAfterBrowse=resumeAfterBrowse || target.id.valid();target={};manual=false;
+    pairOnly={};pendingScan=true;resumeAfterBrowse=resumeAfterBrowse || target.id.valid();target={};manual=false;
     waiting=false;notice="Preparing scan";
   }
   void cancelScan(bool leave) {
@@ -210,16 +210,33 @@ struct Policy {
       resumeAfterBrowse=false;
     }
   }
-  void choose(Device dev) {
+  void choose(Device dev,bool dedicated=false) {
     if(!saved.enabled || erase.valid())return;
     if(saved.find(dev.id)<0 && saved.count>=maxSaved){notice="Saved list full";return;}
+    if(current.id==dev.id && (dedicated || pairOnly.valid())){notice="Disconnect first";return;}
+    pairOnly=dedicated?dev.id:Address{};
     target=dev;manual=true;retries=0;pendingScan=waiting=resumeAfterBrowse=false;notice="";
   }
   void disconnect() {
-    target={};manual=waiting=pendingScan=resumeAfterBrowse=false;notice="";
+    pairOnly={};target={};manual=waiting=pendingScan=resumeAfterBrowse=false;notice="";
+  }
+  bool checkPairKey(int stored){
+    if(!target.id.valid() || pairOnly!=target.id || stored==0)return true;
+    disconnect();notice=stored>0?"Bond exists - Connect":"Cannot check bond";
+    return false;
+  }
+  // Dedicated bonding never implies an audio link. Preserve a new target
+  // if the operator chose another peer while cancellation was in flight.
+  void finishPair(bool success){
+    if(desired() && phase==Phase::Dialing){
+      if(success)dirty=saved.remember(current) || dirty;
+      disconnect();
+      notice=success?"Bond saved - Connect":"Pair failed - see Diagnostics";
+    }
+    current={};phase=Phase::Idle;
   }
   void forget(Address id) {
-    if(erase.valid() || saved.find(id)<0)return;
+    if(erase.valid() || !id.valid() || (saved.find(id)<0 && list.find(id)<0))return;
     erase=id;
     if(target.id==id)disconnect();
     pendingScan=false;

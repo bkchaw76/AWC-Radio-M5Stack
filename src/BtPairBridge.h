@@ -16,6 +16,8 @@ extern "C" void __wrap_BTA_DmConfirm(uint8_t* addr,bool accept){
     accept=ours && pairingGate.consume(now);
     if(ours && !accept && pairingGate.observed==Method::None)
       defer=pairingGate.ask(id,Method::Consent,0,now);
+    if(defer)rt->trace.add(now,"SSP consent");
+    else if(ours)rt->trace.add(now,accept?"SSP accepted":"SSP declined");
     portEXIT_CRITICAL(&radioBt::lock);
   }
   if(!defer)__real_BTA_DmConfirm(addr,accept);
@@ -33,8 +35,10 @@ static void onSdp(bool found,void* service){
   const auto cb=originalSdp;
   originalSdp=nullptr;
   portENTER_CRITICAL(&lock);
-  if(sdpAttempt==pairingGate.attempt)
+  if(sdpAttempt==pairingGate.attempt){
     pairingGate.search=found?Search::Found:Search::Failed;
+    rt->trace.add(millis(),found?"SDP sink OK":"SDP no sink");
+  }
   portEXIT_CRITICAL(&lock);
   cb(found,service);
 }
@@ -43,6 +47,7 @@ static bool challenge(const uint8_t* bda,Method method,unsigned value=0){
   const unsigned now=millis();
   portENTER_CRITICAL(&lock);
   const bool ok=sig.expected==id && !sig.closing && pairingGate.ask(id,method,value,now);
+  if(sig.expected==id)rt->trace.add(now,ok?methodName(method):"Prompt blocked");
   portEXIT_CRITICAL(&lock);
   return ok;
 }

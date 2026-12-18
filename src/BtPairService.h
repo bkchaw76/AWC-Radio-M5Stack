@@ -112,8 +112,7 @@ static void observeAttempt(Runtime& r,const Signals& e,Method method,Search sear
   const auto& d=e.detail;
   const bool newResult=a.auth!=d.auth || a.search!=search;
   a.method=method;a.search=search;
-  if(e.reasonPending && d.reason>=0)r.lastDrop=d.reason;
-  a.reason=r.lastDrop;
+  a.reason=d.reason;
   a.disc=d.disc;
   a.auth=d.auth;a.acl=d.acl;
   if(d.acl>=0)a.aclMs=int32_t(d.aclAt-r.dialAt);
@@ -121,7 +120,7 @@ static void observeAttempt(Runtime& r,const Signals& e,Method method,Search sear
   if(d.sawMedia)a.started=1;
   const bool active=r.policy.phase==Phase::Dialing || r.policy.phase==Phase::Linked;
   if(!a.started && active)a.elapsed=now-r.dialAt;
-  if(!refused(a.stage) && a.stage!=Stage::Api && a.stage!=Stage::Timeout){
+  if(!refused(a.stage) && a.stage!=Stage::Bonded && a.stage!=Stage::Api && a.stage!=Stage::Timeout){
     if(d.acl==4)a.stage=Stage::Failed;
     else if(e.authFailed || d.auth>0)a.stage=Stage::AuthError;
     else if(e.ended || (active && e.reasonPending))
