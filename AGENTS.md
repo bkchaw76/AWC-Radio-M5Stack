@@ -353,3 +353,15 @@ read SD or decode in an animation frame. Keep the 1.5 MiB allocation
 reserve, pressure gates and thumbnail cap. Run all inherited checks plus
 wg049/tests before the single Actions firmware compile with the existing
 .56 SDK. See wg049/README.md for hardware tests, including MG acceptance.
+
+## WG.04.10 carousel profiling
+
+Keep WG.04.9 128e8a8a546850f624b9b36167ec3678436d4738 and WG.04.8 for
+rollback. WG.04.9 measured 2–6 FPS and 111–173 ms average frame time.
+Do not infer the cause of the 3077 ms polling gap or the three short writes
+from overlapping aggregates. Collect the phase breakdown in wg0410/README.md.
+Only awc-logo can use the shared PSRAM PNG/strip workspace. Fence all LCD
+reads before reuse. Keep a single active palette generation, the 1.5 MiB
+reserve, and the existing audio gates. Run both carousel host modes and all
+inherited tests before the single normal Actions build on test/station-carousel.
+No stable merge before physical approval.

@@ -13,6 +13,10 @@ class StationLogo {
   // The display owner supplies permanent PSRAM for the two optional preview slots.
   void bindPreview(uint16_t* pixels);
   static uint64_t assetStamp(const char* streamUrl);
+  // Display-owner observations only. No file handles or second decode.
+  const char* failure=nullptr;
+  unsigned sdUs=0,pngUs=0;
+  const char* expectedPath() const { return path; }
   M5Canvas* image();   // Lazy SD-only restoration when a logo is actually painted.
   M5Canvas* current(); // Overlay lookup never initiates I/O.
 

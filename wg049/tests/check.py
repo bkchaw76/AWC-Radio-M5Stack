@@ -6,7 +6,7 @@ def source(name):
 main=source("main.cpp")
 ui=source("CarouselPanel.h")
 logo=source("StationLogo.cpp")
-assert 'firmwareVersion[]="WG.04.9"' in source("SetupModel.h")
+assert 'firmwareVersion[]="WG.04.10"' in source("SetupModel.h")
 browse=main.split('static void browseStation(')[1].split('static void commitStation(')[0]
 assert 'if(nowPlayingPage.load() || !stationCount)' in browse
 short=browse.split('if(control.choice.move(')[1]
@@ -32,4 +32,14 @@ for word in ('heap_caps_', 'SD.', 'load(', 'decodeLogo(', 'downloadLogo(', 'Seri
     assert word not in paint,word
 assert 'sel.moving(now) || !h.loadSafe()' in ui
 assert 'panel.leave();' in main and 'if(strip)strip->reset();' in main
-print("PASS WG.04.9 page isolation, click and hold routing, delayed commit, startup and SD-only guards")
+print("PASS WG.04.10 page isolation, click and hold routing, delayed commit, startup and SD-only guards")
+assert '#define AWC_CAROUSEL_ANIMATION 1' in source('StationCarousel.h')
+assert 'displayTheme::colors().bg' in paint and 'palette.secondary' in ui
+assert 'vTaskDelay(' not in paint and 'delay(' not in paint
+assert paint.index('startWrite()') < paint.index('pushSprite(') < paint.index('waitDMA()') < paint.index('endWrite()')
+assert 'control.input.confirm' in main and 'input.resetOut' in main
+assert 'stampTime(' not in paint and 'readDisplayCache(' not in paint
+assert 'if(wasMoving || (sel.pending && now-sel.last<400))return;' in ui
+assert 'if(!room()' in ui and 'headroom=1536*1024' in source('StationCarousel.h')
+assert 'if(themeChanged)' in main and main.index('if(strip)strip->reset();') < main.index('strip->paint(')
+print("PASS WG.04.10 display ownership, animation isolation, theme and load guards")

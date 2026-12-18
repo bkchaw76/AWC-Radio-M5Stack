@@ -231,12 +231,16 @@ bool StationLogo::load(const char* streamUrl,
                        bool singapore, bool localOnly, uint8_t* scratch) {
   composition.valid = false;
   path[0] = 0;
+  sdUs=pngUs=0;
+  failure="SD unavailable or superseded";
   const uint32_t started = millis();
   const size_t heapBefore = heap_caps_get_free_size(internalCaps);
   if (!displayCacheReady() || selection.load() != station) return false;
 
   char route[512];
+  failure="unmapped URL";
   if (!cacheKey(streamUrl, route, path)) return false;
+  failure="memory";
 
   auto owned = scratch ? LogoBuffer(nullptr,&free) : logoBuffer();
   uint8_t* bytes = scratch ? scratch : owned.get();
@@ -251,9 +255,31 @@ bool StationLogo::load(const char* streamUrl,
     }
   }
   const uint32_t readStarted = millis();
-  size_t size = readDisplayCache(path, bytes, maxLogoBytes);
+  const uint32_t ioStart=micros();
+  size_t size=0;
+  if(scratch){
+    File file=SD.open(path,FILE_READ);
+    if(!file)failure=SD.exists(path)?"open failed":"missing";
+    else {
+      const size_t length=file.size();
+      if(!length)failure="empty";
+      else if(length>maxLogoBytes)failure="over 96 KiB";
+      else if(file.read(bytes,length)!=length)failure="short SD read";
+      else size=length;
+      file.close();
+    }
+  }else size=readDisplayCache(path,bytes,maxLogoBytes);
+  sdUs=micros()-ioStart;
   const uint32_t sdReadMs = millis() - readStarted;
+  const uint32_t pngStart=micros();
   const bool hit = size && decodeLogo(canvas, bytes, size);
+  pngUs=size?micros()-pngStart:0;
+  if(size && !hit){
+    if(size<33 || logoPng::word(bytes)!=0x89504e47u)failure="invalid PNG";
+    else if(logoPng::word(bytes+16)!=logoSide || logoPng::word(bytes+20)!=logoSide)
+      failure="unsupported dimensions";
+    else failure="PNG decode failed";
+  }
   bool decoded = hit;
   bool saved = false;
   uint32_t downloadMs = 0, sdWriteMs = 0;
@@ -280,6 +306,7 @@ bool StationLogo::load(const char* streamUrl,
                 unsigned(uxTaskGetStackHighWaterMark(nullptr)));
   if (!decoded || selection.load() != station) return false;
   if (!hit && !saved) path[0] = 0; // Never reload an older file after a failed commit.
+  failure=nullptr;
   composition.decoded(bytes, size, displayTheme::colors().bg, singapore);
   return true;
 }

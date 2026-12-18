@@ -8,7 +8,7 @@ bt=read("BtManager.h")
 assert "if(selected==SetupItem::Version)return;" in app
 assert 'fitted(firmwareVersion,305,y,140,true)' in panel
 assert 'setupUi::firmwareVersion' in app.split('Serial.printf("AudioTools AAC %s',1)[1].split(';',1)[0]
-assert 'WG.04.' not in app and 'firmwareVersion[]="WG.04.9"' in read('SetupModel.h')
+assert 'WG.04.' not in app and 'firmwareVersion[]="WG.04.10"' in read('SetupModel.h')
 assert 'radioWifi::external(sizeof(RadioWorkspace))' in app
 assert 'static setupUi::Panel panel' not in app and 'static TouchTrace touchTrace' not in app
 assert "if(workspace)workspace->trace.finishPoll()" in app

@@ -1,7 +1,13 @@
 #pragma once
 #include <stdint.h>
 
+#ifndef AWC_CAROUSEL_ANIMATION
+#define AWC_CAROUSEL_ANIMATION 1
+#endif
+
 namespace carousel {
+constexpr bool animate=AWC_CAROUSEL_ANIMATION!=0;
+enum Phase : unsigned { Opening,Navigation,Closing,Static,PhaseCount };
 constexpr unsigned timeoutMs=3000,slideMs=235,zoomMs=275;
 constexpr unsigned thumbBytes=120*120*2, fullBytes=240*240*2+4;
 constexpr unsigned headroom=1536*1024, scratchBytes=96*1024;
@@ -32,16 +38,17 @@ inline Tile layout(int slot,unsigned count,Pose pose){
 }
 enum class Action : uint8_t { None, Keep, Start, Switch };
 struct Selection {
-  bool pending=false,visible=false,closing=false;
+  bool pending=false,visible=false,closing=false,opening=false;
   unsigned selected=0,revision=0,timeouts=0,switches=0;
   uint32_t last=0,zoomStart=0;
   int target=0,large=0;
   float from=0,initialSpread=0;
   bool moving(uint32_t now) const {
-    return visible && (closing?now-zoomStart<zoomMs:now-last<slideMs);
+    return animate && visible && (closing?now-zoomStart<zoomMs:now-last<slideMs);
   }
   bool shown(uint32_t now) const {return visible && (!closing || moving(now));}
   Pose pose(uint32_t now) const {
+    if(!animate)return {float(target),closing?0.0f:1.0f,target};
     if(closing)return {float(target),1-ease(now-zoomStart,zoomMs),target};
     const float u=ease(now-last,slideMs);
     return {from+(float(target)-from)*u,initialSpread+(1-initialSpread)*u,large};
@@ -49,6 +56,7 @@ struct Selection {
   bool move(unsigned active,unsigned count,int direction,uint32_t now){
     if(!count || !direction)return false;
     const bool resume=shown(now);
+    opening=!resume;
     const Pose start=resume?pose(now):Pose{float(active),0,int(active)};
     const int base=pending?int(selected):int(active);
     // Rebase by whole catalogue turns. Fractional travel survives reversals.
@@ -100,12 +108,17 @@ inline uint16_t compact(uint32_t c){
   c &= 0x07e0f81fu;
   return swap16(uint16_t(c | c>>16));
 }
+// LCD-order RGB565. Both palettes use an endpoint background. Inverting
+// before and after interpolation preserves pure white antialiased edges.
+// Six fractional bits fit between red and blue, allowing one packed multiply.
+inline __attribute__((always_inline)) uint16_t blend(uint16_t p,unsigned k,uint16_t bg){
+  const unsigned c=swap16(uint16_t(p^bg));
+  const unsigned rb=(((c&0xf81fu)*k)>>6)&0xf81fu;
+  const unsigned g=(((c&0x07e0u)*k)>>6)&0x07e0u;
+  return uint16_t(swap16(uint16_t(rb|g))^bg);
+}
 inline uint16_t shade(uint16_t p,unsigned brightness){
-  if(brightness==256)return p;
-  const unsigned c=swap16(p);
-  return swap16(uint16_t(((((c&0xf800u)*brightness)>>8)&0xf800u) |
-                         ((((c&0x07e0u)*brightness)>>8)&0x07e0u) |
-                         (((c&0x001fu)*brightness)>>8)));
+  return blend(p,(brightness+2)>>2,0);
 }
 inline void thumbnail(const uint16_t* src,uint16_t* dst){
   for(int y=0;y<120;++y,src+=480)
@@ -160,18 +173,33 @@ template<unsigned Max> struct Index {
   }
 };
 
+struct Run {
+  unsigned frames=0,elapsed=0;
+  unsigned fps() const {return elapsed?unsigned(1000ull*frames/elapsed):0;}
+};
 struct Metrics {
-  unsigned frames=0,skipped=0,samples=0,elapsed=0,worst=0,maxUs=0;
+  Run phase[PhaseCount];
+  unsigned frames=0,skipped=0,worst=0,maxUs=0;
   uint64_t sumUs=0;
   unsigned lowAac=none,lowPcm=none;
-  void frame(unsigned us,unsigned gap,Health h){
+  unsigned compose=0,lcd=0,dma=0,wait=0,late=0,uiTicks=0,transfers=0;
+  unsigned rowsSampled=0,read=0,scale=0,blendUs=0,copy=0;
+  unsigned last=0;
+  void frame(Phase kind,unsigned begin,unsigned us,bool continuous,Health h,unsigned queuedMs=0){
     ++frames;sumUs+=us;
     if(us>maxUs)maxUs=us;
-    if(gap){
-      ++samples;elapsed+=gap;
+    const unsigned end=begin+(us+999)/1000;
+    Run& run=phase[kind];
+    ++run.frames;
+    // The first sample includes time queued for the LCD. Later samples span LCD
+    // completions. Never charge time parked on the selector to a move.
+    if(kind!=Static){
+      const unsigned gap=end-(continuous?last:begin-queuedMs);
+      run.elapsed+=gap;
       if(gap>worst)worst=gap;
       if(gap>=50)skipped+=(gap+16)/33-1;
     }
+    last=end;
     if(!h.stopped){
       if(h.aac<lowAac)lowAac=h.aac;
       if(h.pcm<lowPcm)lowPcm=h.pcm;

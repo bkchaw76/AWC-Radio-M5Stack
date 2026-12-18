@@ -533,7 +533,7 @@ static void stationDisplayTask(void*){
      shownRevision=displayRevision.load()-1;
    }
    bool pageRepainted=false;
-   const auto sel=control.read();
+   auto sel=control.read();
    unsigned station=logoRequest.load();
    const unsigned grantRevision=displayRevision.load();
    // Use the requested palette even if a station grant arrived with a theme change.
@@ -564,6 +564,7 @@ static void stationDisplayTask(void*){
    }
    const unsigned revision=displayRevision.load();
    // SD or HTTP may have taken time. Sample again before painting.
+   sel=control.read();
    const bool themeChanged=displayTheme::apply(lightRequested.load()) || changedBeforeGrant;
    if(themeChanged){
      if(strip)strip->reset();
@@ -631,7 +632,7 @@ static void stationDisplayTask(void*){
          if(sel.closing && control.stationPaused.load())health={health.aac,health.pcm,false,true,
                          radioHealth::paging.load() || radioHealth::negotiating.load() || wifiHold.load()!=0};
          pageRepainted=strip->paint(sel,paintAt,health,stationCount,
-                                    *logo,logoStation,workspace->names);
+                                    *logo,logoStation,workspace->names,&control);
        }else if(plainRevision!=sel.revision){
          drawStationName(sel.selected);
          pageRepainted=true;plainRevision=sel.revision;
@@ -667,7 +668,7 @@ static void stationDisplayTask(void*){
      if(current.revision==sel.revision && !current.moving(tick) && !restore &&
         volumeNotice.load()==volumeUi::hidden && logoDone.load()==logoRequest.load()){
        strip->preload(tick,sel,displayHealth(tick),stationCount,*logo,logoStation,
-                      station,stationUrls,workspace->singapore);
+                      station,stationUrls,workspace->singapore,&control,workspace->names);
        strip->reportIfDue(control,sel,millis());
      }
    }
@@ -726,6 +727,7 @@ static void commitStation(uint32_t now){
  const unsigned current=requestedStation.load();
  const auto action=sel.confirm(current,parked || !netWanted.load(),now);
  if(action==carousel::Action::None)return;
+ const unsigned start=micros();
  control.send();
  if(action==carousel::Action::Switch){
    control.sdOnly=sel.selected;
@@ -734,6 +736,7 @@ static void commitStation(uint32_t now){
    if(action==carousel::Action::Start)resumeStation();
    if(logoWorker)xTaskNotifyGive(logoWorker);
  }
+ control.input.confirm=micros()-start;
 }
 
 static void saveVolumeIfIdle(uint32_t now,bool held){
@@ -797,7 +800,9 @@ static void serviceVolume(){
    const uint32_t gap=now-workspace->lastInput;
    if(gap>workspace->pollMax)workspace->pollMax=gap;
    if(gap>=80)++workspace->pollLate;
+   workspace->carouselUi.polled(gap);
  }
+ workspace->carouselUi.input=carousel::LoopCost{};
  workspace->lastInput=now;
  touchTrace.sample(now,radioButtons);
  saveVolumeIfIdle(now,radioButtons.BtnA.isPressed() || radioButtons.BtnC.isPressed());
@@ -1702,7 +1707,11 @@ void loop(){
  if(hasBoundary && (discardEndedSession || nt.load()==boundaryAt.load())){
    // The producer holds the new session behind boundary until reset succeeds.
    if(discardEndedSession)nt.store(boundaryAt.load(),std::memory_order_release);
-   if(resetCodec()){
+   const unsigned resetAt=micros(),priorWrite=pcmWriteUs;
+   const bool resetOk=resetCodec();
+   workspace->carouselUi.input.reset=micros()-resetAt;
+   workspace->carouselUi.input.resetOut=pcmWriteUs-priorWrite;
+   if(resetOk){
      if(singaporeMetadata)singaporeMetadata->resetSession();
      aacSessionStart=nt.load(std::memory_order_relaxed);
      stationBoundary=false;
@@ -1760,6 +1769,8 @@ void loop(){
      decodeSingapore=singaporeMetadata && workspace->singapore[requestedStation.load()];
      decodeAccepted+=decoderPtr->write(chunk,n);
      uint32_t cost=micros()-decodeStart;
+     workspace->carouselUi.input.decode+=cost;
+     workspace->carouselUi.input.output+=pcmWriteUs;
      if(timedBt)pacing.decoded(cost,pcmWriteUs);
      pcmOutputUs+=pcmWriteUs;
      decodeUs+=cost; ++decodeCalls; if(cost>decodeMaxUs)decodeMaxUs=cost;

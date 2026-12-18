@@ -1,4 +1,4 @@
-name: WG.04.9 Core2 station carousel
+name: WG.04.10 Core2 station carousel
 on:
   push:
     branches: [test/station-carousel]
@@ -105,6 +105,8 @@ jobs:
           python wg049/tests/check.py
           g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -Isrc -Iwg049/tests/mock wg049/tests/carousel.cpp -o /tmp/carousel
           /tmp/carousel
+          g++ -std=gnu++11 -O2 -UNDEBUG -Wall -Wextra -Werror -DAWC_CAROUSEL_ANIMATION=0 -Isrc -Iwg049/tests/mock wg049/tests/carousel.cpp -o /tmp/carousel-static
+          /tmp/carousel-static
       - name: Generate embedded Inter fonts
         run: python scripts/inter_fonts.py
       - name: Check deferred touch gestures, simultaneous releases and UART backpressure
@@ -191,7 +193,7 @@ jobs:
           test "$SDK_HASH" = "$(sha256sum bt-sdk/libbt.a | cut -d' ' -f1)"
           python scripts/bt_sdk.py install
       - run: python scripts/art_sd.py
-      - name: Compile WG.04.9 once
+      - name: Compile WG.04.10 once
         run: pio run -e m5stack-core2
       - name: Verify Wi-Fi ownership in the linked application
         run: python scripts/check_wifi.py linked
@@ -217,7 +219,7 @@ jobs:
           "$tool-size" -A "$build/firmware.elf" | grep -E 'iram0|dram0|flash\.'
           cmp "$packages/framework-arduinoespressif32/tools/sdk/esp32/lib/libbt.a" bt-sdk/libbt.a
           mkdir -p delivery
-          cp "$build/firmware.bin" wg049/README.md delivery/
+          cp "$build/firmware.bin" wg0410/README.md delivery/
           cp wg02/NOTICES.txt delivery/
           python "$packages/tool-esptoolpy/esptool.py" --chip esp32 image_info delivery/firmware.bin
           python - <<'PY'
@@ -234,12 +236,12 @@ jobs:
           (cd delivery && sha256sum firmware.bin README.md NOTICES.txt > SHA256SUMS.txt && cat SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: Core2-WG.04.9-firmware
+          name: Core2-WG.04.10-firmware
           path: delivery/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: Core2-WG.04.9-symbols
+          name: Core2-WG.04.10-symbols
           path: |
             .pio/build/m5stack-core2/firmware.elf
             .pio/build/m5stack-core2/firmware.map
